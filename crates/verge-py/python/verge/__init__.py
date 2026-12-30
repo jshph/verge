@@ -233,6 +233,82 @@ def _iframe_preview_html(html_doc: str, height: int = 560) -> str:
     )
 
 
+_DEFECT_ALIASES: dict[str, str] = {
+    "overhang": "overhang",
+    "overhang_curl": "overhang",
+    "curling": "overhang",
+    "stringing": "stringing",
+    "oozing": "stringing",
+    "ooze": "stringing",
+    "wisps": "stringing",
+    "seam": "seam",
+    "z_seam": "seam",
+    "zseam": "seam",
+    "scarf": "seam",
+    "bridge": "bridge",
+    "bridge_sag": "bridge",
+    "bridging": "bridge",
+    "ringing": "ringing",
+    "ghosting": "ringing",
+    "echo": "ringing",
+    "vfa": "ringing",
+    "weak_layer": "weak_layer",
+    "delamination": "weak_layer",
+    "layer_adhesion": "weak_layer",
+    "weak": "weak_layer",
+    "under_extrusion": "under_extrusion",
+    "underextrusion": "under_extrusion",
+    "gaps": "under_extrusion",
+    "over_extrusion": "over_extrusion",
+    "overextrusion": "over_extrusion",
+    "blobs": "over_extrusion",
+    "bulging": "over_extrusion",
+}
+
+
+def _build_patch_spec_dict(
+    fix: str | None = None,
+    *,
+    speed_scale: float | None = None,
+    fan_speed: float | None = None,
+    fan_lead_time: float | None = None,
+    flow_scale: float | None = None,
+    wipe_distance: float | None = None,
+    scarf_seam_length: float | None = None,
+    z_hop: float | None = None,
+    accel: float | None = None,
+    nozzle_temp_delta: float | None = None,
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if fix is not None:
+        key = str(fix).strip().lower().replace("-", "_")
+        if key not in _DEFECT_ALIASES:
+            raise ValueError(
+                f"Unknown defect kind {fix!r}. Expected one of: overhang, stringing, seam, "
+                "bridge, ringing, weak-layer, under-extrusion, over-extrusion"
+            )
+        spec["fix"] = _DEFECT_ALIASES[key]
+    if speed_scale is not None:
+        spec["speed_scale"] = float(speed_scale)
+    if fan_speed is not None:
+        spec["fan_speed"] = float(fan_speed)
+    if fan_lead_time is not None:
+        spec["fan_lead_time"] = float(fan_lead_time)
+    if flow_scale is not None:
+        spec["flow_scale"] = float(flow_scale)
+    if wipe_distance is not None:
+        spec["wipe_distance"] = float(wipe_distance)
+    if scarf_seam_length is not None:
+        spec["scarf_seam_length"] = float(scarf_seam_length)
+    if z_hop is not None:
+        spec["z_hop"] = float(z_hop)
+    if accel is not None:
+        spec["accel"] = float(accel)
+    if nozzle_temp_delta is not None:
+        spec["nozzle_temp_delta"] = float(nozzle_temp_delta)
+    return spec
+
+
 def _build_compile_options_json(options: dict[str, Any]) -> str | None:
     if not options:
         return None
@@ -1424,6 +1500,94 @@ class Program:
             self.to_json(), float(z_min), float(z_max), rep_prog.to_json()
         )
         return Program._from_dict(json.loads(spliced_json))
+
+    def patch_at(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        radius: float = 10.0,
+        fix: str | None = None,
+        *,
+        speed_scale: float | None = None,
+        fan_speed: float | None = None,
+        fan_lead_time: float | None = None,
+        flow_scale: float | None = None,
+        wipe_distance: float | None = None,
+        scarf_seam_length: float | None = None,
+        z_hop: float | None = None,
+        accel: float | None = None,
+        nozzle_temp_delta: float | None = None,
+    ) -> tuple[Program, dict[str, Any]]:
+        """Surgically patch nodes within ``radius`` mm of 3D point ``(x, y, z)``.
+
+        Returns ``(patched_program, patch_report_dict)`` without mutating ``self``.
+        """
+        selector = {
+            "AtPoint": {
+                "xyz": [float(x), float(y), float(z)],
+                "radius_mm": float(radius),
+            }
+        }
+        spec = _build_patch_spec_dict(
+            fix=fix,
+            speed_scale=speed_scale,
+            fan_speed=fan_speed,
+            fan_lead_time=fan_lead_time,
+            flow_scale=flow_scale,
+            wipe_distance=wipe_distance,
+            scarf_seam_length=scarf_seam_length,
+            z_hop=z_hop,
+            accel=accel,
+            nozzle_temp_delta=nozzle_temp_delta,
+        )
+        patched_json, report_json = _native.patch_program_json(
+            self.to_json(), json.dumps(selector), json.dumps(spec)
+        )
+        return Program._from_dict(json.loads(patched_json)), json.loads(report_json)
+
+    def patch_z(
+        self,
+        z_min: float,
+        z_max: float,
+        fix: str | None = None,
+        *,
+        speed_scale: float | None = None,
+        fan_speed: float | None = None,
+        fan_lead_time: float | None = None,
+        flow_scale: float | None = None,
+        wipe_distance: float | None = None,
+        scarf_seam_length: float | None = None,
+        z_hop: float | None = None,
+        accel: float | None = None,
+        nozzle_temp_delta: float | None = None,
+    ) -> tuple[Program, dict[str, Any]]:
+        """Surgically patch nodes intersecting the Z band ``[z_min, z_max]``.
+
+        Returns ``(patched_program, patch_report_dict)`` without mutating ``self``.
+        """
+        selector = {
+            "ZBand": {
+                "z_min": float(z_min),
+                "z_max": float(z_max),
+            }
+        }
+        spec = _build_patch_spec_dict(
+            fix=fix,
+            speed_scale=speed_scale,
+            fan_speed=fan_speed,
+            fan_lead_time=fan_lead_time,
+            flow_scale=flow_scale,
+            wipe_distance=wipe_distance,
+            scarf_seam_length=scarf_seam_length,
+            z_hop=z_hop,
+            accel=accel,
+            nozzle_temp_delta=nozzle_temp_delta,
+        )
+        patched_json, report_json = _native.patch_program_json(
+            self.to_json(), json.dumps(selector), json.dumps(spec)
+        )
+        return Program._from_dict(json.loads(patched_json)), json.loads(report_json)
 
     def preview(
         self,

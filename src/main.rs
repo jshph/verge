@@ -9,9 +9,13 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use verge::compiler::{CompileOptions, CompileStats, compile_program, insert_pause_at_z};
-use verge::ir::{IRNode, Program, Role};
+use verge::ir::{IRNode, Program, Role, Vec3};
+use verge::kinematics::simulate_kinematics;
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode};
 use verge::machine::{MachineProfile, MaterialProfile};
+use verge::patch::{
+    DefectKind, PatchReport, PatchSpec, RegionSelector, patch_program, recommended_compile_options,
+};
 use verge::preview::render_preview_html;
 use verge::verifier::{VerificationReport, audit_raw_gcode, verify_program};
 
@@ -41,6 +45,28 @@ struct PostprocessJsonReport {
     plates: Vec<PostprocessPlateReport>,
 }
 
+#[derive(Serialize)]
+struct PatchPlateReport {
+    plate: String,
+    machine: String,
+    inference_notes: Vec<String>,
+    lift_stats: LiftStats,
+    patch_report: PatchReport,
+    compile_stats: CompileStats,
+    time_before_s: f64,
+    time_after_s: f64,
+    time_delta_s: f64,
+    report: Option<VerificationReport>,
+}
+
+#[derive(Serialize)]
+struct PatchJsonReport {
+    input: String,
+    output: String,
+    ok: bool,
+    plates: Vec<PatchPlateReport>,
+}
+
 fn print_usage() {
     println!(
         "\
@@ -48,6 +74,7 @@ verge - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D
 
 USAGE:
     verge check <file.gcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
+    verge patch <file.gcode|file.gcode.3mf> [SELECTOR] [PATCH] [OPTIONS]
     verge postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
     verge preview <file.gcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
     verge machine list
@@ -58,6 +85,8 @@ USAGE:
 SUBCOMMANDS:
     check         Audit raw G-code (.gcode or .gcode.3mf) for safety, thermal, and kinematic issues.
                   Auto-infers machine profile when --machine is omitted. Exits 0 on pass, 1 on fail.
+    patch         Surgically fix a localized defect in a .gcode or .gcode.3mf without touching
+                  the rest of the print. Verifies by default before writing (--no-verify to skip).
     postprocess   Drop-in OrcaSlicer / PrusaSlicer post-processing binary.
                   Verifies by default (--no-verify to skip). If no transform flags and no -o are set,
                   verifies and reports PASS/FAIL without modifying <file> in-place.
@@ -69,6 +98,30 @@ SUBCOMMANDS:
 ADVANCED:
     compile       Compile a Verge IR JSON program to G-code, verifying by default.
                   Usage: verge compile <program.json> [-o <out.gcode>] [--no-verify]
+
+OPTIONS (patch):
+    --at <x,y,z>            Select nodes within --radius of 3D point (mm)
+    --radius <mm>           Radius for --at selector (default: 10.0)
+    --z-band <zmin..zmax>   Select nodes intersecting Z band [zmin, zmax] (mm)
+    --box <x0,y0,z0..x1,y1,z1>  Select nodes inside 3D bounding box (mm)
+    --feature <id>          Select nodes matching provenance feature_id (case-insensitive)
+    --fix <defect>          Defect preset: overhang|stringing|seam|bridge|ringing|weak-layer|under-extrusion|over-extrusion
+    --speed-scale <factor>  Multiply print speed in matched region
+    --fan <pct>             Set part-cooling fan speed percentage (0..100, clamped to material ceiling)
+    --fan-lead <sec>        Set fan look-ahead pre-ramp lead time in seconds
+    --flow-scale <factor>   Multiply extrusion flow ratio in matched region
+    --wipe <mm>             Set wipe distance (mm) in matched region
+    --scarf <mm>            Set scarf seam ramp length (mm) on closed outer walls
+    --z-hop <mm>            Set Z-hop lift (mm) in matched region
+    --accel <mm/s2>         Set print acceleration (mm/s^2, clamped to machine max_accel)
+    --temp-delta <C>        Adjust nozzle temperature by delta degrees C (clamped to extruder limits)
+    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|<path.json>)
+    --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
+    -o, --output <file>     Write output to <file> instead of modifying input in-place
+    --no-verify             Skip physical verification before writing output
+    --preview <path.html>   Write self-contained 3D HTML5 preview to <path.html>
+    --report <path.json>    Write JSON patch & verification report to <path.json>
+    --json                  Emit machine-readable JSON report to stdout
 
 OPTIONS (postprocess):
     --no-verify             Skip verification before writing output (verified by default)
@@ -300,6 +353,703 @@ fn read_input_plates(path: &str) -> Result<(bool, Vec<(String, String)>), String
             .map_err(|e| format!("Failed to read '{path}': {e}"))?;
         Ok((false, vec![(path.to_string(), text)]))
     }
+}
+
+fn parse_vec3_csv(s: &str, flag: &str) -> Result<Vec3, String> {
+    let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Invalid value '{s}' for {flag}: expected 'x,y,z' (3 comma-separated numbers)"
+        ));
+    }
+    let x = parts[0]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid X coordinate '{}' in {flag}", parts[0]))?;
+    let y = parts[1]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid Y coordinate '{}' in {flag}", parts[1]))?;
+    let z = parts[2]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid Z coordinate '{}' in {flag}", parts[2]))?;
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(format!("Non-finite coordinate in {flag}: '{s}'"));
+    }
+    Ok([x, y, z])
+}
+
+fn parse_z_band(s: &str) -> Result<(f64, f64), String> {
+    let Some((lo_s, hi_s)) = s.split_once("..") else {
+        return Err(format!(
+            "Invalid value '{s}' for --z-band: expected 'zmin..zmax' (e.g. 5.0..15.0)"
+        ));
+    };
+    let lo = lo_s
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid zmin '{lo_s}' in --z-band"))?;
+    let hi = hi_s
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid zmax '{hi_s}' in --z-band"))?;
+    if !lo.is_finite() || !hi.is_finite() {
+        return Err(format!("Non-finite Z bound in --z-band: '{s}'"));
+    }
+    Ok((lo.min(hi), lo.max(hi)))
+}
+
+fn parse_box3d(s: &str) -> Result<(Vec3, Vec3), String> {
+    let Some((min_s, max_s)) = s.split_once("..") else {
+        return Err(format!(
+            "Invalid value '{s}' for --box: expected 'x0,y0,z0..x1,y1,z1'"
+        ));
+    };
+    let min = parse_vec3_csv(min_s, "--box")?;
+    let max = parse_vec3_csv(max_s, "--box")?;
+    Ok((min, max))
+}
+
+fn parse_f64_flag(s: &str, flag: &str) -> Result<f64, String> {
+    let v = s
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid numeric value '{s}' for {flag}"))?;
+    if !v.is_finite() {
+        return Err(format!("Non-finite numeric value '{s}' for {flag}"));
+    }
+    Ok(v)
+}
+
+fn cmd_patch(args: &[String]) -> ExitCode {
+    let mut input_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut machine_opt: Option<String> = None;
+    let mut material_opt: Option<String> = None;
+    let mut report_path: Option<String> = None;
+    let mut preview_path: Option<String> = None;
+    let mut opt_verify = true;
+    let mut as_json = false;
+
+    let mut at_point: Option<Vec3> = None;
+    let mut radius_mm: f64 = 10.0;
+    let mut radius_set = false;
+    let mut z_band: Option<(f64, f64)> = None;
+    let mut box3d: Option<(Vec3, Vec3)> = None;
+    let mut feature_id: Option<String> = None;
+
+    let mut spec = PatchSpec::default();
+
+    macro_rules! next_val {
+        ($i:expr, $args:expr, $flag:expr) => {{
+            $i += 1;
+            if $i >= $args.len() {
+                eprintln!("Error: {} requires a value", $flag);
+                return ExitCode::from(2);
+            }
+            $args[$i].as_str()
+        }};
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            "--verify" => opt_verify = true,
+            "--no-verify" => opt_verify = false,
+            "--json" => as_json = true,
+            "--at" => {
+                let v = next_val!(i, args, "--at");
+                match parse_vec3_csv(v, "--at") {
+                    Ok(pt) => at_point = Some(pt),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--at=") => {
+                match parse_vec3_csv(arg.trim_start_matches("--at="), "--at") {
+                    Ok(pt) => at_point = Some(pt),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--radius" => {
+                let v = next_val!(i, args, "--radius");
+                match parse_f64_flag(v, "--radius") {
+                    Ok(r) if r >= 0.0 => {
+                        radius_mm = r;
+                        radius_set = true;
+                    }
+                    Ok(_) => {
+                        eprintln!("Error: --radius must be >= 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--radius=") => {
+                match parse_f64_flag(arg.trim_start_matches("--radius="), "--radius") {
+                    Ok(r) if r >= 0.0 => {
+                        radius_mm = r;
+                        radius_set = true;
+                    }
+                    Ok(_) => {
+                        eprintln!("Error: --radius must be >= 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--z-band" => {
+                let v = next_val!(i, args, "--z-band");
+                match parse_z_band(v) {
+                    Ok(b) => z_band = Some(b),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--z-band=") => {
+                match parse_z_band(arg.trim_start_matches("--z-band=")) {
+                    Ok(b) => z_band = Some(b),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--box" => {
+                let v = next_val!(i, args, "--box");
+                match parse_box3d(v) {
+                    Ok(b) => box3d = Some(b),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--box=") => {
+                match parse_box3d(arg.trim_start_matches("--box=")) {
+                    Ok(b) => box3d = Some(b),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--feature" => {
+                let v = next_val!(i, args, "--feature");
+                feature_id = Some(v.to_string());
+            }
+            arg if arg.starts_with("--feature=") => {
+                feature_id = Some(arg.trim_start_matches("--feature=").to_string());
+            }
+            "--fix" => {
+                let v = next_val!(i, args, "--fix");
+                match v.parse::<DefectKind>() {
+                    Ok(d) => spec.fix = Some(d),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--fix=") => {
+                match arg.trim_start_matches("--fix=").parse::<DefectKind>() {
+                    Ok(d) => spec.fix = Some(d),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--speed-scale" => {
+                let v = next_val!(i, args, "--speed-scale");
+                match parse_f64_flag(v, "--speed-scale") {
+                    Ok(f) if f > 0.0 => spec.speed_scale = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --speed-scale must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--speed-scale=") => {
+                match parse_f64_flag(arg.trim_start_matches("--speed-scale="), "--speed-scale") {
+                    Ok(f) if f > 0.0 => spec.speed_scale = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --speed-scale must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--fan" => {
+                let v = next_val!(i, args, "--fan");
+                match parse_f64_flag(v, "--fan") {
+                    Ok(f) => spec.fan_speed = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--fan=") => {
+                match parse_f64_flag(arg.trim_start_matches("--fan="), "--fan") {
+                    Ok(f) => spec.fan_speed = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--fan-lead" => {
+                let v = next_val!(i, args, "--fan-lead");
+                match parse_f64_flag(v, "--fan-lead") {
+                    Ok(f) => spec.fan_lead_time = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--fan-lead=") => {
+                match parse_f64_flag(arg.trim_start_matches("--fan-lead="), "--fan-lead") {
+                    Ok(f) => spec.fan_lead_time = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--flow-scale" => {
+                let v = next_val!(i, args, "--flow-scale");
+                match parse_f64_flag(v, "--flow-scale") {
+                    Ok(f) if f > 0.0 => spec.flow_scale = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --flow-scale must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--flow-scale=") => {
+                match parse_f64_flag(arg.trim_start_matches("--flow-scale="), "--flow-scale") {
+                    Ok(f) if f > 0.0 => spec.flow_scale = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --flow-scale must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--wipe" => {
+                let v = next_val!(i, args, "--wipe");
+                match parse_f64_flag(v, "--wipe") {
+                    Ok(f) => spec.wipe_distance = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--wipe=") => {
+                match parse_f64_flag(arg.trim_start_matches("--wipe="), "--wipe") {
+                    Ok(f) => spec.wipe_distance = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--scarf" => {
+                let v = next_val!(i, args, "--scarf");
+                match parse_f64_flag(v, "--scarf") {
+                    Ok(f) => spec.scarf_seam_length = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--scarf=") => {
+                match parse_f64_flag(arg.trim_start_matches("--scarf="), "--scarf") {
+                    Ok(f) => spec.scarf_seam_length = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--z-hop" => {
+                let v = next_val!(i, args, "--z-hop");
+                match parse_f64_flag(v, "--z-hop") {
+                    Ok(f) => spec.z_hop = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--z-hop=") => {
+                match parse_f64_flag(arg.trim_start_matches("--z-hop="), "--z-hop") {
+                    Ok(f) => spec.z_hop = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--accel" => {
+                let v = next_val!(i, args, "--accel");
+                match parse_f64_flag(v, "--accel") {
+                    Ok(f) if f > 0.0 => spec.accel = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --accel must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--accel=") => {
+                match parse_f64_flag(arg.trim_start_matches("--accel="), "--accel") {
+                    Ok(f) if f > 0.0 => spec.accel = Some(f),
+                    Ok(_) => {
+                        eprintln!("Error: --accel must be > 0");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--temp-delta" => {
+                let v = next_val!(i, args, "--temp-delta");
+                match parse_f64_flag(v, "--temp-delta") {
+                    Ok(f) => spec.nozzle_temp_delta = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--temp-delta=") => {
+                match parse_f64_flag(arg.trim_start_matches("--temp-delta="), "--temp-delta") {
+                    Ok(f) => spec.nozzle_temp_delta = Some(f),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--machine" | "-m" => {
+                let v = next_val!(i, args, "--machine");
+                machine_opt = Some(v.to_string());
+            }
+            arg if arg.starts_with("--machine=") => {
+                machine_opt = Some(arg.trim_start_matches("--machine=").to_string());
+            }
+            "--material" => {
+                let v = next_val!(i, args, "--material");
+                material_opt = Some(v.to_string());
+            }
+            arg if arg.starts_with("--material=") => {
+                material_opt = Some(arg.trim_start_matches("--material=").to_string());
+            }
+            "--report" => {
+                let v = next_val!(i, args, "--report");
+                report_path = Some(v.to_string());
+            }
+            arg if arg.starts_with("--report=") => {
+                report_path = Some(arg.trim_start_matches("--report=").to_string());
+            }
+            "--preview" => {
+                let v = next_val!(i, args, "--preview");
+                preview_path = Some(v.to_string());
+            }
+            arg if arg.starts_with("--preview=") => {
+                preview_path = Some(arg.trim_start_matches("--preview=").to_string());
+            }
+            "-o" | "--output" => {
+                let v = next_val!(i, args, "-o/--output");
+                output_path = Some(v.to_string());
+            }
+            arg if arg.starts_with("--output=") => {
+                output_path = Some(arg.trim_start_matches("--output=").to_string());
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("Error: unknown option '{arg}'");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if input_path.is_some() {
+                    eprintln!("Error: unexpected extra argument '{positional}'");
+                    return ExitCode::from(2);
+                }
+                input_path = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(in_path) = input_path else {
+        eprintln!("Error: missing <file.gcode|file.gcode.3mf> argument.\n");
+        print_usage();
+        return ExitCode::from(2);
+    };
+
+    let selector_count = usize::from(at_point.is_some())
+        + usize::from(z_band.is_some())
+        + usize::from(box3d.is_some())
+        + usize::from(feature_id.is_some());
+
+    if selector_count == 0 {
+        eprintln!(
+            "Error: at least one selector is required (--at <x,y,z>, --z-band <zmin..zmax>, --box <x0,y0,z0..x1,y1,z1>, or --feature <id>)."
+        );
+        return ExitCode::from(2);
+    }
+    if selector_count > 1 {
+        eprintln!("Error: specify only one selector (--at, --z-band, --box, or --feature).");
+        return ExitCode::from(2);
+    }
+    if radius_set && at_point.is_none() {
+        eprintln!("Error: --radius can only be used together with --at <x,y,z>.");
+        return ExitCode::from(2);
+    }
+    if spec.is_empty() {
+        eprintln!(
+            "Error: at least one patch action is required (--fix <defect> or an explicit override like --speed-scale, --fan, --wipe, --scarf, --z-hop, --accel, --flow-scale, --temp-delta)."
+        );
+        return ExitCode::from(2);
+    }
+
+    let selector = if let Some(xyz) = at_point {
+        RegionSelector::AtPoint { xyz, radius_mm }
+    } else if let Some((z_min, z_max)) = z_band {
+        RegionSelector::ZBand { z_min, z_max }
+    } else if let Some((min, max)) = box3d {
+        RegionSelector::Box3D { min, max }
+    } else {
+        RegionSelector::FeatureId(feature_id.unwrap())
+    };
+
+    let is_in_place = output_path.is_none();
+    let out_path = output_path.unwrap_or_else(|| in_path.clone());
+
+    let (is_3mf, plates) = match read_input_plates(&in_path) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let compile_opts = recommended_compile_options(&spec);
+    let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
+    let mut plate_reports: Vec<PatchPlateReport> = Vec::with_capacity(plates.len());
+    let mut first_preview_data: Option<(Program, Option<VerificationReport>, String)> = None;
+    let mut all_ok = true;
+
+    for (plate_name, gcode_text) in plates {
+        let (machine, notes) = match resolve_machine(
+            &gcode_text,
+            machine_opt.as_deref(),
+            material_opt.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("Error: {msg}");
+                return ExitCode::from(2);
+            }
+        };
+
+        for note in &notes {
+            eprintln!("[verge] {note}");
+        }
+
+        let (prog, lift_stats) = lift_gcode(&gcode_text, machine);
+        let time_before_s = simulate_kinematics(&prog.nodes, &prog.machine).total_time_s;
+
+        let (patched_prog, patch_report) = patch_program(&prog, &selector, &spec);
+        let compiled = compile_program(&patched_prog, &compile_opts);
+
+        let report = if opt_verify || report_path.is_some() || preview_path.is_some() || as_json {
+            let rep = verify_program(&patched_prog, Some(&compiled), None);
+            if !rep.ok {
+                all_ok = false;
+            }
+            Some(rep)
+        } else {
+            None
+        };
+
+        let time_after_s = report
+            .as_ref()
+            .map(|r| r.kinematics.total_time_s)
+            .unwrap_or_else(|| {
+                simulate_kinematics(&compiled.resolved_nodes, &patched_prog.machine).total_time_s
+            });
+        let time_delta_s = time_after_s - time_before_s;
+
+        if !as_json {
+            let z_str = match patch_report.z_range_affected {
+                Some([lo, hi]) => format!("{lo:.2}..{hi:.2} mm"),
+                None => "none".to_string(),
+            };
+            let actions_str = if patch_report.actions_applied.is_empty() {
+                "none".to_string()
+            } else {
+                patch_report.actions_applied.join(", ")
+            };
+            let status_str = match &report {
+                Some(r) if r.ok => format!("PASS ({} warnings)", r.warnings.len()),
+                Some(r) => format!("FAIL ({} errors, {} warnings)", r.errors.len(), r.warnings.len()),
+                None => "SKIPPED (--no-verify)".to_string(),
+            };
+            println!(
+                "Verge Patch: {plate_name} ({})\n  Matched: {} nodes ({} extrude, {} travel) | Z range: {z_str}\n  Actions: {actions_str}\n  Time: {time_before_s:.1}s -> {time_after_s:.1}s ({time_delta_s:+.1}s) | Verify: {status_str}",
+                patched_prog.machine.name,
+                patch_report.matched_nodes,
+                patch_report.matched_extrude_nodes,
+                patch_report.matched_travel_nodes,
+            );
+            if let Some(ref r) = report {
+                if !r.ok {
+                    for err in r.errors.iter().take(5) {
+                        eprintln!("  [ERROR {}] {}", err.code, err.message);
+                    }
+                }
+            }
+        }
+
+        if first_preview_data.is_none() && preview_path.is_some() {
+            first_preview_data = Some((patched_prog.clone(), report.clone(), plate_name.clone()));
+        }
+
+        plate_reports.push(PatchPlateReport {
+            plate: plate_name.clone(),
+            machine: patched_prog.machine.name.clone(),
+            inference_notes: notes,
+            lift_stats,
+            patch_report,
+            compile_stats: compiled.stats,
+            time_before_s,
+            time_after_s,
+            time_delta_s,
+            report,
+        });
+
+        updated_plates.push((plate_name, compiled.gcode));
+    }
+
+    let json_report = PatchJsonReport {
+        input: in_path.clone(),
+        output: out_path.clone(),
+        ok: all_ok,
+        plates: plate_reports,
+    };
+
+    if let Some(ref rp) = report_path {
+        match serde_json::to_string_pretty(&json_report) {
+            Ok(s) => {
+                if let Err(err) = fs::write(rp, s) {
+                    eprintln!("Error: failed to write report '{rp}': {err}");
+                    return ExitCode::from(1);
+                }
+                eprintln!("[verge] Wrote report: {rp}");
+            }
+            Err(err) => {
+                eprintln!("Error: failed to serialize report: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if let (Some(pp), Some((prog, rep, title))) = (preview_path.as_ref(), first_preview_data) {
+        let html = render_preview_html(&prog, rep.as_ref(), &title);
+        if let Err(err) = fs::write(pp, html) {
+            eprintln!("Error: failed to write preview '{pp}': {err}");
+            return ExitCode::from(1);
+        }
+        eprintln!("[verge] Wrote 3D preview: {pp}");
+    }
+
+    if as_json {
+        match serde_json::to_string_pretty(&json_report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("Error: failed to serialize JSON output: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if opt_verify && !all_ok {
+        eprintln!("Error: verification failed; '{out_path}' was NOT modified.");
+        return ExitCode::from(1);
+    }
+
+    let total_matched: usize = json_report
+        .plates
+        .iter()
+        .map(|p| p.patch_report.matched_nodes)
+        .sum();
+    if total_matched == 0 && is_in_place {
+        eprintln!("[verge] Warning: selector matched 0 nodes; input left unmodified");
+        return ExitCode::SUCCESS;
+    }
+
+    if is_3mf {
+        if let Err(msg) = write_3mf_plates(&in_path, &out_path, &updated_plates) {
+            eprintln!("Error: {msg}");
+            return ExitCode::from(1);
+        }
+    } else if let Some((_, gcode)) = updated_plates.first() {
+        let tmp_path = format!("{out_path}.verge.tmp");
+        if let Err(err) = fs::write(&tmp_path, gcode) {
+            eprintln!("Error: failed to write temporary output '{tmp_path}': {err}");
+            return ExitCode::from(1);
+        }
+        if let Err(err) = fs::rename(&tmp_path, &out_path) {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!("Error: failed to finalize output '{out_path}': {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if !as_json {
+        eprintln!("[verge] Patched: {out_path}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_postprocess(args: &[String]) -> ExitCode {
@@ -1158,6 +1908,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "patch" => cmd_patch(&args[1..]),
         "postprocess" => cmd_postprocess(&args[1..]),
         "preview" => cmd_preview(&args[1..]),
         "compile" => cmd_compile(&args[1..]),
