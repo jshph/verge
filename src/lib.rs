@@ -8,6 +8,7 @@ pub mod ir;
 pub mod kinematics;
 pub mod lifter;
 pub mod machine;
+pub mod patch;
 #[cfg(feature = "preview")]
 pub mod preview;
 pub mod verifier;

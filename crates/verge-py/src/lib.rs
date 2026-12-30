@@ -15,6 +15,7 @@ use verge::geometry::{
 use verge::ir::{Program, StressField, TargetGeometry};
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
 use verge::machine::MachineProfile;
+use verge::patch::{PatchSpec, RegionSelector, patch_program};
 use verge::preview::render_preview_html as render_preview_html_rs;
 use verge::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,
@@ -146,6 +147,21 @@ fn splice_region_json(
 }
 
 #[pyfunction]
+fn patch_program_json(
+    program_json: &str,
+    selector_json: &str,
+    spec_json: &str,
+) -> PyResult<(String, String)> {
+    let program: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let selector: RegionSelector = serde_json::from_str(selector_json).map_err(json_err)?;
+    let spec: PatchSpec = serde_json::from_str(spec_json).map_err(json_err)?;
+    let (patched, report) = patch_program(&program, &selector, &spec);
+    let patched_json = serde_json::to_string(&patched).map_err(json_err)?;
+    let report_json = serde_json::to_string(&report).map_err(json_err)?;
+    Ok((patched_json, report_json))
+}
+
+#[pyfunction]
 #[pyo3(signature = (program_json, report_json=None, title="Verge 3D Preview"))]
 fn render_preview_html(
     program_json: &str,
@@ -254,6 +270,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(lift_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(splice_region_json, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(render_preview_html, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
