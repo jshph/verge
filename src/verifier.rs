@@ -1,0 +1,2165 @@
+//! Physical, geometric, kinematic, thermal, target-fidelity, and G-code verifier for PathCraft programs.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+use crate::compiler::CompiledProgram;
+use crate::geometry::{point_in_polygon, segment_intersects_polygon};
+use crate::ir::{
+    IRNode, Program, Role, SegmentValue, StressField, TargetGeometry, Vec2, Vec3, dist2, dist3,
+    dist_xy,
+};
+use crate::kinematics::{KinematicReport, simulate_kinematics};
+use crate::machine::MachineProfile;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Issue {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub node_index: Option<usize>,
+    pub feature_id: Option<String>,
+    pub location_xyz: Option<Vec3>,
+    pub metric: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationMetrics {
+    pub total_time_s: f64,
+    pub extrude_length_mm: f64,
+    pub travel_length_mm: f64,
+    pub travel_count: usize,
+    pub retraction_count: usize,
+    pub travel_ratio: f64,
+    pub peak_volumetric_flow: f64,
+    pub stutter_ratio: f64,
+    pub stress_alignment: Option<f64>,
+    pub min_layer_time_s: Option<f64>,
+    pub collision_count: usize,
+    pub keepout_violations: usize,
+    pub overhang_bad_ratio: f64,
+    pub unwiped_visible_travels: usize,
+    pub visible_stringing_risk: f64,
+    pub has_pause_events: bool,
+    pub has_tool_changes: bool,
+    pub geometry_coverage: Option<f64>,
+    pub geometry_precision: Option<f64>,
+    pub geometry_bbox_iou: Option<f64>,
+    pub missing_features: Vec<String>,
+    pub exclusion_zone_violations: usize,
+    pub macro_hazards: usize,
+    pub max_z_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub ok: bool,
+    pub errors: Vec<Issue>,
+    pub warnings: Vec<Issue>,
+    pub metrics: VerificationMetrics,
+    pub kinematics: KinematicReport,
+}
+
+impl VerificationReport {
+    pub fn summary(&self) -> String {
+        let status = if self.ok { "PASS" } else { "FAIL" };
+        let mut lines = vec![
+            format!(
+                "Verification: {} ({} errors, {} warnings)",
+                status,
+                self.errors.len(),
+                self.warnings.len()
+            ),
+            format!(
+                "  Time: {:.1}s (extrude {:.1}s, travel {:.1}s)",
+                self.kinematics.total_time_s,
+                self.kinematics.extrude_time_s,
+                self.kinematics.travel_time_s
+            ),
+            format!(
+                "  Peak flow: {:.2} mm^3/s | Travels: {} ({:.1} mm) | Unwiped visible: {}",
+                self.kinematics.peak_volumetric_flow,
+                self.metrics.travel_count,
+                self.metrics.travel_length_mm,
+                self.metrics.unwiped_visible_travels
+            ),
+        ];
+        if let (Some(cov), Some(iou)) = (
+            self.metrics.geometry_coverage,
+            self.metrics.geometry_bbox_iou,
+        ) {
+            if let Some(prec) = self.metrics.geometry_precision {
+                lines.push(format!(
+                    "  Target fidelity: coverage={:.1}%, precision={:.1}%, bbox_iou={:.1}%",
+                    cov * 100.0,
+                    prec * 100.0,
+                    iou * 100.0
+                ));
+            } else {
+                lines.push(format!(
+                    "  Target fidelity: coverage={:.1}%, bbox_iou={:.1}%",
+                    cov * 100.0,
+                    iou * 100.0
+                ));
+            }
+        }
+        if !self.errors.is_empty() {
+            lines.push("  Errors:".into());
+            for err in self.errors.iter().take(10) {
+                let loc = match err.location_xyz {
+                    Some(p) => format!(" @ ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]),
+                    None => String::new(),
+                };
+                lines.push(format!(
+                    "    [{}] (node={:?}) {}{}",
+                    err.code, err.node_index, err.message, loc
+                ));
+            }
+        }
+        if !self.warnings.is_empty() {
+            lines.push("  Warnings:".into());
+            for warn in self.warnings.iter().take(10) {
+                lines.push(format!(
+                    "    [{}] (node={:?}) {}",
+                    warn.code, warn.node_index, warn.message
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// Resample a 3D polyline at spacing `<= step_mm`.
+fn sample_polyline(
+    pts: &[Vec3],
+    step_mm: f64,
+    lh_val: Option<&SegmentValue>,
+    lw_val: Option<&SegmentValue>,
+    out_pts: &mut Vec<Vec3>,
+    out_ds: &mut Vec<f64>,
+    out_lh: &mut Vec<f64>,
+    out_lw: &mut Vec<f64>,
+) {
+    out_pts.clear();
+    out_ds.clear();
+    out_lh.clear();
+    out_lw.clear();
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() == 1 {
+        out_pts.push(pts[0]);
+        out_ds.push(0.0);
+        if let Some(lh) = lh_val {
+            out_lh.push(lh.at(0));
+        }
+        if let Some(lw) = lw_val {
+            out_lw.push(lw.at(0));
+        }
+        return;
+    }
+    let step = step_mm.max(1e-3);
+    let n_segs = pts.len() - 1;
+    for i in 0..n_segs {
+        let p0 = pts[i];
+        let p1 = pts[i + 1];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+        let c = ((seg_len / step).ceil() as usize).max(1);
+        let ds = seg_len / c as f64;
+        let lh = lh_val.map(|v| v.at(i)).unwrap_or(0.0);
+        let lw = lw_val.map(|v| v.at(i)).unwrap_or(0.0);
+        for k in 0..c {
+            let t = k as f64 / c as f64;
+            out_pts.push([p0[0] + t * dx, p0[1] + t * dy, p0[2] + t * dz]);
+            out_ds.push(ds);
+            if lh_val.is_some() {
+                out_lh.push(lh);
+            }
+            if lw_val.is_some() {
+                out_lw.push(lw);
+            }
+        }
+    }
+    out_pts.push(*pts.last().unwrap());
+    out_ds.push(0.0);
+    if let Some(lh) = lh_val {
+        out_lh.push(lh.at(n_segs - 1));
+    }
+    if let Some(lw) = lw_val {
+        out_lw.push(lw.at(n_segs - 1));
+    }
+}
+
+/// Generate `(dy, dx, dist_mm)` integer grid offsets within `(min_radius_mm, radius_mm]`.
+fn disk_offsets(
+    radius_mm: f64,
+    cell_mm: f64,
+    min_radius_mm: f64,
+    stride: isize,
+) -> Vec<(isize, isize, f64)> {
+    let r_cells = (radius_mm / cell_mm).ceil().max(1.0) as isize;
+    let stride = stride.max(1);
+    let mut out = Vec::new();
+    let mut dy = -r_cells;
+    while dy <= r_cells {
+        let mut dx = -r_cells;
+        while dx <= r_cells {
+            let dist = ((dx * dx + dy * dy) as f64).sqrt() * cell_mm;
+            let keep = if min_radius_mm <= 0.0 {
+                dist <= radius_mm + 1e-9
+            } else {
+                dist > min_radius_mm + 1e-9 && dist <= radius_mm + 1e-9
+            };
+            if keep {
+                out.push((dy, dx, dist));
+            }
+            dx += stride;
+        }
+        dy += stride;
+    }
+    out
+}
+
+/// Build `(dy, dx, clearance_z + 0.25)` offsets for nozzle cone + fan shroud.
+fn build_shroud_kernel(machine: &MachineProfile, cell_mm: f64) -> Vec<(isize, isize, f64)> {
+    let ph = &machine.printhead;
+    let tan_cone = ph.cone_angle_deg.to_radians().tan().max(1e-3);
+    let cone_outer_r = ph.tip_radius + ph.shroud_clearance_z / tan_cone;
+    let near_r = ph.shroud_radius.min((cone_outer_r + 1.5).max(6.0));
+
+    let mut offsets = disk_offsets(near_r, cell_mm, ph.tip_radius, 1);
+    if ph.shroud_radius > near_r + cell_mm {
+        let stride_far = (1.0 / cell_mm).round().max(2.0) as isize;
+        offsets.extend(disk_offsets(ph.shroud_radius, cell_mm, near_r, stride_far));
+    }
+
+    offsets
+        .into_iter()
+        .map(|(dy, dx, r)| (dy, dx, ph.clearance_z(r) + 0.25))
+        .collect()
+}
+
+/// Andrew's monotone chain 2D convex hull.
+fn convex_hull_2d(pts: &[Vec2]) -> Vec<Vec2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut sorted = pts.to_vec();
+    sorted.sort_by(|a, b| {
+        a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1]))
+    });
+    sorted.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    if sorted.len() < 3 {
+        return sorted;
+    }
+
+    #[inline]
+    fn cross(o: Vec2, a: Vec2, b: Vec2) -> f64 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    }
+
+    let mut lower: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+#[inline]
+fn point_to_segment_dist_2d(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let len_sq = vx * vx + vy * vy;
+    if len_sq <= 1e-12 {
+        return dist2(p, a);
+    }
+    let t = (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / len_sq).clamp(0.0, 1.0);
+    let proj = [a[0] + t * vx, a[1] + t * vy];
+    dist2(p, proj)
+}
+
+fn polygon_area_2d(poly: &[Vec2]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
+}
+
+fn point_to_polygon_boundary_dist(p: Vec2, poly: &[Vec2]) -> f64 {
+    let mut best = f64::INFINITY;
+    for i in 0..poly.len() {
+        let d = point_to_segment_dist_2d(p, poly[i], poly[(i + 1) % poly.len()]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn bbox_iou_3d(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> f64 {
+    let mut inter = 1.0;
+    let mut vol_a = 1.0;
+    let mut vol_b = 1.0;
+    for d in 0..3 {
+        let da = (a_max[d] - a_min[d]).max(0.0);
+        let db = (b_max[d] - b_min[d]).max(0.0);
+        let lo = a_min[d].max(b_min[d]);
+        let hi = a_max[d].min(b_max[d]);
+        let di = (hi - lo).max(0.0);
+        inter *= di;
+        vol_a *= da;
+        vol_b *= db;
+    }
+    let union = vol_a + vol_b - inter;
+    if union <= 1e-12 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    }
+}
+
+/// Fast zero-regex G-code word parser for a single line (before `;` comment).
+fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Option<f64>, bool) {
+    let code = match line.find(';') {
+        Some(pos) => &line[..pos],
+        None => line,
+    }
+    .trim();
+    if code.is_empty() {
+        return (None, None, None, None, false);
+    }
+
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    let mut g_val: Option<i32> = None;
+    let mut m_val: Option<i32> = None;
+    let mut f_val: Option<f64> = None;
+    let mut e_val: Option<f64> = None;
+    let mut has_xy = false;
+
+    while i < n {
+        let ch = bytes[i].to_ascii_uppercase();
+        if ch.is_ascii_alphabetic() {
+            let start = i + 1;
+            let mut end = start;
+            while end < n {
+                let c = bytes[end];
+                if c.is_ascii_digit() || c == b'.' || c == b'-' || c == b'+' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                if let Ok(val) = code[start..end].parse::<f64>() {
+                    match ch {
+                        b'G' => g_val = Some(val as i32),
+                        b'M' => m_val = Some(val as i32),
+                        b'F' => f_val = Some(val),
+                        b'E' => e_val = Some(val),
+                        b'X' | b'Y' => has_xy = true,
+                        _ => {}
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    (g_val, m_val, f_val, e_val, has_xy)
+}
+
+/// Check 11: Audit compiled G-code for G90/M83 modes and retraction feedrate bugs.
+fn audit_compiled_gcode(compiled: &CompiledProgram, machine: &MachineProfile, errors: &mut Vec<Issue>) {
+    let mut has_g90 = false;
+    let mut has_m83 = false;
+    let mut modal_f: Option<f64> = None;
+    let max_retract_f = machine.max_retract_speed * 60.0 * 1.05;
+    let mut retract_bug_count = 0usize;
+
+    for (idx, raw) in compiled.lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let (g_val, m_val, f_val, e_val, has_xy) = parse_gcode_words(raw);
+
+        if g_val == Some(90) {
+            has_g90 = true;
+        }
+        if m_val == Some(83) {
+            has_m83 = true;
+        }
+
+        if matches!(g_val, Some(0) | Some(1)) {
+            if let Some(f) = f_val {
+                modal_f = Some(f);
+            }
+            if let Some(ev) = e_val {
+                let is_pure_retract_or_unretract = !has_xy && ev.abs() > 1e-6;
+                let is_wipe_retract = has_xy && ev < -1e-6;
+                if is_pure_retract_or_unretract || is_wipe_retract {
+                    let bad_f = match modal_f {
+                        None => true,
+                        Some(f) => f > max_retract_f,
+                    };
+                    if bad_f {
+                        retract_bug_count += 1;
+                        if retract_bug_count <= 5 {
+                            let f_desc = match modal_f {
+                                Some(f) => format!("F{:.1}", f),
+                                None => "no feedrate".to_string(),
+                            };
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "retraction_feedrate_bug".into(),
+                                message: format!(
+                                    "Line {}: retraction/unretraction move `{}` uses {} exceeding max retract feedrate {:.1} mm/min",
+                                    line_no,
+                                    raw.trim(),
+                                    f_desc,
+                                    max_retract_f
+                                ),
+                                node_index: None,
+                                feature_id: None,
+                                location_xyz: None,
+                                metric: modal_f.map(|f| f / 60.0),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_g90 || !has_m83 {
+        let mut missing = Vec::new();
+        if !has_g90 {
+            missing.push("G90");
+        }
+        if !has_m83 {
+            missing.push("M83");
+        }
+        errors.push(Issue {
+            severity: Severity::Error,
+            code: "missing_gcode_mode".into(),
+            message: format!(
+                "Compiled G-code missing required positioning/extrusion mode(s): {}",
+                missing.join(", ")
+            ),
+            node_index: None,
+            feature_id: None,
+            location_xyz: None,
+            metric: None,
+        });
+    }
+}
+
+/// Insert `(z_lo, z_hi, stamp)` into a cell's sorted Z-interval list, merging overlapping intervals.
+fn stamp_z_interval(cell: &mut Vec<(f64, f64, i32)>, z_lo: f64, z_hi: f64, stamp: i32) {
+    let mut lo = z_lo;
+    let mut hi = z_hi;
+    let mut st = stamp;
+    let mut i = 0;
+    while i < cell.len() {
+        let (a_lo, a_hi, a_st) = cell[i];
+        if a_lo <= hi + 1e-6 && lo <= a_hi + 1e-6 {
+            lo = lo.min(a_lo);
+            hi = hi.max(a_hi);
+            st = st.max(a_st);
+            cell.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let pos = cell.partition_point(|&(a_lo, _, _)| a_lo < lo);
+    cell.insert(pos, (lo, hi, st));
+}
+
+fn segment_value_min_max(v: &SegmentValue) -> Option<(f64, f64)> {
+    match v {
+        SegmentValue::Scalar(x) => Some((*x, *x)),
+        SegmentValue::PerSegment(arr) => {
+            if arr.is_empty() {
+                None
+            } else {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for &x in arr {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+                Some((lo, hi))
+            }
+        }
+    }
+}
+
+/// Run all physical, geometric, kinematic, thermal, target-fidelity, machine-safety, and G-code checks.
+pub fn verify_program(
+    program: &Program,
+    compiled: Option<&CompiledProgram>,
+    target: Option<&TargetGeometry>,
+) -> VerificationReport {
+    verify_program_with_stress(program, compiled, target, None)
+}
+
+/// Run all verification checks with an optional external ground-truth `StressField`.
+pub fn verify_program_with_stress(
+    program: &Program,
+    compiled: Option<&CompiledProgram>,
+    target: Option<&TargetGeometry>,
+    stress_field: Option<&StressField>,
+) -> VerificationReport {
+    let machine = &program.machine;
+    let nodes: &[IRNode] = match compiled {
+        Some(c) if !c.resolved_nodes.is_empty() => &c.resolved_nodes,
+        _ => &program.nodes,
+    };
+
+    let mut errors: Vec<Issue> = Vec::new();
+    let mut warnings: Vec<Issue> = Vec::new();
+
+    // ------------------------------------------------------------------
+    // Check 1: Printable Volume & global extents
+    // ------------------------------------------------------------------
+    let mut extrude_length = 0.0;
+    let mut travel_length = 0.0;
+    let mut travel_count = 0usize;
+    let mut retraction_count = 0usize;
+    let mut pause_count = 0usize;
+    let mut tool_change_count = 0usize;
+    let mut max_z = 0.0_f64;
+    let mut min_z = f64::INFINITY;
+
+    let mut xy_min_x = f64::INFINITY;
+    let mut xy_max_x = f64::NEG_INFINITY;
+    let mut xy_min_y = f64::INFINITY;
+    let mut xy_max_y = f64::NEG_INFINITY;
+    let mut has_xy_pts = false;
+
+    let (xmin_b, xmax_b, ymin_b, ymax_b) = machine.bed_bounds_object();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            IRNode::Pause(_) => {
+                pause_count += 1;
+            }
+            IRNode::ToolChange(_) => {
+                tool_change_count += 1;
+            }
+            IRNode::Macro(_) => {}
+            IRNode::Extrude(path) => {
+                extrude_length += path.length();
+                let mut flagged = false;
+                for &p in &path.points {
+                    has_xy_pts = true;
+                    xy_min_x = xy_min_x.min(p[0]);
+                    xy_max_x = xy_max_x.max(p[0]);
+                    xy_min_y = xy_min_y.min(p[1]);
+                    xy_max_y = xy_max_y.max(p[1]);
+                    max_z = max_z.max(p[2]);
+                    min_z = min_z.min(p[2]);
+                    if !flagged
+                        && (p[0] < xmin_b - 1e-6
+                            || p[0] > xmax_b + 1e-6
+                            || p[1] < ymin_b - 1e-6
+                            || p[1] > ymax_b + 1e-6
+                            || p[2] <= 0.0
+                            || p[2] > machine.printable_height + 1e-6)
+                    {
+                        flagged = true;
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "outside_printable_area".into(),
+                            message: format!(
+                                "ExtrudePath point ({:.2}, {:.2}, {:.2}) outside printable volume X[{:.1},{:.1}] Y[{:.1},{:.1}] Z(0,{:.1}]",
+                                p[0], p[1], p[2], xmin_b, xmax_b, ymin_b, ymax_b, machine.printable_height
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(path.provenance.feature_id.clone()),
+                            location_xyz: Some(p),
+                            metric: None,
+                        });
+                    }
+                }
+            }
+            IRNode::Travel(t) => {
+                travel_count += 1;
+                if t.retract && t.retract_distance > 0.0 {
+                    retraction_count += 1;
+                }
+                for w in t.points.windows(2) {
+                    travel_length += dist3(w[0], w[1]);
+                }
+                if let Some(ref wp) = t.wipe_points {
+                    for w in wp.windows(2) {
+                        travel_length += dist3(w[0], w[1]);
+                    }
+                }
+                let mut flagged = false;
+                let mut check_pts = |pts: &[Vec3]| {
+                    for &p in pts {
+                        has_xy_pts = true;
+                        xy_min_x = xy_min_x.min(p[0]);
+                        xy_max_x = xy_max_x.max(p[0]);
+                        xy_min_y = xy_min_y.min(p[1]);
+                        xy_max_y = xy_max_y.max(p[1]);
+                        max_z = max_z.max(p[2]);
+                        if !flagged
+                            && (p[0] < xmin_b - 1e-6
+                                || p[0] > xmax_b + 1e-6
+                                || p[1] < ymin_b - 1e-6
+                                || p[1] > ymax_b + 1e-6
+                                || p[2] <= 0.0
+                                || p[2] > machine.printable_height + 1e-6)
+                        {
+                            flagged = true;
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "outside_printable_area".into(),
+                                message: format!(
+                                    "TravelMove point ({:.2}, {:.2}, {:.2}) outside printable volume",
+                                    p[0], p[1], p[2]
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(t.provenance.feature_id.clone()),
+                                location_xyz: Some(p),
+                                metric: None,
+                            });
+                        }
+                    }
+                };
+                check_pts(&t.points);
+                if let Some(ref wp) = t.wipe_points {
+                    check_pts(wp);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Check 2 (3D Printhead Clearance Cone Collision) &
+    // Check 3 (Order-Aware Overhang, Bridge & Sideways-Ledge)
+    // ------------------------------------------------------------------
+    let mut collision_count = 0usize;
+    let mut overhang_bad_len = 0.0;
+    let mut non_bed_extrude_len = 0.0;
+
+    if has_xy_pts {
+        let pad = machine.printhead.shroud_radius + 4.0;
+        let gx_min = xy_min_x - pad;
+        let gx_max = xy_max_x + pad;
+        let gy_min = xy_min_y - pad;
+        let gy_max = xy_max_y + pad;
+
+        let span_x = (gx_max - gx_min).max(1.0);
+        let span_y = (gy_max - gy_min).max(1.0);
+        let mut cell = 0.45_f64;
+        let max_dim = 560.0_f64;
+        if span_x.max(span_y) / cell > max_dim {
+            cell = span_x.max(span_y) / max_dim;
+        }
+        let inv_cell = 1.0 / cell;
+
+        let nx = (span_x / cell).ceil() as usize + 2;
+        let ny = (span_y / cell).ceil() as usize + 2;
+        // Multi-interval 3D Z-occupancy per XY cell: sorted non-overlapping (z_lo, z_hi, stamp)
+        let mut z_grid: Vec<Vec<(f64, f64, i32)>> = vec![Vec::new(); ny * nx];
+
+        let tip_kernel = disk_offsets(machine.printhead.tip_radius, cell, 0.0, 1);
+        let shroud_kernel = build_shroud_kernel(machine, cell);
+        let min_shroud_clear = shroud_kernel
+            .iter()
+            .map(|&(_, _, c)| c)
+            .fold(1e9_f64, f64::min);
+
+        let support_r = (2.5 * machine.nozzle_diameter).max(1.5);
+        let sup_kernel = disk_offsets(support_r, cell, 0.0, 1);
+
+        let recent_steps = ((2.0 / cell).ceil() as i32).max(4);
+        let mut global_step: i32 = 0;
+        let mut max_deposited_z = 0.0_f64;
+
+        let shroud_stride = ((1.0 / cell).round() as usize).max(1);
+        let default_lh = (0.5 * machine.nozzle_diameter).max(0.2);
+
+        // Reusable scratch buffers (zero heap allocations in inner loops)
+        let mut s_pts: Vec<Vec3> = Vec::with_capacity(512);
+        let mut s_ds: Vec<f64> = Vec::with_capacity(512);
+        let mut s_lh: Vec<f64> = Vec::with_capacity(512);
+        let mut s_lw: Vec<f64> = Vec::with_capacity(512);
+        let mut iy_all: Vec<isize> = Vec::with_capacity(512);
+        let mut ix_all: Vec<isize> = Vec::with_capacity(512);
+        let mut in_air_flags: Vec<bool> = Vec::with_capacity(512);
+        let mut steep_flags: Vec<bool> = Vec::with_capacity(512);
+
+        let check_shroud_slice = |z_grid: &[Vec<(f64, f64, i32)>],
+                                  pts: &[Vec3],
+                                  iys: &[isize],
+                                  ixs: &[isize],
+                                  max_dep_z: f64|
+         -> (Option<Vec3>, f64) {
+            if shroud_kernel.is_empty() || pts.is_empty() {
+                return (None, 0.0);
+            }
+            let mut worst_pen = 0.0_f64;
+            let mut worst_loc: Option<Vec3> = None;
+            let mut ci = 0usize;
+            while ci < pts.len() {
+                let p = pts[ci];
+                if max_dep_z > p[2] + min_shroud_clear {
+                    let cy = iys[ci];
+                    let cx = ixs[ci];
+                    for &(dy, dx, cz) in &shroud_kernel {
+                        let yy = cy + dy;
+                        let xx = cx + dx;
+                        if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
+                            let intervals = &z_grid[yy as usize * nx + xx as usize];
+                            if let Some(&(_, z_hi, _)) = intervals.last() {
+                                let pen = z_hi - (p[2] + cz);
+                                if pen > worst_pen {
+                                    worst_pen = pen;
+                                    worst_loc = Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                ci += shroud_stride;
+            }
+            (worst_loc, worst_pen)
+        };
+
+        for (idx, node) in nodes.iter().enumerate() {
+            match node {
+                IRNode::Extrude(path) => {
+                    if path.points.is_empty() {
+                        continue;
+                    }
+                    sample_polyline(
+                        &path.points,
+                        cell,
+                        Some(&path.recipe.layer_height),
+                        Some(&path.recipe.line_width),
+                        &mut s_pts,
+                        &mut s_ds,
+                        &mut s_lh,
+                        &mut s_lw,
+                    );
+                    let n_samp = s_pts.len();
+                    iy_all.clear();
+                    ix_all.clear();
+                    for &p in &s_pts {
+                        let ix = (((p[0] - gx_min) * inv_cell) as isize).clamp(0, nx as isize - 1);
+                        let iy = (((p[1] - gy_min) * inv_cell) as isize).clamp(0, ny as isize - 1);
+                        ix_all.push(ix);
+                        iy_all.push(iy);
+                    }
+
+                    in_air_flags.clear();
+                    in_air_flags.resize(n_samp, false);
+                    steep_flags.clear();
+                    steep_flags.resize(n_samp, false);
+
+                    let mut tip_hit_loc: Option<Vec3> = None;
+                    let mut tip_hit_pen = 0.0_f64;
+                    let mut shroud_hit_loc: Option<Vec3> = None;
+                    let mut shroud_hit_pen = 0.0_f64;
+
+                    let chunk = ((1.6 / cell).round() as usize).max(4);
+                    let mut start_k = 0usize;
+                    while start_k < n_samp {
+                        let end_k = (start_k + chunk).min(n_samp);
+
+                        // Shroud check on chunk before stamping
+                        let mut min_z_chunk = f64::INFINITY;
+                        for k in start_k..end_k {
+                            min_z_chunk = min_z_chunk.min(s_pts[k][2]);
+                        }
+                        if max_deposited_z > min_z_chunk + min_shroud_clear {
+                            let (loc, pen) = check_shroud_slice(
+                                &z_grid,
+                                &s_pts[start_k..end_k],
+                                &iy_all[start_k..end_k],
+                                &ix_all[start_k..end_k],
+                                max_deposited_z,
+                            );
+                            if let Some(l) = loc {
+                                if pen > shroud_hit_pen {
+                                    shroud_hit_pen = pen;
+                                    shroud_hit_loc = Some(l);
+                                }
+                            }
+                        }
+
+                        for k in start_k..end_k {
+                            let p = s_pts[k];
+                            let z_k = p[2];
+                            let lh_k = s_lh[k];
+                            let lw_k = s_lw[k];
+                            let iy_k = iy_all[k];
+                            let ix_k = ix_all[k];
+                            let cutoff_step = global_step + (k - start_k) as i32 - recent_steps;
+
+                            // Nozzle tip collision check against 3D Z-intervals (allows air cavities under arches)
+                            let z_tip_tol = z_k + 0.5 * lh_k;
+                            for &(dy, dx, _) in &tip_kernel {
+                                let yy = iy_k + dy;
+                                let xx = ix_k + dx;
+                                if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
+                                    let cell_idx = yy as usize * nx + xx as usize;
+                                    for &(z_lo, z_hi, st) in &z_grid[cell_idx] {
+                                        if st < cutoff_step
+                                            && z_lo <= z_tip_tol
+                                            && z_hi > z_tip_tol + 0.02
+                                        {
+                                            let pen = z_hi - z_tip_tol;
+                                            if pen > tip_hit_pen {
+                                                tip_hit_pen = pen;
+                                                tip_hit_loc = Some(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Check 3: Order-aware overhang, bridge & sideways-ledge
+                            if z_k > 1.6 * lh_k && !matches!(path.role, Role::Skirt | Role::Brim) {
+                                non_bed_extrude_len += s_ds[k];
+                                let mut any_old = false;
+                                let mut z_near = 0.0_f64;
+                                let mut has_near = false;
+                                let mut has_ledge_sup = false;
+                                let mut min_below_step = f64::INFINITY;
+                                let mut min_any_step = f64::INFINITY;
+
+                                let z_floor = z_k - 2.2 * lh_k;
+                                let z_below_ceil = z_k - 0.05 * lh_k;
+                                let z_near_ceil = z_k + 0.05 * lh_k;
+                                let z_wall_ceil = z_k + 0.25 * lh_k;
+                                let near_r = 1.15 * lw_k;
+                                let ledge_r = (0.95 * lw_k).max(cell * 1.05);
+
+                                for &(dy, dx, d) in &sup_kernel {
+                                    let yy = iy_k + dy;
+                                    let xx = ix_k + dx;
+                                    if yy >= 0
+                                        && (yy as usize) < ny
+                                        && xx >= 0
+                                        && (xx as usize) < nx
+                                    {
+                                        let cell_idx = yy as usize * nx + xx as usize;
+                                        for &(_z_lo, z_hi, st) in &z_grid[cell_idx] {
+                                            if st < cutoff_step {
+                                                any_old = true;
+                                                // Strictly below/at z_k; ignore taller walls above z_k + 0.25 * lh
+                                                if d <= near_r && z_hi <= z_near_ceil {
+                                                    if !has_near || z_hi > z_near {
+                                                        z_near = z_hi;
+                                                        has_near = true;
+                                                    }
+                                                }
+                                                if z_hi >= z_floor && z_hi <= z_wall_ceil {
+                                                    if d < min_any_step {
+                                                        min_any_step = d;
+                                                    }
+                                                    if d <= ledge_r {
+                                                        has_ledge_sup = true;
+                                                    }
+                                                    if z_hi < z_below_ceil && d < min_below_step {
+                                                        min_below_step = d;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !any_old {
+                                    if z_k > 2.2 * lh_k {
+                                        in_air_flags[k] = true;
+                                    }
+                                } else {
+                                    let z_n = if has_near { z_near } else { 0.0 };
+                                    if path.role == Role::SupportFreeLedge && has_ledge_sup {
+                                        // Sideways concentric ledge: held laterally by prior same-layer line
+                                    } else if z_k - z_n > 2.2 * lh_k {
+                                        in_air_flags[k] = true;
+                                    } else if path.role == Role::SupportFreeLedge {
+                                        if !has_ledge_sup && min_any_step > 1.1 * lw_k {
+                                            steep_flags[k] = true;
+                                        }
+                                    } else if min_below_step < f64::INFINITY {
+                                        if min_below_step > 1.1 * lw_k {
+                                            steep_flags[k] = true;
+                                        }
+                                    } else if min_any_step > 1.1 * lw_k {
+                                        steep_flags[k] = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Stamp chunk into 3D Z-interval grid
+                        for k in start_k..end_k {
+                            let z_k = s_pts[k][2];
+                            let z_lo = (z_k - s_lh[k]).max(0.0);
+                            let iy_k = iy_all[k];
+                            let ix_k = ix_all[k];
+                            let step_id = global_step + (k - start_k) as i32;
+                            let cidx = iy_k as usize * nx + ix_k as usize;
+                            stamp_z_interval(&mut z_grid[cidx], z_lo, z_k, step_id);
+
+                            if s_lw[k] > 1.1 * cell {
+                                for &(dy_n, dx_n) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                                    let ny_i = iy_k + dy_n;
+                                    let nx_i = ix_k + dx_n;
+                                    if ny_i >= 0
+                                        && (ny_i as usize) < ny
+                                        && nx_i >= 0
+                                        && (nx_i as usize) < nx
+                                    {
+                                        let nidx = ny_i as usize * nx + nx_i as usize;
+                                        stamp_z_interval(&mut z_grid[nidx], z_lo, z_k, step_id);
+                                    }
+                                }
+                            }
+                            if z_k > max_deposited_z {
+                                max_deposited_z = z_k;
+                            }
+                        }
+
+                        global_step += (end_k - start_k) as i32;
+                        start_k = end_k;
+                    }
+
+                    if let Some(loc) = tip_hit_loc {
+                        collision_count += 1;
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "nozzle_tip_collision".into(),
+                            message: format!(
+                                "Nozzle tip collides with previously deposited material (penetration {:.2} mm)",
+                                tip_hit_pen
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(path.provenance.feature_id.clone()),
+                            location_xyz: Some(loc),
+                            metric: Some(tip_hit_pen),
+                        });
+                    }
+                    if let Some(loc) = shroud_hit_loc {
+                        collision_count += 1;
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "printhead_shroud_collision".into(),
+                            message: format!(
+                                "Printhead cone/shroud collides with previously deposited material (penetration {:.2} mm)",
+                                shroud_hit_pen
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(path.provenance.feature_id.clone()),
+                            location_xyz: Some(loc),
+                            metric: Some(shroud_hit_pen),
+                        });
+                    }
+
+                    // Contiguous in-air spans
+                    let mut k = 0usize;
+                    while k < n_samp {
+                        if !in_air_flags[k] {
+                            k += 1;
+                            continue;
+                        }
+                        let mut j = k;
+                        let mut span_len = 0.0;
+                        while j < n_samp && in_air_flags[j] {
+                            span_len += s_ds[j];
+                            j += 1;
+                        }
+                        let mid_loc = s_pts[(k + j - 1) / 2];
+                        if span_len > 10.0 {
+                            let start_anchored = k > 0;
+                            let end_anchored = j < n_samp;
+                            if path.role == Role::Bridge {
+                                if !(start_anchored && end_anchored) {
+                                    overhang_bad_len += span_len;
+                                    errors.push(Issue {
+                                        severity: Severity::Error,
+                                        code: "unsupported_in_air".into(),
+                                        message: format!(
+                                            "Bridge span of {:.1} mm is not anchored at both ends",
+                                            span_len
+                                        ),
+                                        node_index: Some(idx),
+                                        feature_id: Some(path.provenance.feature_id.clone()),
+                                        location_xyz: Some(mid_loc),
+                                        metric: Some(span_len),
+                                    });
+                                } else {
+                                    if span_len > 35.0 {
+                                        warnings.push(Issue {
+                                            severity: Severity::Warning,
+                                            code: "bridge_too_long".into(),
+                                            message: format!(
+                                                "Bridge span {:.1} mm exceeds 35 mm recommended limit",
+                                                span_len
+                                            ),
+                                            node_index: Some(idx),
+                                            feature_id: Some(path.provenance.feature_id.clone()),
+                                            location_xyz: Some(mid_loc),
+                                            metric: Some(span_len),
+                                        });
+                                    }
+                                    if path.recipe.fan_speed < 80.0 {
+                                        warnings.push(Issue {
+                                            severity: Severity::Warning,
+                                            code: "bridge_low_fan".into(),
+                                            message: format!(
+                                                "Bridge printed with fan {:.0}% (< 80%)",
+                                                path.recipe.fan_speed
+                                            ),
+                                            node_index: Some(idx),
+                                            feature_id: Some(path.provenance.feature_id.clone()),
+                                            location_xyz: Some(mid_loc),
+                                            metric: Some(path.recipe.fan_speed),
+                                        });
+                                    }
+                                }
+                            } else {
+                                overhang_bad_len += span_len;
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "unsupported_in_air".into(),
+                                    message: format!(
+                                        "Non-bridge path ({}) prints in air for {:.1} mm (> 10 mm)",
+                                        path.role.as_str(),
+                                        span_len
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: Some(mid_loc),
+                                    metric: Some(span_len),
+                                });
+                            }
+                        }
+                        k = j;
+                    }
+
+                    // Contiguous steep overhang runs
+                    let mut worst_run = 0.0_f64;
+                    let mut worst_loc: Option<Vec3> = None;
+                    let mut k = 0usize;
+                    while k < n_samp {
+                        if !steep_flags[k] {
+                            k += 1;
+                            continue;
+                        }
+                        let mut j = k;
+                        let mut run_len = 0.0;
+                        while j < n_samp && steep_flags[j] {
+                            run_len += s_ds[j];
+                            j += 1;
+                        }
+                        overhang_bad_len += run_len;
+                        if run_len > worst_run {
+                            worst_run = run_len;
+                            worst_loc = Some(s_pts[(k + j - 1) / 2]);
+                        }
+                        k = j;
+                    }
+                    if worst_run >= 4.0 {
+                        warnings.push(Issue {
+                            severity: Severity::Warning,
+                            code: "overhang_too_steep".into(),
+                            message: format!(
+                                "Sustained steep overhang run of {:.1} mm (step > 1.1 * line_width)",
+                                worst_run
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(path.provenance.feature_id.clone()),
+                            location_xyz: worst_loc,
+                            metric: Some(worst_run),
+                        });
+                    }
+                }
+                IRNode::Travel(t) => {
+                    let mut t_tip_loc: Option<Vec3> = None;
+                    let mut t_tip_pen = 0.0_f64;
+                    let mut t_shroud_loc: Option<Vec3> = None;
+                    let mut t_shroud_pen = 0.0_f64;
+
+                    let slices: [Option<&[Vec3]>; 2] = [
+                        t.wipe_points.as_deref(),
+                        Some(t.points.as_slice()),
+                    ];
+                    for slice_opt in slices {
+                        let Some(pts_t) = slice_opt else {
+                            continue;
+                        };
+                        if pts_t.is_empty() {
+                            continue;
+                        }
+                        sample_polyline(
+                            pts_t,
+                            cell,
+                            None,
+                            None,
+                            &mut s_pts,
+                            &mut s_ds,
+                            &mut s_lh,
+                            &mut s_lw,
+                        );
+                        iy_all.clear();
+                        ix_all.clear();
+                        let mut min_z_t = f64::INFINITY;
+                        for &p in &s_pts {
+                            min_z_t = min_z_t.min(p[2]);
+                            let ix =
+                                (((p[0] - gx_min) * inv_cell) as isize).clamp(0, nx as isize - 1);
+                            let iy =
+                                (((p[1] - gy_min) * inv_cell) as isize).clamp(0, ny as isize - 1);
+                            ix_all.push(ix);
+                            iy_all.push(iy);
+                        }
+
+                        // Tip collision along travel (interval-aware, allows air cavities under arches)
+                        if max_deposited_z > min_z_t + 0.5 * default_lh {
+                            for k in 0..s_pts.len() {
+                                let p = s_pts[k];
+                                let z_k = p[2];
+                                let z_tip_tol = z_k + 0.5 * default_lh;
+                                if max_deposited_z <= z_tip_tol {
+                                    continue;
+                                }
+                                let iy_k = iy_all[k];
+                                let ix_k = ix_all[k];
+                                for &(dy, dx, _) in &tip_kernel {
+                                    let yy = iy_k + dy;
+                                    let xx = ix_k + dx;
+                                    if yy >= 0
+                                        && (yy as usize) < ny
+                                        && xx >= 0
+                                        && (xx as usize) < nx
+                                    {
+                                        for &(z_lo, z_hi, _) in &z_grid[yy as usize * nx + xx as usize]
+                                        {
+                                            if z_lo <= z_tip_tol && z_hi > z_tip_tol {
+                                                let pen = z_hi - z_tip_tol;
+                                                if pen > t_tip_pen {
+                                                    t_tip_pen = pen;
+                                                    t_tip_loc = Some(p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Shroud collision along travel
+                        if max_deposited_z > min_z_t + min_shroud_clear {
+                            let (loc, pen) = check_shroud_slice(
+                                &z_grid,
+                                &s_pts,
+                                &iy_all,
+                                &ix_all,
+                                max_deposited_z,
+                            );
+                            if let Some(l) = loc {
+                                if pen > t_shroud_pen {
+                                    t_shroud_pen = pen;
+                                    t_shroud_loc = Some(l);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(loc) = t_tip_loc {
+                        collision_count += 1;
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "travel_collision".into(),
+                            message: format!(
+                                "Travel move collides with previously deposited material (penetration {:.2} mm)",
+                                t_tip_pen
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(t.provenance.feature_id.clone()),
+                            location_xyz: Some(loc),
+                            metric: Some(t_tip_pen),
+                        });
+                    }
+                    if let Some(loc) = t_shroud_loc {
+                        collision_count += 1;
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "travel_shroud_collision".into(),
+                            message: format!(
+                                "Travel move printhead shroud collides with previously deposited material (penetration {:.2} mm)",
+                                t_shroud_pen
+                            ),
+                            node_index: Some(idx),
+                            feature_id: Some(t.provenance.feature_id.clone()),
+                            location_xyz: Some(loc),
+                            metric: Some(t_shroud_pen),
+                        });
+                    }
+                }
+                IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Check 4: Volumetric Flow & Kinematics
+    // ------------------------------------------------------------------
+    let kin = simulate_kinematics(nodes, machine);
+    if kin.peak_volumetric_flow > machine.max_volumetric_flow * 1.02 {
+        warnings.push(Issue {
+            severity: Severity::Warning,
+            code: "volumetric_flow_exceeded".into(),
+            message: format!(
+                "Peak volumetric flow {:.2} mm^3/s exceeds machine limit {:.2} mm^3/s",
+                kin.peak_volumetric_flow, machine.max_volumetric_flow
+            ),
+            node_index: kin.max_flow_node_index,
+            feature_id: None,
+            location_xyz: None,
+            metric: Some(kin.peak_volumetric_flow),
+        });
+    }
+    if kin.stutter_ratio > 0.25 {
+        warnings.push(Issue {
+            severity: Severity::Warning,
+            code: "kinematic_stutter".into(),
+            message: format!(
+                "Kinematic stutter ratio {:.1}% ({} short segments severely acceleration-starved)",
+                kin.stutter_ratio * 100.0,
+                kin.stutter_segment_count
+            ),
+            node_index: None,
+            feature_id: None,
+            location_xyz: None,
+            metric: Some(kin.stutter_ratio),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Check 5: Thermal Layer-Time
+    // ------------------------------------------------------------------
+    let mut min_layer_time_s: Option<f64> = None;
+    let mut extruding_layers: Vec<i32> = kin.layer_extrude_speeds.keys().copied().collect();
+    extruding_layers.sort_unstable();
+    if extruding_layers.len() > 1 {
+        let first_layer = extruding_layers[0];
+        let fast_threshold = machine.min_layer_time * 0.7;
+        let speed_threshold = machine.min_print_speed * 1.5;
+        for &lb in &extruding_layers {
+            if lb == first_layer {
+                continue;
+            }
+            let dt = kin.layer_times_s.get(&lb).copied().unwrap_or(0.0);
+            min_layer_time_s = Some(match min_layer_time_s {
+                Some(prev) => prev.min(dt),
+                None => dt,
+            });
+            let avg_spd = kin.layer_extrude_speeds.get(&lb).copied().unwrap_or(0.0);
+            if dt < fast_threshold && avg_spd > speed_threshold {
+                warnings.push(Issue {
+                    severity: Severity::Warning,
+                    code: "thermal_layer_too_fast".into(),
+                    message: format!(
+                        "Layer {} takes {:.2}s (< {:.2}s) while printing at {:.1} mm/s",
+                        lb, dt, fast_threshold, avg_spd
+                    ),
+                    node_index: None,
+                    feature_id: None,
+                    location_xyz: None,
+                    metric: Some(dt),
+                });
+            }
+        }
+    } else if extruding_layers.len() == 1 {
+        min_layer_time_s = Some(
+            kin.layer_times_s
+                .get(&extruding_layers[0])
+                .copied()
+                .unwrap_or(0.0),
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Check 6: Keep-Out Zone Travel Crossings
+    // ------------------------------------------------------------------
+    let mut keepout_violations = 0usize;
+    if !program.keepout_zones.is_empty() {
+        for (idx, node) in nodes.iter().enumerate() {
+            let IRNode::Travel(t) = node else {
+                continue;
+            };
+            let mut hit_zones: HashSet<&str> = HashSet::new();
+            for w in t.points.windows(2) {
+                let p0 = w[0];
+                let p1 = w[1];
+                let seg_z_min = p0[2].min(p1[2]);
+                let seg_z_max = p0[2].max(p1[2]);
+                let a = [p0[0], p0[1]];
+                let b = [p1[0], p1[1]];
+                for zone in &program.keepout_zones {
+                    if zone.polygon_xy.len() < 3 || hit_zones.contains(zone.name.as_str()) {
+                        continue;
+                    }
+                    if seg_z_max < zone.z_min || seg_z_min > zone.z_max {
+                        continue;
+                    }
+                    if segment_intersects_polygon(a, b, &zone.polygon_xy) {
+                        hit_zones.insert(zone.name.as_str());
+                        keepout_violations += 1;
+                        let mid = [
+                            0.5 * (p0[0] + p1[0]),
+                            0.5 * (p0[1] + p1[1]),
+                            0.5 * (p0[2] + p1[2]),
+                        ];
+                        errors.push(Issue {
+                            severity: Severity::Error,
+                            code: "travel_crosses_keepout".into(),
+                            message: format!("TravelMove crosses keep-out zone '{}'", zone.name),
+                            node_index: Some(idx),
+                            feature_id: Some(t.provenance.feature_id.clone()),
+                            location_xyz: Some(mid),
+                            metric: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Check 7: Stability CoM vs 1st-Layer Convex Hull & Bed-Slinger Slenderness
+    // ------------------------------------------------------------------
+    let mut first_layer_xy: Vec<Vec2> = Vec::new();
+    let mut com_num = [0.0_f64; 3];
+    let mut com_den = 0.0_f64;
+
+    for node in nodes {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.points.len() < 2 {
+            continue;
+        }
+        let mut lh_max = 0.0_f64;
+        for k in 0..(path.points.len() - 1) {
+            let p0 = path.points[k];
+            let p1 = path.points[k + 1];
+            let seg_len = dist3(p0, p1);
+            let lw = path.recipe.line_width.at(k);
+            let lh = path.recipe.layer_height.at(k);
+            lh_max = lh_max.max(lh);
+            let w = seg_len * lw * lh * path.recipe.flow_ratio;
+            com_num[0] += 0.5 * (p0[0] + p1[0]) * w;
+            com_num[1] += 0.5 * (p0[1] + p1[1]) * w;
+            com_num[2] += 0.5 * (p0[2] + p1[2]) * w;
+            com_den += w;
+        }
+        let bed_z_thresh = (1.6 * lh_max).max(min_z + 0.5 * lh_max);
+        for &p in &path.points {
+            if p[2] <= bed_z_thresh {
+                first_layer_xy.push([p[0], p[1]]);
+            }
+        }
+    }
+
+    if !first_layer_xy.is_empty() && com_den > 1e-9 {
+        let com = [com_num[0] / com_den, com_num[1] / com_den, com_num[2] / com_den];
+        if first_layer_xy.len() >= 3 {
+            let hull = convex_hull_2d(&first_layer_xy);
+            if hull.len() >= 3 && polygon_area_2d(&hull) > 1e-6 {
+                let com_xy = [com[0], com[1]];
+                if !point_in_polygon(com_xy, &hull) {
+                    let dist = point_to_polygon_boundary_dist(com_xy, &hull);
+                    if dist > 0.5 {
+                        warnings.push(Issue {
+                            severity: Severity::Warning,
+                            code: "stability_tip_risk".into(),
+                            message: format!(
+                                "Part center of mass ({:.1}, {:.1}) lies {:.1} mm outside first-layer support footprint",
+                                com[0], com[1], dist
+                            ),
+                            node_index: None,
+                            feature_id: None,
+                            location_xyz: Some(com),
+                            metric: Some(dist),
+                        });
+                    }
+                }
+            }
+        }
+        if machine.bed_slinger_y {
+            let mut y_min = f64::INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            for &p in &first_layer_xy {
+                y_min = y_min.min(p[1]);
+                y_max = y_max.max(p[1]);
+            }
+            let y_depth = y_max - y_min;
+            if y_depth > 1e-6 {
+                let slenderness = max_z / y_depth;
+                if slenderness > 18.0 {
+                    warnings.push(Issue {
+                        severity: Severity::Warning,
+                        code: "bed_slinger_shaking".into(),
+                        message: format!(
+                            "Part Y-slenderness ratio {:.1} (> 18) on bed-slinger machine '{}' risks Y-axis ringing/detachment",
+                            slenderness, machine.name
+                        ),
+                        node_index: None,
+                        feature_id: None,
+                        location_xyz: None,
+                        metric: Some(slenderness),
+                    });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Check 8: Visible Unwiped Stringing Risk
+    // ------------------------------------------------------------------
+    let mut unwiped_visible_travels = 0usize;
+    let mut prev_extrude_role: Option<Role> = None;
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            IRNode::Extrude(p) => {
+                prev_extrude_role = Some(p.role);
+            }
+            IRNode::Travel(t) => {
+                let next_extrude_role = nodes[(idx + 1)..].iter().find_map(|n| match n {
+                    IRNode::Extrude(p) => Some(p.role),
+                    _ => None,
+                });
+                let touches_visible = prev_extrude_role.is_some_and(|r| r.is_visible_surface())
+                    || next_extrude_role.is_some_and(|r| r.is_visible_surface());
+                let xy_dist: f64 = t.points.windows(2).map(|w| dist_xy(w[0], w[1])).sum();
+                if touches_visible && xy_dist > 2.0 && t.wipe_points.is_none() {
+                    unwiped_visible_travels += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let visible_stringing_risk = 1.0 - (-0.15 * unwiped_visible_travels as f64).exp();
+    if unwiped_visible_travels >= 3 {
+        warnings.push(Issue {
+            severity: Severity::Warning,
+            code: "visible_stringing_risk".into(),
+            message: format!(
+                "{} unwiped travel moves (> 2.0 mm XY) start or end on visible surfaces",
+                unwiped_visible_travels
+            ),
+            node_index: None,
+            feature_id: None,
+            location_xyz: None,
+            metric: Some(unwiped_visible_travels as f64),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Check 9: Stress Alignment Metric (External Ground-Truth StressField or IR fallback)
+    // ------------------------------------------------------------------
+    let mut stress_num = 0.0_f64;
+    let mut stress_den = 0.0_f64;
+    if let Some(sf) = stress_field {
+        for node in nodes {
+            let IRNode::Extrude(path) = node else {
+                continue;
+            };
+            if path.points.len() < 2 {
+                continue;
+            }
+            for k in 0..(path.points.len() - 1) {
+                let p0 = path.points[k];
+                let p1 = path.points[k + 1];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let dz = p1[2] - p0[2];
+                let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if seg_len <= 1e-9 {
+                    continue;
+                }
+                let mid_pt = [
+                    0.5 * (p0[0] + p1[0]),
+                    0.5 * (p0[1] + p1[1]),
+                    0.5 * (p0[2] + p1[2]),
+                ];
+                let s = sf.direction_at(mid_pt);
+                let s_norm = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                if s_norm <= 1e-9 {
+                    continue;
+                }
+                let dot = ((dx * s[0] + dy * s[1] + dz * s[2]) / (seg_len * s_norm)).abs();
+                stress_num += dot * seg_len;
+                stress_den += seg_len;
+            }
+        }
+    } else {
+        for node in nodes {
+            let IRNode::Extrude(path) = node else {
+                continue;
+            };
+            let Some(ref sd) = path.stress_direction else {
+                continue;
+            };
+            if sd.is_empty() || path.points.len() < 2 {
+                continue;
+            }
+            for k in 0..(path.points.len() - 1) {
+                let p0 = path.points[k];
+                let p1 = path.points[k + 1];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let dz = p1[2] - p0[2];
+                let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if seg_len <= 1e-9 {
+                    continue;
+                }
+                let s = if sd.len() == 1 {
+                    sd[0]
+                } else {
+                    sd[k.min(sd.len() - 1)]
+                };
+                let s_norm = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                if s_norm <= 1e-9 {
+                    continue;
+                }
+                let dot = ((dx * s[0] + dy * s[1] + dz * s[2]) / (seg_len * s_norm)).abs();
+                stress_num += dot * seg_len;
+                stress_den += seg_len;
+            }
+        }
+    }
+    let stress_alignment = if stress_den > 1e-9 {
+        Some(stress_num / stress_den)
+    } else if stress_field.is_some() {
+        Some(0.0)
+    } else {
+        None
+    };
+
+    // ------------------------------------------------------------------
+    // Check 10: Target Geometry Fidelity (Coverage, Precision/Voids, BBox IoU, Extrude-Only Features)
+    // ------------------------------------------------------------------
+    let mut geometry_coverage: Option<f64> = None;
+    let mut geometry_precision: Option<f64> = None;
+    let mut geometry_bbox_iou: Option<f64> = None;
+    let mut missing_features: Vec<String> = Vec::new();
+
+    if let Some(tgt) = target {
+        let mut act_min = [f64::INFINITY; 3];
+        let mut act_max = [f64::NEG_INFINITY; 3];
+        let mut any_ext = false;
+
+        let cell_sz = tgt.coverage_radius_mm.max(0.5);
+        let inv_cell_sz = 1.0 / cell_sz;
+        let sample_step = if tgt.forbidden_points.is_empty() {
+            (tgt.coverage_radius_mm * 0.5).max(0.4)
+        } else {
+            (tgt.coverage_radius_mm * 0.25).max(0.25)
+        };
+        let mut spatial_grid: HashMap<(i32, i32, i32), Vec<Vec3>> = HashMap::new();
+        let mut present_features: HashSet<&str> = HashSet::new();
+
+        let mut tmp_pts: Vec<Vec3> = Vec::new();
+        let mut tmp_ds: Vec<f64> = Vec::new();
+        let mut tmp_a: Vec<f64> = Vec::new();
+        let mut tmp_b: Vec<f64> = Vec::new();
+
+        for node in nodes {
+            if let IRNode::Extrude(path) = node {
+                if path.points.is_empty() {
+                    continue;
+                }
+                if path.length() > 1e-6 {
+                    present_features.insert(path.provenance.feature_id.as_str());
+                }
+                any_ext = true;
+                sample_polyline(
+                    &path.points,
+                    sample_step,
+                    None,
+                    None,
+                    &mut tmp_pts,
+                    &mut tmp_ds,
+                    &mut tmp_a,
+                    &mut tmp_b,
+                );
+                for &p in &tmp_pts {
+                    for d in 0..3 {
+                        act_min[d] = act_min[d].min(p[d]);
+                        act_max[d] = act_max[d].max(p[d]);
+                    }
+                    let key = (
+                        (p[0] * inv_cell_sz).floor() as i32,
+                        (p[1] * inv_cell_sz).floor() as i32,
+                        (p[2] * inv_cell_sz).floor() as i32,
+                    );
+                    spatial_grid.entry(key).or_default().push(p);
+                }
+            }
+        }
+
+        let cov = if tgt.target_points.is_empty() {
+            1.0
+        } else if !any_ext {
+            0.0
+        } else {
+            let r_sq = tgt.coverage_radius_mm * tgt.coverage_radius_mm;
+            let mut covered = 0usize;
+            for &tp in &tgt.target_points {
+                let gx = (tp[0] * inv_cell_sz).floor() as i32;
+                let gy = (tp[1] * inv_cell_sz).floor() as i32;
+                let gz = (tp[2] * inv_cell_sz).floor() as i32;
+                let mut found = false;
+                'cell_search: for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if let Some(bucket) = spatial_grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                                for &sp in bucket {
+                                    let ddx = sp[0] - tp[0];
+                                    let ddy = sp[1] - tp[1];
+                                    let ddz = sp[2] - tp[2];
+                                    if ddx * ddx + ddy * ddy + ddz * ddz <= r_sq {
+                                        found = true;
+                                        break 'cell_search;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if found {
+                    covered += 1;
+                }
+            }
+            covered as f64 / tgt.target_points.len() as f64
+        };
+
+        if !tgt.forbidden_points.is_empty() {
+            let forbid_r = 0.5 * tgt.coverage_radius_mm;
+            let forbid_r_sq = forbid_r * forbid_r;
+            let mut violated = 0usize;
+            if any_ext {
+                for &fp in &tgt.forbidden_points {
+                    let gx = (fp[0] * inv_cell_sz).floor() as i32;
+                    let gy = (fp[1] * inv_cell_sz).floor() as i32;
+                    let gz = (fp[2] * inv_cell_sz).floor() as i32;
+                    let mut hit = false;
+                    'forbid_search: for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if let Some(bucket) = spatial_grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                                    for &sp in bucket {
+                                        let ddx = sp[0] - fp[0];
+                                        let ddy = sp[1] - fp[1];
+                                        let ddz = sp[2] - fp[2];
+                                        if ddx * ddx + ddy * ddy + ddz * ddz <= forbid_r_sq {
+                                            hit = true;
+                                            break 'forbid_search;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if hit {
+                        violated += 1;
+                    }
+                }
+            }
+            let prec = 1.0 - (violated as f64 / tgt.forbidden_points.len() as f64);
+            geometry_precision = Some(prec);
+            if prec < 0.85 {
+                errors.push(Issue {
+                    severity: Severity::Error,
+                    code: "target_geometry_void_filled".into(),
+                    message: format!(
+                        "Target geometry void/cavity filled: precision={:.1}% ({}/{} forbidden points violated within {:.2} mm)",
+                        prec * 100.0,
+                        violated,
+                        tgt.forbidden_points.len(),
+                        forbid_r
+                    ),
+                    node_index: None,
+                    feature_id: None,
+                    location_xyz: None,
+                    metric: Some(prec),
+                });
+            }
+        }
+
+        let iou = if any_ext {
+            bbox_iou_3d(act_min, act_max, tgt.bbox_min, tgt.bbox_max)
+        } else {
+            0.0
+        };
+
+        for req in &tgt.required_features {
+            if !present_features.contains(req.as_str()) {
+                missing_features.push(req.clone());
+            }
+        }
+
+        geometry_coverage = Some(cov);
+        geometry_bbox_iou = Some(iou);
+
+        if cov < 0.5
+            || extrude_length < 0.5 * tgt.min_extrude_length_mm
+            || !missing_features.is_empty()
+        {
+            errors.push(Issue {
+                severity: Severity::Error,
+                code: "target_geometry_mismatch".into(),
+                message: format!(
+                    "Target geometry mismatch: coverage={:.1}%, bbox_iou={:.1}%, extrude_len={:.1}/{:.1} mm, missing_features={:?}",
+                    cov * 100.0,
+                    iou * 100.0,
+                    extrude_length,
+                    tgt.min_extrude_length_mm,
+                    missing_features
+                ),
+                node_index: None,
+                feature_id: None,
+                location_xyz: None,
+                metric: Some(cov),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Check 11: Compiled G-code Audit
+    // ------------------------------------------------------------------
+    if let Some(comp) = compiled {
+        audit_compiled_gcode(comp, machine, &mut errors);
+    }
+
+    // ------------------------------------------------------------------
+    // Check 12: Declarative Machine Safety Envelopes & Raw Macro Safety Auditor
+    // ------------------------------------------------------------------
+    let mut exclusion_zone_violations = 0usize;
+    let mut macro_hazards = 0usize;
+
+    // 12a. Machine Exclusion Zones
+    if !machine.exclusion_zones.is_empty() {
+        for (idx, node) in nodes.iter().enumerate() {
+            match node {
+                IRNode::Extrude(path) => {
+                    let mut hit_zones: HashSet<usize> = HashSet::new();
+                    for w in path.points.windows(2) {
+                        let a = [w[0][0], w[0][1]];
+                        let b = [w[1][0], w[1][1]];
+                        for (z_idx, zone) in machine.exclusion_zones.iter().enumerate() {
+                            if zone.polygon_xy.len() < 3 || hit_zones.contains(&z_idx) {
+                                continue;
+                            }
+                            if segment_intersects_polygon(a, b, &zone.polygon_xy) {
+                                hit_zones.insert(z_idx);
+                                exclusion_zone_violations += 1;
+                                let mid = [
+                                    0.5 * (w[0][0] + w[1][0]),
+                                    0.5 * (w[0][1] + w[1][1]),
+                                    0.5 * (w[0][2] + w[1][2]),
+                                ];
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "exclusion_zone_violation".into(),
+                                    message: format!(
+                                        "ExtrudePath enters machine exclusion zone #{}",
+                                        z_idx
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: Some(mid),
+                                    metric: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                IRNode::Travel(t) => {
+                    let tag_lower = t.provenance.source_tag.to_lowercase();
+                    let feat_lower = t.provenance.feature_id.to_lowercase();
+                    let is_park_or_purge_prov = matches!(t.role, Role::ToolChange | Role::Pause)
+                        || tag_lower.contains("tool_change")
+                        || tag_lower.contains("pause")
+                        || feat_lower.contains("tool_change")
+                        || feat_lower.contains("pause");
+                    let touches_park_or_purge = t.points.first().is_some_and(|p| {
+                        dist2([p[0], p[1]], machine.park_position) <= 2.0
+                            || dist2([p[0], p[1]], machine.purge_position) <= 2.0
+                    }) || t.points.last().is_some_and(|p| {
+                        dist2([p[0], p[1]], machine.park_position) <= 2.0
+                            || dist2([p[0], p[1]], machine.purge_position) <= 2.0
+                    });
+                    if is_park_or_purge_prov && touches_park_or_purge {
+                        continue;
+                    }
+
+                    let mut hit_zones: HashSet<usize> = HashSet::new();
+                    let slices: [Option<&[Vec3]>; 2] = [
+                        t.wipe_points.as_deref(),
+                        Some(t.points.as_slice()),
+                    ];
+                    for slice_opt in slices {
+                        let Some(pts_t) = slice_opt else {
+                            continue;
+                        };
+                        for w in pts_t.windows(2) {
+                            let a = [w[0][0], w[0][1]];
+                            let b = [w[1][0], w[1][1]];
+                            for (z_idx, zone) in machine.exclusion_zones.iter().enumerate() {
+                                if zone.polygon_xy.len() < 3 || hit_zones.contains(&z_idx) {
+                                    continue;
+                                }
+                                if segment_intersects_polygon(a, b, &zone.polygon_xy) {
+                                    hit_zones.insert(z_idx);
+                                    exclusion_zone_violations += 1;
+                                    let mid = [
+                                        0.5 * (w[0][0] + w[1][0]),
+                                        0.5 * (w[0][1] + w[1][1]),
+                                        0.5 * (w[0][2] + w[1][2]),
+                                    ];
+                                    errors.push(Issue {
+                                        severity: Severity::Error,
+                                        code: "exclusion_zone_violation".into(),
+                                        message: format!(
+                                            "TravelMove enters machine exclusion zone #{}",
+                                            z_idx
+                                        ),
+                                        node_index: Some(idx),
+                                        feature_id: Some(t.provenance.feature_id.clone()),
+                                        location_xyz: Some(mid),
+                                        metric: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 12b. Extruder & Thermal Envelopes
+    {
+        let ext = &machine.extruder;
+        let nd = machine.nozzle_diameter;
+        let lw_min = ext.min_line_width_ratio * nd;
+        let lw_max = ext.max_line_width_ratio * nd;
+        let lh_min = ext.min_layer_height_ratio * nd;
+        let lh_max = ext.max_layer_height_ratio * nd;
+        let mut retract_err_count = 0usize;
+        let mut temp_err_count = 0usize;
+        let mut geom_warn_count = 0usize;
+
+        for (idx, node) in nodes.iter().enumerate() {
+            match node {
+                IRNode::Extrude(path) => {
+                    let r = &path.recipe;
+                    if r.retract_distance > ext.max_retract_distance + 1e-6 {
+                        retract_err_count += 1;
+                        if retract_err_count <= 5 {
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "unsafe_retraction_distance".into(),
+                                message: format!(
+                                    "Retraction distance {:.2} mm exceeds machine extruder limit {:.2} mm",
+                                    r.retract_distance, ext.max_retract_distance
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: path.points.first().copied(),
+                                metric: Some(r.retract_distance),
+                            });
+                        }
+                    }
+                    if r.nozzle_temp < ext.min_nozzle_temp - 1e-6
+                        || r.nozzle_temp > ext.max_nozzle_temp + 1e-6
+                    {
+                        temp_err_count += 1;
+                        if temp_err_count <= 5 {
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "unsafe_temperature".into(),
+                                message: format!(
+                                    "Nozzle temperature {:.1} C outside machine range [{:.1}, {:.1}] C",
+                                    r.nozzle_temp, ext.min_nozzle_temp, ext.max_nozzle_temp
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: path.points.first().copied(),
+                                metric: Some(r.nozzle_temp),
+                            });
+                        }
+                    }
+                    if r.bed_temp > ext.max_bed_temp + 1e-6 || r.bed_temp < -1e-6 {
+                        temp_err_count += 1;
+                        if temp_err_count <= 5 {
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "unsafe_temperature".into(),
+                                message: format!(
+                                    "Bed temperature {:.1} C exceeds machine limit {:.1} C",
+                                    r.bed_temp, ext.max_bed_temp
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: path.points.first().copied(),
+                                metric: Some(r.bed_temp),
+                            });
+                        }
+                    }
+                    let lw_bad = segment_value_min_max(&r.line_width)
+                        .is_some_and(|(lo, hi)| lo < lw_min - 1e-6 || hi > lw_max + 1e-6);
+                    let lh_bad = segment_value_min_max(&r.layer_height)
+                        .is_some_and(|(lo, hi)| lo < lh_min - 1e-6 || hi > lh_max + 1e-6);
+                    if lw_bad || lh_bad {
+                        geom_warn_count += 1;
+                        if geom_warn_count <= 5 {
+                            warnings.push(Issue {
+                                severity: Severity::Warning,
+                                code: "unsafe_extrusion_geometry".into(),
+                                message: format!(
+                                    "Extrusion geometry outside safe nozzle envelope (line_width [{:.2}, {:.2}] mm, layer_height [{:.2}, {:.2}] mm)",
+                                    lw_min, lw_max, lh_min, lh_max
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: path.points.first().copied(),
+                                metric: None,
+                            });
+                        }
+                    }
+                }
+                IRNode::Travel(t) => {
+                    if t.retract && t.retract_distance > ext.max_retract_distance + 1e-6 {
+                        retract_err_count += 1;
+                        if retract_err_count <= 5 {
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "unsafe_retraction_distance".into(),
+                                message: format!(
+                                    "Travel retraction distance {:.2} mm exceeds machine extruder limit {:.2} mm",
+                                    t.retract_distance, ext.max_retract_distance
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(t.provenance.feature_id.clone()),
+                                location_xyz: t.points.first().copied(),
+                                metric: Some(t.retract_distance),
+                            });
+                        }
+                    }
+                }
+                IRNode::ToolChange(tc) => {
+                    if let Some(temp) = tc.new_nozzle_temp {
+                        if temp < ext.min_nozzle_temp - 1e-6 || temp > ext.max_nozzle_temp + 1e-6 {
+                            temp_err_count += 1;
+                            if temp_err_count <= 5 {
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "unsafe_temperature".into(),
+                                    message: format!(
+                                        "ToolChange nozzle temperature {:.1} C outside machine range [{:.1}, {:.1}] C",
+                                        temp, ext.min_nozzle_temp, ext.max_nozzle_temp
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(tc.provenance.feature_id.clone()),
+                                    location_xyz: None,
+                                    metric: Some(temp),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 12c. Raw MacroEvent Safety Auditor
+    for (idx, node) in nodes.iter().enumerate() {
+        let IRNode::Macro(m) = node else {
+            continue;
+        };
+        if m.comment.to_lowercase().contains("fan pre-ramp")
+            || m.gcode.to_lowercase().contains("fan pre-ramp")
+        {
+            continue;
+        }
+
+        let mut unclosed_g91 = false;
+        let mut unclosed_m82 = false;
+        let mut saw_g28 = false;
+        let mut saw_mesh_restore = false;
+        let mut saw_blocking_wait = false;
+
+        for raw_line in m.gcode.lines() {
+            let code = match raw_line.find(';') {
+                Some(pos) => &raw_line[..pos],
+                None => raw_line,
+            }
+            .trim();
+            if code.is_empty() {
+                continue;
+            }
+            let upper = code.to_ascii_uppercase();
+            if upper.contains("BED_MESH_PROFILE") {
+                saw_mesh_restore = true;
+            }
+            for tok in upper.split_whitespace() {
+                if tok == "G91" {
+                    unclosed_g91 = true;
+                } else if tok == "G90" {
+                    unclosed_g91 = false;
+                } else if tok == "M82" {
+                    unclosed_m82 = true;
+                } else if tok == "M83" {
+                    unclosed_m82 = false;
+                } else if tok == "G28" {
+                    saw_g28 = true;
+                    saw_mesh_restore = false;
+                } else if tok == "M420" {
+                    saw_mesh_restore = true;
+                } else if tok == "M109" || tok == "M190" {
+                    saw_blocking_wait = true;
+                }
+            }
+        }
+
+        if unclosed_g91 || unclosed_m82 {
+            macro_hazards += 1;
+            let mut modes = Vec::new();
+            if unclosed_g91 {
+                modes.push("G91 without G90");
+            }
+            if unclosed_m82 {
+                modes.push("M82 without M83");
+            }
+            errors.push(Issue {
+                severity: Severity::Error,
+                code: "macro_modal_hazard".into(),
+                message: format!(
+                    "Raw MacroEvent leaves modal state corrupted ({})",
+                    modes.join(", ")
+                ),
+                node_index: Some(idx),
+                feature_id: Some(m.provenance.feature_id.clone()),
+                location_xyz: None,
+                metric: None,
+            });
+        }
+        if saw_g28 && !saw_mesh_restore {
+            macro_hazards += 1;
+            errors.push(Issue {
+                severity: Severity::Error,
+                code: "macro_mesh_wipe_hazard".into(),
+                message: "Raw MacroEvent executes G28 homing without restoring bed mesh (M420 or BED_MESH_PROFILE)".into(),
+                node_index: Some(idx),
+                feature_id: Some(m.provenance.feature_id.clone()),
+                location_xyz: None,
+                metric: None,
+            });
+        }
+        if saw_blocking_wait {
+            warnings.push(Issue {
+                severity: Severity::Warning,
+                code: "macro_blocking_wait".into(),
+                message: "Raw MacroEvent contains blocking thermal wait (M109/M190) mid-print".into(),
+                node_index: Some(idx),
+                feature_id: Some(m.provenance.feature_id.clone()),
+                location_xyz: None,
+                metric: None,
+            });
+        }
+    }
+
+    let total_motion_len = extrude_length + travel_length;
+    let travel_ratio = if total_motion_len > 1e-9 {
+        travel_length / total_motion_len
+    } else {
+        0.0
+    };
+    let overhang_bad_ratio = if non_bed_extrude_len > 1e-9 {
+        overhang_bad_len / non_bed_extrude_len
+    } else {
+        0.0
+    };
+
+    let metrics = VerificationMetrics {
+        total_time_s: kin.total_time_s,
+        extrude_length_mm: extrude_length,
+        travel_length_mm: travel_length,
+        travel_count,
+        retraction_count,
+        travel_ratio,
+        peak_volumetric_flow: kin.peak_volumetric_flow,
+        stutter_ratio: kin.stutter_ratio,
+        stress_alignment,
+        min_layer_time_s,
+        collision_count,
+        keepout_violations,
+        overhang_bad_ratio,
+        unwiped_visible_travels,
+        visible_stringing_risk,
+        has_pause_events: pause_count > 0,
+        has_tool_changes: tool_change_count > 0,
+        geometry_coverage,
+        geometry_precision,
+        geometry_bbox_iou,
+        missing_features,
+        exclusion_zone_violations,
+        macro_hazards,
+        max_z_mm: max_z,
+    };
+
+    VerificationReport {
+        ok: errors.is_empty(),
+        errors,
+        warnings,
+        metrics,
+        kinematics: kin,
+    }
+}
