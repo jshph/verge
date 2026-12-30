@@ -72,13 +72,15 @@ impl ActiveExtrude {
             ..ProcessRecipe::default()
         };
 
-        Some(IRNode::Extrude(ExtrudePath::new(
+        let mut ep = ExtrudePath::new(
             self.points,
             self.role,
             recipe,
             self.provenance,
-            closed,
-        )))
+            false,
+        );
+        ep.closed = closed;
+        Some(IRNode::Extrude(ep))
     }
 }
 
@@ -410,15 +412,18 @@ fn is_known_harmless_command(cmd_upper: &str) -> bool {
             | "M621"
             | "M622"
             | "M623"
+            | "M6211"
             | "M981"
             | "M983"
             | "M1002"
             | "M1004"
+            | "G180"
             | "BED_MESH_PROFILE"
             | "BED_MESH_CALIBRATE"
             | "EXCLUDE_OBJECT_DEFINE"
             | "EXCLUDE_OBJECT_START"
             | "EXCLUDE_OBJECT_END"
+            | "SET_PRINT_STATS_INFO"
             | "START_PRINT"
             | "PRINT_START"
             | "END_PRINT"
@@ -655,6 +660,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     let mut active_travel: Option<ActiveTravel> = None;
     let mut active_passthrough: Option<(String, Vec<String>)> = None;
     let mut pending_retract: Option<(f64, f64)> = None; // (distance_mm, speed_mm_s)
+    let mut pending_retract_lines: Vec<String> = Vec::new();
+    let mut pending_wipe_unretract = false;
 
     let make_prov = |feat: &str, layer: Option<usize>| -> Provenance {
         Provenance::new(feat, layer).with_tag("lifted_gcode")
@@ -690,8 +697,57 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
         }
     };
 
+    // Determine epilogue boundary: only treat lines after `last_extrude_idx` as `epilogue_raw`
+    // when an actual end-of-print / shutdown sequence is present (so synthetic snippets without
+    // end-gcode still lift trailing travels/hazards, while real slicer files never duplicate
+    // trailing wipes/retracts/end-gcode into both IR nodes and `epilogue_raw`).
+    let epilogue_start: Option<usize> = last_extrude_idx.and_then(|le| {
+        if le + 1 >= raw_lines.len() {
+            return None;
+        }
+        let has_epilogue_marker = raw_lines[le + 1..].iter().any(|&raw| {
+            let (code_raw, comment_opt) = match raw.find(';') {
+                Some(idx) => (&raw[..idx], Some(&raw[idx + 1..])),
+                None => (raw, None),
+            };
+            let is_end_comment = comment_opt.is_some_and(|c| {
+                let cu = c.trim().to_ascii_uppercase();
+                cu.contains("END_GCODE")
+                    || cu.contains("END GCODE")
+                    || cu.contains("EXECUTABLE_BLOCK_END")
+                    || cu.contains("END_OF_PRINT")
+                    || cu.contains("CONFIG_BLOCK_START")
+            });
+            if is_end_comment {
+                return true;
+            }
+            let code = strip_line_number_and_checksum(code_raw);
+            let mut toks = code.split_whitespace();
+            let first = toks.next().map(|t| t.to_ascii_uppercase()).unwrap_or_default();
+            if matches!(first.as_str(), "PRINT_END" | "END_PRINT" | "M84" | "M18") {
+                return true;
+            }
+            if matches!(first.as_str(), "M104" | "M140") {
+                let rest: Vec<&str> = toks.collect();
+                if parse_word_f64(&rest, b'S').is_some_and(|s| s <= 0.0) {
+                    return true;
+                }
+            }
+            false
+        });
+        if has_epilogue_marker {
+            Some(le + 1)
+        } else {
+            None
+        }
+    });
+
     for (line_idx, &raw_line) in raw_lines.iter().enumerate() {
         stats.lines_parsed += 1;
+
+        if epilogue_start.is_some_and(|es| line_idx >= es) {
+            continue;
+        }
 
         let in_preamble = preamble_end.is_some_and(|pe| line_idx < pe);
 
@@ -752,7 +808,12 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
             } else if starts_wipe {
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
-                active_passthrough = Some(("wipe".to_string(), Vec::new()));
+                let mut init_lines = Vec::new();
+                if pending_retract.take().is_some() {
+                    init_lines.append(&mut pending_retract_lines);
+                }
+                pending_wipe_unretract = true;
+                active_passthrough = Some(("wipe".to_string(), init_lines));
             }
         }
 
@@ -1106,6 +1167,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             ext.seg_speeds.push(cur_f);
                             ext.seg_flows.push(flow);
                         }
+                        pending_wipe_unretract = false;
                         seg_start = pt;
                     }
                 } else if de < -1e-6 && move_dist <= 1e-6 {
@@ -1122,6 +1184,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             pending_retract = Some((retract_dist, cur_f));
                         }
                     }
+                    pending_retract_lines.push(raw_line.to_string());
                 } else if de > 1e-6 && move_dist <= 1e-6 {
                     // Pure unretraction or toolchange purge
                     flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
@@ -1129,11 +1192,31 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         tr.unretract_speed = cur_f;
                         if tr.retract {
                             tr.unretract_extra = (de - tr.retract_distance).max(0.0);
-                        }
-                        if let Some(node) = tr.into_node() {
+                            if let Some(node) = tr.into_node() {
+                                nodes.push(node);
+                                stats.travel_moves += 1;
+                            }
+                        } else if pending_wipe_unretract {
+                            if let Some(node) = tr.into_node() {
+                                nodes.push(node);
+                                stats.travel_moves += 1;
+                            }
+                            nodes.push(IRNode::RawPassthrough {
+                                lines: vec![raw_line.to_string()],
+                                label: "unretract".to_string(),
+                            });
+                            pending_wipe_unretract = false;
+                        } else if let Some(node) = tr.into_node() {
                             nodes.push(node);
                             stats.travel_moves += 1;
                         }
+                        just_toolchanged = false;
+                    } else if pending_wipe_unretract {
+                        nodes.push(IRNode::RawPassthrough {
+                            lines: vec![raw_line.to_string()],
+                            label: "unretract".to_string(),
+                        });
+                        pending_wipe_unretract = false;
                         just_toolchanged = false;
                     } else if just_toolchanged {
                         if let Some(IRNode::ToolChange(tc)) = nodes.last_mut() {
@@ -1142,6 +1225,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         just_toolchanged = false;
                     } else {
                         pending_retract = None;
+                        pending_retract_lines.clear();
                     }
                 } else if move_dist > 1e-6 {
                     // Non-extruding travel move (skip initial homing/positioning before first extrusion)
@@ -1155,6 +1239,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     if active_travel.is_none() {
                         let (retract, r_dist, r_spd, wipe_flag) =
                             if let Some((pd, ps)) = pending_retract.take() {
+                                pending_retract_lines.clear();
                                 (true, pd + wipe_retract.unwrap_or(0.0), ps, wipe_retract.is_some())
                             } else if let Some(wd) = wipe_retract {
                                 (true, wd, cur_f, true)
@@ -1453,7 +1538,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 just_toolchanged = true;
             }
             other => {
-                if !is_known_harmless_command(other) {
+                if !is_known_harmless_command(other) && !other.starts_with('_') {
                     stats.unknown_commands += 1;
                 }
             }
@@ -1491,9 +1576,9 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
             program.preamble_raw = Some(raw_lines[..pe].join("\n"));
         }
     }
-    if let Some(le) = last_extrude_idx {
-        if le + 1 < raw_lines.len() {
-            program.epilogue_raw = Some(raw_lines[le + 1..].join("\n"));
+    if let Some(es) = epilogue_start {
+        if es < raw_lines.len() {
+            program.epilogue_raw = Some(raw_lines[es..].join("\n"));
         }
     }
     program
@@ -1552,6 +1637,7 @@ pub fn infer_machine_from_gcode(
     let mut notes: Vec<String> = Vec::new();
     let mut comment_kv: HashMap<String, String> = HashMap::new();
     let mut slicer_generator: Option<String> = None;
+    let mut banner_model: Option<String> = None;
 
     for raw_line in gcode.lines() {
         let trimmed = raw_line.trim_start();
@@ -1562,22 +1648,32 @@ pub fn infer_machine_from_gcode(
         if body.is_empty() {
             continue;
         }
-        if slicer_generator.is_none() {
-            let lower = body.to_ascii_lowercase();
-            if lower.contains("generated by") {
-                for name in [
-                    "OrcaSlicer",
-                    "PrusaSlicer",
-                    "BambuStudio",
-                    "Bambu Studio",
-                    "SuperSlicer",
-                    "Cura",
-                ] {
-                    if lower.contains(&name.to_ascii_lowercase()) {
-                        slicer_generator = Some(name.to_string());
-                        break;
+        let lower = body.to_ascii_lowercase();
+        if slicer_generator.is_none() && lower.contains("generated by") {
+            for name in [
+                "OrcaSlicer",
+                "PrusaSlicer",
+                "BambuStudio",
+                "Bambu Studio",
+                "SuperSlicer",
+                "Cura",
+            ] {
+                if lower.contains(&name.to_ascii_lowercase()) {
+                    slicer_generator = Some(name.to_string());
+                    break;
+                }
+            }
+        }
+        if banner_model.is_none() {
+            if let Some(pos) = lower.find("generated by") {
+                if let Some(for_rel) = lower[pos..].find(" for ") {
+                    let candidate = body[pos + for_rel + 5..].trim();
+                    if !candidate.is_empty() && candidate.len() <= 64 {
+                        banner_model = Some(candidate.to_string());
                     }
                 }
+            } else if lower.contains("cc2_start_gcode") {
+                banner_model = Some("Elegoo Centauri Carbon 2".to_string());
             }
         }
         if let Some((k, v)) = body.split_once('=') {
@@ -1613,7 +1709,8 @@ pub fn infer_machine_from_gcode(
     let model_opt = get_val(
         "SLIC3R_PRINTER_MODEL",
         &["printer_model", "printer_settings_id"],
-    );
+    )
+    .or_else(|| banner_model.clone().map(|m| (m, "gcode")));
     let settings_id_opt = get_val("SLIC3R_PRINTER_SETTINGS_ID", &["printer_settings_id"]);
     let bed_shape_opt = get_val("SLIC3R_BED_SHAPE", &["bed_shape", "printable_area"])
         .or_else(|| get_val("SLIC3R_PRINTABLE_AREA", &["printable_area"]));

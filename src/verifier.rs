@@ -581,6 +581,7 @@ fn audit_gcode_lines<'a>(
     let mut cur_e = 0.0_f64;
     let mut modal_f: Option<f64> = None;
     let mut in_toolchange_block = false;
+    let mut in_wipe_block = false;
     let mut in_epilogue = false;
     let max_retract_f = machine.max_retract_speed * 60.0 * 1.05;
     let mut retract_bug_count = 0usize;
@@ -633,6 +634,10 @@ fn audit_gcode_lines<'a>(
             })
         {
             in_toolchange_block = true;
+        }
+
+        if comment_upper.as_deref().is_some_and(|cu| cu == "WIPE_START") {
+            in_wipe_block = true;
         }
 
         let w = parse_gcode_words(raw);
@@ -710,9 +715,13 @@ fn audit_gcode_lines<'a>(
                     && matches!(w.g_val, Some(0) | Some(1))
                 {
                     let is_pure_retract_or_unretract = !w.has_xy && de.abs() > 1e-6;
-                    let is_wipe_retract = w.has_xy && de < -1e-6;
+                    let is_wipe_retract = (w.has_xy || in_wipe_block) && de < -1e-6;
 
-                    if is_pure_retract_or_unretract || is_wipe_retract {
+                    // Ignore sub-2-micron quantization dust inside wipe-while-retracting moves
+                    // (e.g. G1 X... Y... E-.00004 where 3-decimal XY rounding collapses xy_dist).
+                    let is_wipe_dust = is_wipe_retract && de.abs() < 0.002;
+
+                    if !is_wipe_dust && (is_pure_retract_or_unretract || is_wipe_retract) {
                         let (bad_f, reported_speed_mm_s) = if is_wipe_retract && xy_dist > 1e-4 {
                             // Wipe-while-retracting: modal F is XY wipe speed, not pure E speed.
                             match modal_f {
@@ -762,6 +771,10 @@ fn audit_gcode_lines<'a>(
                     }
                 }
             }
+        }
+
+        if comment_upper.as_deref().is_some_and(|cu| cu == "WIPE_END") {
+            in_wipe_block = false;
         }
 
         if first_tok_upper == "M621"
@@ -1137,6 +1150,23 @@ pub fn verify_program_with_stress(
         let shroud_stride = ((1.0 / cell).round() as usize).max(1);
         let default_lh = (0.5 * machine.nozzle_diameter).max(0.2);
 
+        // Precompute nominal max Z per layer_index in O(N) so multi-node scarf ramps
+        // (split across ;TYPE: changes like Outer wall -> Overhang wall) know the current layer's Z top.
+        let mut layer_max_z: HashMap<usize, f64> = HashMap::new();
+        for node in nodes {
+            if let IRNode::Extrude(ep) = node {
+                if let Some(li) = ep.provenance.layer_index {
+                    let z_hi = ep.points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                    if z_hi.is_finite() {
+                        layer_max_z
+                            .entry(li)
+                            .and_modify(|v| *v = v.max(z_hi))
+                            .or_insert(z_hi);
+                    }
+                }
+            }
+        }
+
         // Reusable scratch buffers (zero heap allocations in inner loops)
         let mut s_pts: Vec<Vec3> = Vec::with_capacity(512);
         let mut s_ds: Vec<f64> = Vec::with_capacity(512);
@@ -1237,6 +1267,20 @@ pub fn verify_program_with_stress(
                     let mut shroud_hit_loc: Option<Vec3> = None;
                     let mut shroud_hit_pen = 0.0_f64;
 
+                    let path_z_min = path.points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+                    let path_z_max = path.points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                    let path_lh_max = s_lh.iter().copied().fold(default_lh, f64::max);
+                    let layer_z_hi = path
+                        .provenance
+                        .layer_index
+                        .and_then(|li| layer_max_z.get(&li).copied())
+                        .unwrap_or(path_z_max)
+                        .max(path_z_max);
+                    let path_has_scarf_ramp = ((path_z_max - path_z_min) > 1e-4
+                        && (layer_z_hi - path_z_min) <= 1.25 * path_lh_max)
+                        || ((layer_z_hi - path_z_min) > 0.02
+                            && (layer_z_hi - path_z_min) <= 1.05 * path_lh_max);
+
                     let chunk = ((1.6 / cell).round() as usize).max(4);
                     let mut start_k = 0usize;
                     while start_k < n_samp {
@@ -1276,8 +1320,12 @@ pub fn verify_program_with_stress(
                             let ix_k = ix_all[k];
                             let cutoff_step = global_step + (k - start_k) as i32 - recent_steps;
 
-                            // Nozzle tip collision check against 3D Z-intervals (allows air cavities under arches)
-                            let z_tip_tol = z_k + 0.5 * lh_k;
+                            // Nozzle tip collision check against 3D Z-intervals (allows air cavities under arches
+                            // and same-layer scarf-seam Z ramps that intentionally dip inside the current layer)
+                            let mut z_tip_tol = z_k + 0.5 * lh_k;
+                            if path_has_scarf_ramp && z_k < layer_z_hi - 0.005 {
+                                z_tip_tol = z_tip_tol.max(layer_z_hi + 0.02);
+                            }
                             for &(dy, dx, _) in &tip_kernel {
                                 let yy = iy_k + dy;
                                 let xx = ix_k + dx;
@@ -1314,7 +1362,7 @@ pub fn verify_program_with_stress(
                                 let z_below_ceil = z_k - 0.05 * lh_k;
                                 let z_near_ceil = z_k + 0.05 * lh_k;
                                 let z_wall_ceil = z_k + 0.25 * lh_k;
-                                let near_r = 1.15 * lw_k;
+                                let near_r = (1.15 * lw_k).max(cell * 1.45);
                                 let ledge_r = (0.95 * lw_k).max(cell * 1.05);
 
                                 for &(dy, dx, d) in &sup_kernel {
@@ -1396,19 +1444,20 @@ pub fn verify_program_with_stress(
                                     }
                                 } else {
                                     let z_n = if has_near { z_near } else { 0.0 };
+                                    let steep_step_limit = (1.1 * lw_k).max(cell * 1.45);
                                     if path.role == Role::SupportFreeLedge && has_ledge_sup {
                                         // Sideways concentric ledge: held laterally by prior same-layer line
                                     } else if z_k - z_n > 2.2 * lh_k {
                                         in_air_flags[k] = true;
                                     } else if path.role == Role::SupportFreeLedge {
-                                        if !has_ledge_sup && min_any_step > 1.1 * lw_k {
+                                        if !has_ledge_sup && min_any_step > steep_step_limit {
                                             steep_flags[k] = true;
                                         }
                                     } else if min_below_step < f64::INFINITY {
-                                        if min_below_step > 1.1 * lw_k {
+                                        if min_below_step > steep_step_limit {
                                             steep_flags[k] = true;
                                         }
-                                    } else if min_any_step > 1.1 * lw_k {
+                                    } else if min_any_step > steep_step_limit {
                                         steep_flags[k] = true;
                                     }
                                 }
@@ -1508,16 +1557,49 @@ pub fn verify_program_with_stress(
                         }
                         let mid_loc = s_pts[(k + j - 1) / 2];
                         if span_len > 10.0 {
-                            let start_anchored = k > 0;
-                            let end_anchored = j < n_samp;
-                            if path.role == Role::Bridge {
+                            let mut start_anchored = k > 0;
+                            let mut end_anchored = j < n_samp;
+                            if path.role == Role::Overhang {
+                                // OrcaSlicer emits `;TYPE:Overhang wall` for 100% overhang / bridge perimeters
+                                // anchored to adjacent walls in neighboring nodes. Check adjacent Extrude nodes.
+                                if !start_anchored {
+                                    let p_start = s_pts[k];
+                                    let anchor_r = (2.0 * s_lw[k]).max(cell * 1.5);
+                                    if let Some(prev_end) = nodes[..idx].iter().rev().find_map(|n| match n {
+                                        IRNode::Extrude(ep) => ep.points.last().copied(),
+                                        _ => None,
+                                    }) {
+                                        if dist_xy(p_start, prev_end) <= anchor_r
+                                            && (p_start[2] - prev_end[2]).abs() <= 1.5 * s_lh[k]
+                                        {
+                                            start_anchored = true;
+                                        }
+                                    }
+                                }
+                                if !end_anchored {
+                                    let p_end = s_pts[j - 1];
+                                    let anchor_r = (2.0 * s_lw[j - 1]).max(cell * 1.5);
+                                    if let Some(next_start) = nodes[(idx + 1)..].iter().find_map(|n| match n {
+                                        IRNode::Extrude(ep) => ep.points.first().copied(),
+                                        _ => None,
+                                    }) {
+                                        if dist_xy(p_end, next_start) <= anchor_r
+                                            && (p_end[2] - next_start[2]).abs() <= 1.5 * s_lh[j - 1]
+                                        {
+                                            end_anchored = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if matches!(path.role, Role::Bridge | Role::Overhang) {
                                 if !(start_anchored && end_anchored) {
                                     overhang_bad_len += span_len;
                                     errors.push(Issue {
                                         severity: Severity::Error,
                                         code: "unsupported_in_air".into(),
                                         message: format!(
-                                            "Bridge span of {:.1} mm is not anchored at both ends",
+                                            "{} span of {:.1} mm is not anchored at both ends",
+                                            if path.role == Role::Bridge { "Bridge" } else { "Overhang" },
                                             span_len
                                         ),
                                         node_index: Some(idx),
@@ -1540,7 +1622,7 @@ pub fn verify_program_with_stress(
                                             metric: Some(span_len),
                                         });
                                     }
-                                    if path.recipe.fan_speed < 80.0 {
+                                    if path.role == Role::Bridge && path.recipe.fan_speed < 80.0 {
                                         warnings.push(Issue {
                                             severity: Severity::Warning,
                                             code: "bridge_low_fan".into(),
@@ -1683,12 +1765,89 @@ pub fn verify_program_with_stress(
                             iy_all.push(iy);
                         }
 
-                        // Tip collision along travel (interval-aware, allows air cavities under arches)
+                        // Detect vertical Z-descent into (or lift out of) a scarf-seam ramp endpoint (O(1) lookahead)
+                        let next_scarf_z_max: Option<(Vec3, f64)> = nodes[(idx + 1)..]
+                            .iter()
+                            .find_map(|n| match n {
+                                IRNode::Extrude(ep) => Some(ep),
+                                _ => None,
+                            })
+                            .and_then(|ep| {
+                                if ep.points.len() < 2 {
+                                    return None;
+                                }
+                                let z_lo = ep.points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+                                let z_hi_ep = ep.points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                                let z_hi = ep
+                                    .provenance
+                                    .layer_index
+                                    .and_then(|li| layer_max_z.get(&li).copied())
+                                    .unwrap_or(z_hi_ep)
+                                    .max(z_hi_ep);
+                                let lh_hi = segment_value_min_max(&ep.recipe.layer_height)
+                                    .map(|(_, hi)| hi)
+                                    .unwrap_or(default_lh)
+                                    .max(default_lh);
+                                if (z_hi - z_lo) > 0.02
+                                    && (z_hi - z_lo) <= 1.25 * lh_hi
+                                    && ep.points[0][2] < z_hi - 0.005
+                                {
+                                    Some((ep.points[0], z_hi))
+                                } else {
+                                    None
+                                }
+                            });
+                        let prev_scarf_z_max: Option<(Vec3, f64)> = nodes[..idx]
+                            .iter()
+                            .rev()
+                            .find_map(|n| match n {
+                                IRNode::Extrude(ep) => Some(ep),
+                                _ => None,
+                            })
+                            .and_then(|ep| {
+                                if ep.points.len() < 2 {
+                                    return None;
+                                }
+                                let z_lo = ep.points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+                                let z_hi_ep = ep.points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                                let z_hi = ep
+                                    .provenance
+                                    .layer_index
+                                    .and_then(|li| layer_max_z.get(&li).copied())
+                                    .unwrap_or(z_hi_ep)
+                                    .max(z_hi_ep);
+                                let lh_hi = segment_value_min_max(&ep.recipe.layer_height)
+                                    .map(|(_, hi)| hi)
+                                    .unwrap_or(default_lh)
+                                    .max(default_lh);
+                                let last = *ep.points.last().unwrap();
+                                if (z_hi - z_lo) > 0.02
+                                    && (z_hi - z_lo) <= 1.25 * lh_hi
+                                    && last[2] < z_hi - 0.005
+                                {
+                                    Some((last, z_hi))
+                                } else {
+                                    None
+                                }
+                            });
+
+                        // Tip collision along travel (interval-aware, allows air cavities under arches
+                        // and vertical descents/lifts at scarf-seam ramp endpoints)
                         if max_deposited_z > min_z_t + 0.5 * default_lh {
                             for k in 0..s_pts.len() {
                                 let p = s_pts[k];
                                 let z_k = p[2];
-                                let z_tip_tol = z_k + 0.5 * default_lh;
+                                let mut z_tip_tol = z_k + 0.5 * default_lh;
+                                if let Some((ns_pt, ns_z_hi)) = next_scarf_z_max {
+                                    if dist_xy(p, ns_pt) <= 0.15 && z_k < ns_z_hi {
+                                        z_tip_tol = z_tip_tol.max(ns_z_hi + 0.02);
+                                    }
+                                }
+                                if let Some((ps_pt, ps_z_hi)) = prev_scarf_z_max {
+                                    if dist_xy(p, ps_pt) <= 0.15 && z_k < ps_z_hi {
+                                        z_tip_tol = z_tip_tol.max(ps_z_hi + 0.02);
+                                    }
+                                }
                                 if max_deposited_z <= z_tip_tol {
                                     continue;
                                 }
@@ -2062,7 +2221,12 @@ pub fn verify_program_with_stress(
                 let touches_visible = prev_extrude_role.is_some_and(|r| r.is_visible_surface())
                     || next_extrude_role.is_some_and(|r| r.is_visible_surface());
                 let xy_dist: f64 = t.points.windows(2).map(|w| dist_xy(w[0], w[1])).sum();
-                if touches_visible && xy_dist > 2.0 && t.wipe_points.is_none() {
+                let preceded_by_wipe = idx > 0
+                    && matches!(
+                        &nodes[idx - 1],
+                        IRNode::RawPassthrough { label, .. } if label == "wipe"
+                    );
+                if touches_visible && xy_dist > 2.0 && t.wipe_points.is_none() && !preceded_by_wipe {
                     unwiped_visible_travels += 1;
                 }
             }
@@ -2543,8 +2707,13 @@ pub fn verify_program_with_stress(
                             });
                         }
                     }
+                    let eff_lw_min = if path.provenance.feature_id == "gap_infill" {
+                        (0.20 * machine.nozzle_diameter).min(lw_min)
+                    } else {
+                        lw_min
+                    };
                     let lw_bad = segment_value_min_max(&r.line_width)
-                        .is_some_and(|(lo, hi)| lo < lw_min - 1e-6 || hi > lw_max + 1e-6);
+                        .is_some_and(|(lo, hi)| lo < eff_lw_min - 1e-6 || hi > lw_max + 1e-6);
                     let lh_bad = segment_value_min_max(&r.layer_height)
                         .is_some_and(|(lo, hi)| lo < lh_min - 1e-6 || hi > lh_max + 1e-6);
                     let intentional_under_ext = path.contracts.iter().any(|c| {
