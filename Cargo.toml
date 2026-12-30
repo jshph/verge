@@ -1,10 +1,12 @@
 [package]
-name = "pathcraft"
+name = "verge"
 version = "0.2.0"
 edition = "2024"
 description = "Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and semantic toolpath compiler for 3D printing"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/jshph/verge"
+homepage = "https://github.com/jshph/verge"
 keywords = ["3d-printing", "gcode", "additive-manufacturing", "toolpath", "robotics"]
 categories = ["command-line-utilities", "science::robotics", "simulation"]
 exclude = ["crates/", "docs/", "examples/"]
@@ -16,7 +18,7 @@ preview = []
 full = ["gym", "preview"]
 
 [[bin]]
-name = "pathcraft"
+name = "verge"
 path = "src/main.rs"
 required-features = ["preview"]
 

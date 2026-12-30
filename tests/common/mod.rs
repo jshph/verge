@@ -4,16 +4,16 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 
-use pathcraft::env::{DefectAttribution, DefectReport, TaskSpec};
-use pathcraft::geometry::{
+use verge::env::{DefectAttribution, DefectReport, TaskSpec};
+use verge::geometry::{
     circle_xy, fill_polygon, offset_polygon, optimize_continuous_graph_stroke, rect_xy,
     segment_intersects_polygon,
 };
-use pathcraft::ir::{
+use verge::ir::{
     ExtrudePath, IRNode, KeepOutZone, PauseEvent, ProcessRecipe, Program, Provenance, Role,
     SegmentValue, StressField, TargetGeometry, Vec2, Vec3, dist2,
 };
-use pathcraft::machine::MachineProfile;
+use verge::machine::MachineProfile;
 
 // ---------------------------------------------------------------------------
 // Demo-only geometry & toolpath builders (formerly in src/optimizers.rs)

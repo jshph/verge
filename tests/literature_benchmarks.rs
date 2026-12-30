@@ -6,17 +6,17 @@
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use pathcraft::compiler::{CompileOptions, compile_program};
-use pathcraft::env::{TaskSpec, ToolpathEnv};
-use pathcraft::geometry::{
+use verge::compiler::{CompileOptions, compile_program};
+use verge::env::{TaskSpec, ToolpathEnv};
+use verge::geometry::{
     circle_xy, generate_fermat_spiral_fill, offset_polygon, polygon_signed_area,
 };
-use pathcraft::ir::{
+use verge::ir::{
     ExtrudePath, FunctionalContract, IRNode, ProcessRecipe, Program, Provenance, Role,
     SegmentValue, TargetGeometry, Vec2, Vec3,
 };
-use pathcraft::machine::{MachineProfile, MaterialProfile};
-use pathcraft::verifier::verify_program;
+use verge::machine::{MachineProfile, MaterialProfile};
+use verge::verifier::verify_program;
 
 #[test]
 fn test_concave_dumbbell_offset_splits_into_two_islands() {

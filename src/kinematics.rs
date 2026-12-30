@@ -1,4 +1,4 @@
-//! Klipper-style look-ahead motion planner and kinematic simulator for PathCraft IR.
+//! Klipper-style look-ahead motion planner and kinematic simulator for Verge IR.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

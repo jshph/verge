@@ -1,8 +1,10 @@
-# `pathcraft`
+# `verge`
+
+*Named for the horological **verge**—the escapement that governs discrete mechanical motion—and the physical **verge** (boundary) of safe machine limits.*
 
 Fast, single-binary **G-code safety linter**, **OrcaSlicer / PrusaSlicer post-processor**, **offline 3D previewer**, and **Python / Rust programmable toolpath compiler**.
 
-`pathcraft` complements your mesh slicer—catching bed/exclusion violations, modal leaks, volumetric flow overruns, thermal weld failures, and 3D printhead collisions in milliseconds, or letting you script and splice non-planar and variable-width toolpaths directly in Python or Rust.
+`verge` complements your mesh slicer—catching bed/exclusion violations, modal leaks, volumetric flow overruns, thermal weld failures, and 3D printhead collisions in milliseconds, or letting you script and splice non-planar and variable-width toolpaths directly in Python or Rust.
 
 ---
 
@@ -18,22 +20,22 @@ cargo install --path .
 
 ```bash
 # 1. Lint raw G-code or .gcode.3mf (exits 0 on pass, 1 on physical/safety errors; --json for CI)
-pathcraft check plate.gcode.3mf
+verge check plate.gcode.3mf
 
 # 2. Render an offline, zero-CDN 3D HTML5 toolpath & error/warning viewer
-pathcraft preview plate.gcode.3mf -o preview.html
+verge preview plate.gcode.3mf -o preview.html
 
 # 3. Drop into OrcaSlicer / PrusaSlicer / Bambu Studio → Print Settings → Output options → Post-processing scripts:
-pathcraft postprocess --scarf --fan-lookahead
+verge postprocess --scarf --fan-lookahead
 ```
 
-- `pathcraft postprocess` **verifies by default** before writing back (pass `--no-verify` to opt out), auto-infers the printer profile from slicer headers/env vars, and preserves firmware start/end G-code verbatim. Additional passes: `--cooling`, `--travel-opt`, `--report report.json`, `--preview preview.html`, `-o out.gcode`.
+- `verge postprocess` **verifies by default** before writing back (pass `--no-verify` to opt out), auto-infers the printer profile from slicer headers/env vars, and preserves firmware start/end G-code verbatim. Additional passes: `--cooling`, `--travel-opt`, `--report report.json`, `--preview preview.html`, `-o out.gcode`.
 - **Machine profiles:** inspect or export declarative JSON profiles (`a1-mini`, `p1s`, `voron`, `prusa-mk4`) with `PLA`, `PETG`, `ABS`, or `TPU` thermal parameters:
 
 ```bash
-pathcraft machine list
-pathcraft machine dump p1s --material petg > my_p1s_petg.json
-pathcraft check part.gcode --machine my_p1s_petg.json
+verge machine list
+verge machine dump p1s --material petg > my_p1s_petg.json
+verge check part.gcode --machine my_p1s_petg.json
 ```
 
 > **`.gcode.3mf` support:** The CLI reads and updates `Metadata/plate_*.gcode` inside `.gcode.3mf` archives via system `python3`'s stdlib `zipfile`; the Python package uses stdlib `zipfile` directly with zero extra dependencies.
@@ -45,14 +47,14 @@ pathcraft check part.gcode --machine my_p1s_petg.json
 Build the native PyO3 extension (requires Rust + `maturin`):
 
 ```bash
-cd crates/pathcraft-py && maturin develop --release
+cd crates/verge-py && maturin develop --release
 ```
 
 Lift any slicer `.gcode` or `.gcode.3mf`, inspect its coordinates, script a non-planar or variable-width region, splice it back into the plate, verify against physics, and preview in the browser (or inline in Jupyter/Colab via `_repr_html_`):
 
 ```python
 import math
-import pathcraft as pc
+import verge as pc
 
 prog = pc.Program.load("plate.gcode.3mf")          # auto-infers machine & keeps start/end G-code
 cx, cy = prog.center_xy
@@ -81,7 +83,7 @@ Runnable examples:
 
 ## 3. Rust Crate & Agent / CI Automation
 
-`pathcraft` is organized around a 7-module core plus optional Cargo features:
+`verge` is organized around a 7-module core plus optional Cargo features:
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -95,15 +97,15 @@ Runnable examples:
 
 ### Cargo Features
 
-- `preview` *(default)* — Offline self-contained HTML5 3D Canvas viewer (`pathcraft::preview`).
-- `gym` — Optional RL / hillclimbing `ToolpathEnv` with 3D defect attribution (`pathcraft::env`, `pathcraft::demos`).
+- `preview` *(default)* — Offline self-contained HTML5 3D Canvas viewer (`verge::preview`).
+- `gym` — Optional RL / hillclimbing `ToolpathEnv` with 3D defect attribution (`verge::env`, `verge::demos`).
 - `full` — Enables both `preview` and `gym`.
 
 ```toml
 [dependencies]
-pathcraft = { path = "." }                                # default = ["preview"]
-# pathcraft = { path = ".", default-features = false }    # core 7 modules only
-# pathcraft = { path = ".", features = ["full"] }         # core + preview + gym
+verge = { path = "." }                                # default = ["preview"]
+# verge = { path = ".", default-features = false }    # core 7 modules only
+# verge = { path = ".", features = ["full"] }         # core + preview + gym
 ```
 
 ### Further Reading

@@ -1,14 +1,14 @@
 use std::fs;
 use std::path::Path;
 
-use pathcraft::compiler::{CompileOptions, compile_program};
-use pathcraft::geometry::circle_xy;
-use pathcraft::ir::{
+use verge::compiler::{CompileOptions, compile_program};
+use verge::geometry::circle_xy;
+use verge::ir::{
     ExtrudePath, FunctionalContract, IRNode, ProcessRecipe, Program, Provenance, Role, SegmentValue,
 };
-use pathcraft::lifter::lift_gcode;
-use pathcraft::machine::MachineProfile;
-use pathcraft::verifier::{audit_raw_gcode, verify_program};
+use verge::lifter::lift_gcode;
+use verge::machine::MachineProfile;
+use verge::verifier::{audit_raw_gcode, verify_program};
 
 fn program_extrude_bounds(prog: &Program) -> ([f64; 3], [f64; 3], usize) {
     let mut bmin = [f64::INFINITY; 3];
@@ -29,7 +29,7 @@ fn program_extrude_bounds(prog: &Program) -> ([f64; 3], [f64; 3], usize) {
 }
 
 #[test]
-fn test_lifter_roundtrip_pathcraft_gcode() {
+fn test_lifter_roundtrip_verge_gcode() {
     let machine = MachineProfile::bambu_a1_mini();
     let mut recipe = ProcessRecipe::default();
     recipe.print_speed = SegmentValue::Scalar(35.0);

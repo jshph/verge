@@ -1,4 +1,4 @@
-//! `pathcraft` CLI binary: G-code safety linter, slicer post-processor, 3D previewer, and IR compiler.
+//! `verge` CLI binary: G-code safety linter, slicer post-processor, 3D previewer, and IR compiler.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -8,12 +8,12 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use pathcraft::compiler::{CompileOptions, CompileStats, compile_program};
-use pathcraft::ir::{IRNode, Program, Role};
-use pathcraft::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode};
-use pathcraft::machine::{MachineProfile, MaterialProfile};
-use pathcraft::preview::render_preview_html;
-use pathcraft::verifier::{VerificationReport, audit_raw_gcode, verify_program};
+use verge::compiler::{CompileOptions, CompileStats, compile_program};
+use verge::ir::{IRNode, Program, Role};
+use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode};
+use verge::machine::{MachineProfile, MaterialProfile};
+use verge::preview::render_preview_html;
+use verge::verifier::{VerificationReport, audit_raw_gcode, verify_program};
 
 #[derive(Serialize)]
 struct CheckJsonOutput {
@@ -44,16 +44,16 @@ struct PostprocessJsonReport {
 fn print_usage() {
     println!(
         "\
-pathcraft - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D previewer
+verge - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D previewer
 
 USAGE:
-    pathcraft check <file.gcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
-    pathcraft postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
-    pathcraft preview <file.gcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
-    pathcraft machine list
-    pathcraft machine dump <a1-mini|p1s|voron|prusa-mk4> [--material <pla|petg|abs|tpu>]
-    pathcraft --version | -V
-    pathcraft --help | -h
+    verge check <file.gcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
+    verge postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
+    verge preview <file.gcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
+    verge machine list
+    verge machine dump <a1-mini|p1s|voron|prusa-mk4> [--material <pla|petg|abs|tpu>]
+    verge --version | -V
+    verge --help | -h
 
 SUBCOMMANDS:
     check         Audit raw G-code (.gcode or .gcode.3mf) for safety, thermal, and kinematic issues.
@@ -67,8 +67,8 @@ SUBCOMMANDS:
     machine dump  Print a preset machine profile as pretty JSON to stdout.
 
 ADVANCED:
-    compile       Compile a PathCraft IR JSON program to G-code, verifying by default.
-                  Usage: pathcraft compile <program.json> [-o <out.gcode>] [--no-verify]
+    compile       Compile a Verge IR JSON program to G-code, verifying by default.
+                  Usage: verge compile <program.json> [-o <out.gcode>] [--no-verify]
 
 OPTIONS (postprocess):
     --no-verify             Skip verification before writing output (verified by default)
@@ -184,7 +184,7 @@ src = payload['src']
 dst = payload['dst']
 updates = {name: text.encode('utf-8') for name, text in payload['plates']}
 md5_updates = {name + '.md5': hashlib.md5(data).hexdigest().upper().encode('ascii') for name, data in updates.items()}
-tmp = dst + '.pathcraft.tmp'
+tmp = dst + '.verge.tmp'
 try:
     with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
         seen = set()
@@ -440,7 +440,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         };
 
         for note in &notes {
-            eprintln!("[pathcraft] {note}");
+            eprintln!("[verge] {note}");
         }
 
         let (mut prog, lift_stats) = lift_gcode(&gcode_text, machine);
@@ -471,10 +471,10 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         };
 
         if let Some(ref rep) = report {
-            eprintln!("[pathcraft] {plate_name}: {}", rep.summary());
+            eprintln!("[verge] {plate_name}: {}", rep.summary());
         } else {
             eprintln!(
-                "[pathcraft] {plate_name}: compiled {} lines ({} scarf seams, {} fan preramps)",
+                "[verge] {plate_name}: compiled {} lines ({} scarf seams, {} fan preramps)",
                 compiled.lines.len(),
                 compiled.stats.scarf_seams,
                 compiled.stats.fan_preramps
@@ -510,7 +510,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                     eprintln!("Error: failed to write report '{rp}': {err}");
                     return ExitCode::from(1);
                 }
-                eprintln!("[pathcraft] Wrote report: {rp}");
+                eprintln!("[verge] Wrote report: {rp}");
             }
             Err(err) => {
                 eprintln!("Error: failed to serialize report: {err}");
@@ -525,7 +525,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             eprintln!("Error: failed to write preview '{pp}': {err}");
             return ExitCode::from(1);
         }
-        eprintln!("[pathcraft] Wrote 3D preview: {pp}");
+        eprintln!("[verge] Wrote 3D preview: {pp}");
     }
 
     if opt_verify && !all_ok {
@@ -536,7 +536,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     if !should_write {
         let status = if all_ok { "PASS" } else { "FAIL" };
         eprintln!(
-            "[pathcraft] Verification {status} for '{in_path}' (no transform flags or -o set; file not modified)."
+            "[verge] Verification {status} for '{in_path}' (no transform flags or -o set; file not modified)."
         );
         return if all_ok {
             ExitCode::SUCCESS
@@ -551,7 +551,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     } else if let Some((_, gcode)) = updated_plates.first() {
-        let tmp_path = format!("{out_path}.pathcraft.tmp");
+        let tmp_path = format!("{out_path}.verge.tmp");
         if let Err(err) = fs::write(&tmp_path, gcode) {
             eprintln!("Error: failed to write temporary output '{tmp_path}': {err}");
             return ExitCode::from(1);
@@ -563,7 +563,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         }
     }
 
-    eprintln!("[pathcraft] Post-processed: {out_path}");
+    eprintln!("[verge] Post-processed: {out_path}");
     ExitCode::SUCCESS
 }
 
@@ -667,7 +667,7 @@ fn cmd_preview(args: &[String]) -> ExitCode {
         };
         if is_3mf && plates.len() > 1 {
             eprintln!(
-                "[pathcraft] Archive contains {} plates; previewing first plate '{}'",
+                "[verge] Archive contains {} plates; previewing first plate '{}'",
                 plates.len(),
                 plates[0].0
             );
@@ -685,7 +685,7 @@ fn cmd_preview(args: &[String]) -> ExitCode {
             }
         };
         for note in &notes {
-            eprintln!("[pathcraft] {note}");
+            eprintln!("[verge] {note}");
         }
         let (prog, _stats) = lift_gcode(gcode_text, machine);
         let rep = if no_verify {
@@ -800,7 +800,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         };
 
         for note in &notes {
-            eprintln!("[pathcraft] {note}");
+            eprintln!("[verge] {note}");
         }
 
         let (prog, stats) = lift_gcode(&text, machine);
@@ -827,7 +827,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 report,
             });
         } else {
-            println!("PathCraft Check: {label}");
+            println!("Verge Check: {label}");
             println!("Machine: {}", prog.machine.name);
             println!(
                 "Parsed: {} G-code lines | {} extrusion paths | {} travels | {} pauses | {} tool changes",
@@ -1087,7 +1087,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "machine" => cmd_machine(&args[1..]),
         "--version" | "-V" => {
-            println!("pathcraft {}", env!("CARGO_PKG_VERSION"));
+            println!("verge {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         "--help" | "-h" | "help" => {

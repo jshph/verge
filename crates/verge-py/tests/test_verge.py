@@ -1,4 +1,4 @@
-"""Tests for PathCraft Wave 2 Python API features:
+"""Tests for Verge Wave 2 Python API features:
 - Program.from_gcode (preamble/epilogue preservation + auto-inferred machine)
 - Program.splice_z (hybrid slicing Z-band replacement)
 - Program.preview / Compiled.preview (HTML5 3D canvas viewer)
@@ -14,7 +14,7 @@ from pathlib import Path as FsPath
 
 import pytest
 
-import pathcraft as pc
+import verge as pc
 
 
 def _sample_slicer_gcode() -> str:

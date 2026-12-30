@@ -5,14 +5,14 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use common::generate_nonplanar_stress_bracket;
-use pathcraft::compiler::{CompileOptions, compile_program};
-use pathcraft::env::{TaskSpec, ToolpathEnv, suggested_knobs_for_defect};
-use pathcraft::geometry::{fill_polygon, offset_polygon, polyhole_xy, rect_xy};
-use pathcraft::ir::{
+use verge::compiler::{CompileOptions, compile_program};
+use verge::env::{TaskSpec, ToolpathEnv, suggested_knobs_for_defect};
+use verge::geometry::{fill_polygon, offset_polygon, polyhole_xy, rect_xy};
+use verge::ir::{
     ExtrudePath, IRNode, ProcessRecipe, Program, Provenance, Role, SegmentValue, TargetGeometry,
     Vec3, dist2,
 };
-use pathcraft::machine::MachineProfile;
+use verge::machine::MachineProfile;
 
 fn make_weights(entries: &[(&str, f64)]) -> HashMap<String, f64> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()

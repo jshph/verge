@@ -3,13 +3,17 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "pathcraft"
+name = "verge"
 version = "0.2.0"
 requires-python = ">=3.10"
 description = "Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer (Rust/PyO3)"
 license = { text = "MIT" }
 
+[project.urls]
+Homepage = "https://github.com/jshph/verge"
+Repository = "https://github.com/jshph/verge"
+
 [tool.maturin]
 python-source = "python"
-module-name = "pathcraft._native"
+module-name = "verge._native"
 features = ["pyo3/extension-module"]

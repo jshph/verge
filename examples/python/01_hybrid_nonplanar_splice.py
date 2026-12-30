@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hybrid non-planar slicing example using PathCraft.
+"""Hybrid non-planar slicing example using Verge.
 
 Demonstrates lifting an OrcaSlicer G-code (or .gcode.3mf) file into Semantic IR,
 inspecting its spatial bounds, scripting a curved non-planar Z-band around the
@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-import pathcraft as pc
+import verge as pc
 
 
 def _make_sample_slicer_gcode(layers: int = 10, layer_h: float = 0.20) -> str:
@@ -59,7 +59,7 @@ def _make_sample_slicer_gcode(layers: int = 10, layer_h: float = 0.20) -> str:
 
 
 def main() -> None:
-    out_dir = Path(tempfile.gettempdir()) / "pathcraft_examples"
+    out_dir = Path(tempfile.gettempdir()) / "verge_examples"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load an existing .gcode / .gcode.3mf file (or a self-contained sample)

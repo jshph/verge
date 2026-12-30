@@ -1,4 +1,4 @@
-//! Physical, geometric, kinematic, thermal, target-fidelity, and G-code verifier for PathCraft programs.
+//! Physical, geometric, kinematic, thermal, target-fidelity, and G-code verifier for Verge programs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

@@ -1,4 +1,4 @@
-//! Zero-dependency self-contained HTML5 3D toolpath viewer for `pathcraft preview` and `postprocess`.
+//! Zero-dependency self-contained HTML5 3D toolpath viewer for `verge preview` and `postprocess`.
 
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -296,7 +296,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PathCraft 3D Preview — __TITLE__</title>
+<title>Verge 3D Preview — __TITLE__</title>
 <style>
   :root {
     --bg: #0b0f17;

@@ -1,6 +1,6 @@
-# Cutting-Edge Slicer & Toolpath Innovation Precedents for `pathcraft-rs`
+# Cutting-Edge Slicer & Toolpath Innovation Precedents for `verge`
 
-This brief synthesizes real-world FDM toolpath innovations from **OrcaSlicer**, **PrusaSlicer**, **Klipper**, **SIGGRAPH / academic manufacturing**, and expert FDM communities into concrete, implementable math and compiler/verifier passes for `pathcraft-rs`.
+This brief synthesizes real-world FDM toolpath innovations from **OrcaSlicer**, **PrusaSlicer**, **Klipper**, **SIGGRAPH / academic manufacturing**, and expert FDM communities into concrete, implementable math and compiler/verifier passes for `verge`.
 
 ---
 
@@ -28,7 +28,7 @@ Given a closed outer perimeter at nominal layer Z-height $Z_{\text{layer}}$, lay
      $$F_{\text{in}}(t) + F_{\text{out}}(t) = F_{\text{base}} \quad \forall\, t \in [0, 1]$$
 4. **Conditional Gating:** Skip scarfing if the seam anchor sits on a sharp corner (turn angle $> \theta_{\text{sharp}}$, e.g. $45^\circ$—where a corner naturally hides the seam) or if overhang fraction exceeds a threshold (e.g. $> 25\%$).
 
-**`pathcraft-rs` Fit:** `ProcessRecipe::scarf_seam_length` already exists in `src/ir.rs`. A compiler pass splits closed `Role::OuterWall` polylines into `SegmentValue::PerSegment` Z/E ramps, and the physical verifier can check volume conservation and max Z-step $\le H / N$.
+**`verge` Fit:** `ProcessRecipe::scarf_seam_length` already exists in `src/ir.rs`. A compiler pass splits closed `Role::OuterWall` polylines into `SegmentValue::PerSegment` Z/E ramps, and the physical verifier can check volume conservation and max Z-step $\le H / N$.
 
 ---
 
@@ -85,7 +85,7 @@ Keep the three dimensional error sources orthogonal:
    - **Backward time-integration:** Given a target fan increase $S_{\text{new}} > S_{\text{cur}}$ at node/segment $k$, walk backward through preceding moves $j = k-1, k-2, \dots$ accumulating $\Delta t_j = L_j / v_j$ until $\sum \Delta t_j \ge t_{\text{lead}}$ (`MachineProfile::fan_spinup_time` / `ProcessRecipe::fan_lead_time`), splitting segment $j$ if needed to inject `M106 S{S_new}` early.
    - **Kickstart:** When transitioning from `S0` to a low PWM ($0 < S_{\text{new}} < 75$), emit `M106 S255` for `0.1–0.3 s` before dropping to `S_new` to overcome fan static friction.
 
-**`pathcraft-rs` Fit:** `MachineProfile::fan_spinup_time`, `ProcessRecipe::fan_lead_time`, `Role::Overhang`, and `ExtrudePath::reversed()` are already defined in the IR.
+**`verge` Fit:** `MachineProfile::fan_spinup_time`, `ProcessRecipe::fan_lead_time`, `Role::Overhang`, and `ExtrudePath::reversed()` are already defined in the IR.
 
 ---
 
@@ -149,11 +149,11 @@ Let the retraction lift start at $p_0 = (x_0, y_0, z_0)$, target lift height be 
 
 ---
 
-## Prioritized Top 5 Universal Innovations for `pathcraft-rs`
+## Prioritized Top 5 Universal Innovations for `verge`
 
-Ranked by **universality across ALL 3D prints**, **physical quality/reliability ROI**, **clean fit with `pathcraft-rs`'s Semantic IR**, and **deterministic physical verifiability**:
+Ranked by **universality across ALL 3D prints**, **physical quality/reliability ROI**, **clean fit with `verge`'s Semantic IR**, and **deterministic physical verifiability**:
 
-| Priority | Innovation | Why It Generalizes to ALL Prints | Compiler Pass & Physical Verifier Hook in `pathcraft-rs` |
+| Priority | Innovation | Why It Generalizes to ALL Prints | Compiler Pass & Physical Verifier Hook in `verge` |
 | :--- | :--- | :--- | :--- |
 | **1** | **Scarf Seams (Z + E Ramp)** | Every FDM print has closed outer walls with Z-seams; scarfing removes the #1 universal cosmetic & dimensional seam defect. | `ProcessRecipe::scarf_seam_length` already in IR. Pass splits closed `Role::OuterWall` loops into $N$ `PerSegment` Z/E ramps with conditional corner/overhang gating. Verifier enforces $\sum(F_{\text{in}} + F_{\text{out}}) = F_{\text{base}}$ and bounded Z-slope. |
 | **2** | **Spiral / Sloped Z-Hop & Auto-Lift** | Nearly every print has non-extruding travels; replacing vertical Z-hop with Slope/Spiral eliminates stringing blobs and overhang collisions universally. | Pass lowers `TravelMove` with `z_hop > 0` into `Slope` (open travel) or `Spiral` (`G2`/`G3` or segmented `G1` near overhangs). Verifier checks bed-bounds clamping, `KeepOutZone` avoidance, and `PrintheadEnvelope` clearance. |

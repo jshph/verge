@@ -1,6 +1,6 @@
-"""PathCraft — Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer.
+"""Verge — Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer.
 
-Dead-simple, zero-ceremony Python API backed by the native Rust ``pathcraft`` engine.
+Dead-simple, zero-ceremony Python API backed by the native Rust ``verge`` engine.
 Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
 """
 
@@ -826,7 +826,7 @@ class KeepOut:
 
 
 class Region:
-    """Thin 2D polygon / geometry helper backed by PathCraft's Rust geometry kernel."""
+    """Thin 2D polygon / geometry helper backed by Verge's Rust geometry kernel."""
 
     def __init__(self, points: Any) -> None:
         self.points: list[tuple[float, float]] = [
@@ -1067,7 +1067,7 @@ class Compiled:
             prog_dict = self._program.to_dict()
             if self.resolved_nodes:
                 prog_dict["nodes"] = self.resolved_nodes
-            default_title = f"PathCraft Preview — {self._program.machine.name}"
+            default_title = f"Verge Preview — {self._program.machine.name}"
         else:
             prog_dict = {
                 "nodes": self.resolved_nodes,
@@ -1075,7 +1075,7 @@ class Compiled:
                 "keepout_zones": [],
                 "metadata": {},
             }
-            default_title = "PathCraft 3D Preview"
+            default_title = "Verge 3D Preview"
 
         rep = report if report is not None else self._report
         report_json = None if rep is None else json.dumps(rep.to_dict())
@@ -1169,7 +1169,7 @@ class Report:
 
 @dataclass
 class StepResult:
-    """Result of evaluating a ``Program`` inside a PathCraft ``Env``."""
+    """Result of evaluating a ``Program`` inside a Verge ``Env``."""
 
     reward: float
     breakdown: dict[str, float]
@@ -1420,7 +1420,7 @@ class Program:
         """Render a self-contained HTML5 3D preview and optionally write it to ``path``."""
         report_json = None if report is None else json.dumps(report.to_dict())
         preview_title = (
-            title if title is not None else f"PathCraft Preview — {self.machine.name}"
+            title if title is not None else f"Verge Preview — {self.machine.name}"
         )
         html = _native.render_preview_html(self.to_json(), report_json, preview_title)
         if path is not None:

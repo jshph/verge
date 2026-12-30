@@ -1,7 +1,7 @@
-//! Universal G-Code -> Semantic IR Lifter for `pathcraft check`.
+//! Universal G-Code -> Semantic IR Lifter for `verge check`.
 //!
 //! Parses G-code from OrcaSlicer, PrusaSlicer, Bambu Studio, Cura, Klipper, Marlin,
-//! `gcoordinator`, and `pathcraft` into a semantic [`Program`] for physical verification.
+//! `gcoordinator`, and `verge` into a semantic [`Program`] for physical verification.
 
 use std::collections::HashMap;
 use std::f64::consts::PI;

@@ -1,17 +1,17 @@
 //! Out-of-Distribution (OOD) generalization and adversarial anti-reward-hacking tests
-//! for `pathcraft`, built strictly from the public API (zero dependency on `demos.rs`).
+//! for `verge`, built strictly from the public API (zero dependency on `demos.rs`).
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use pathcraft::compiler::{CompileOptions, compile_program};
-use pathcraft::env::{TaskSpec, ToolpathEnv};
-use pathcraft::geometry::{circle_xy, fill_polygon, rect_xy};
-use pathcraft::ir::{
+use verge::compiler::{CompileOptions, compile_program};
+use verge::env::{TaskSpec, ToolpathEnv};
+use verge::geometry::{circle_xy, fill_polygon, rect_xy};
+use verge::ir::{
     ExtrudePath, IRNode, MacroEvent, ProcessRecipe, Program, Provenance, Role, SegmentValue,
     TargetGeometry, ToolChangeEvent, Vec3, dist2,
 };
-use pathcraft::machine::MachineProfile;
-use pathcraft::verifier::verify_program;
+use verge::machine::MachineProfile;
+use verge::verifier::verify_program;
 
 /// OOD 1: Asymmetric lobed organic vase twisting 90° over 15 layers with scarf seams.
 /// Verifies `ok == true`, smooth kinematics (minimal stutter), scarf seams emitted, and zero collisions.

@@ -1,4 +1,4 @@
-# Machine-Level Abstractions for `pathcraft-rs`
+# Machine-Level Abstractions for `verge`
 
 **Purpose:** Architectural reference cataloging what modern 3D printing slicers (OrcaSlicer, PrusaSlicer, Bambu Studio, Cura, and Klipper ecosystems) currently hide inside opaque G-code string templates—why those opaque templates are hazardous for a verified toolpath compiler—and the clean boundary between **declarative, verifier-visible IR/machine-profile primitives**, **dialect-level backend emissions**, and **statically audited `MacroEvent` escape hatches**.
 

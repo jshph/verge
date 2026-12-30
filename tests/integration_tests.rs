@@ -6,16 +6,16 @@ use common::{
     apply_self_healing_patch, demo_1_nonplanar_bracket, demo_2_zero_travel_auxetic,
     demo_3_support_free_overhang, demo_4_multiprocess_enclosure, demo_5_self_healing_loop,
 };
-use pathcraft::compiler::{CompileOptions, compile_program, stadium_extrusion_e};
-use pathcraft::env::ToolpathEnv;
-use pathcraft::geometry::{circle_xy, fill_polygon, offset_polygon, rect_xy, route_around_keepouts, segment_intersects_polygon};
-use pathcraft::ir::{
+use verge::compiler::{CompileOptions, compile_program, stadium_extrusion_e};
+use verge::env::ToolpathEnv;
+use verge::geometry::{circle_xy, fill_polygon, offset_polygon, rect_xy, route_around_keepouts, segment_intersects_polygon};
+use verge::ir::{
     ExtrudePath, IRNode, KeepOutZone, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance,
     Role, SegmentValue, ToolChangeEvent,
 };
-use pathcraft::kinematics::simulate_kinematics;
-use pathcraft::machine::MachineProfile;
-use pathcraft::verifier::verify_program;
+use verge::kinematics::simulate_kinematics;
+use verge::machine::MachineProfile;
+use verge::verifier::verify_program;
 
 #[test]
 fn test_geometry_offset_sharp_and_fill_with_hole() {
@@ -164,7 +164,7 @@ fn test_all_5_demos_and_anti_reward_hacking_and_benchmark() {
     no_comb.enable_combing = false;
     no_comb.enable_island_ordering = false;
 
-    println!("\n=== RUST PATHCRAFT 5-DEMO BENCHMARK ===");
+    println!("\n=== RUST VERGE 5-DEMO BENCHMARK ===");
 
     // Demo 1
     let d1 = demo_1_nonplanar_bracket();

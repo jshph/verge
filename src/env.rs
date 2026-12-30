@@ -20,7 +20,7 @@ pub fn default_weights() -> HashMap<String, f64> {
     ])
 }
 
-/// Reward specification and hard process constraints for a PathCraft task.
+/// Reward specification and hard process constraints for a Verge task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub name: String,

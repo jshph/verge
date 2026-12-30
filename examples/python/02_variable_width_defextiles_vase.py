@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Variable-width non-planar vase example using PathCraft.
+"""Variable-width non-planar vase example using Verge.
 
 Demonstrates per-segment line-width modulation (inspired by DefeXtiles / textured
 extrusion), smooth non-planar Z deformation with automatic layer-height recomputation,
@@ -15,7 +15,7 @@ import math
 import tempfile
 from pathlib import Path
 
-import pathcraft as pc
+import verge as pc
 
 
 def main() -> None:
@@ -67,7 +67,7 @@ def main() -> None:
     print(report.summary())
     assert report.ok, f"Verification failed: {report.errors}"
 
-    out_dir = Path(tempfile.gettempdir()) / "pathcraft_examples"
+    out_dir = Path(tempfile.gettempdir()) / "verge_examples"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_gcode = out_dir / "02_variable_width_vase.gcode"
     out_html = out_dir / "02_variable_width_vase.html"

@@ -1,4 +1,4 @@
-"""End-to-end tests for PathCraft's Python API backed by the native Rust kernel."""
+"""End-to-end tests for Verge's Python API backed by the native Rust kernel."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path as FsPath
 
 import pytest
 
-import pathcraft as pc
+import verge as pc
 
 
 def test_agent_invents_twisted_defextiles_airtight_vase_in_15_lines() -> None:
