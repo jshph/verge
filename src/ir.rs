@@ -257,6 +257,16 @@ pub enum FunctionalContract {
     InterlockingInterface,
 }
 
+/// Preserved native `G2`/`G3` arc span referencing a contiguous range of tessellated points
+/// `[start_idx..=end_idx]` in `ExtrudePath::points` (object coordinates).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArcSpan {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub cw: bool,
+    pub center_xy: [f64; 2],
+}
+
 /// A 3D extruded polyline with explicit semantic role, recipe, and provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtrudePath {
@@ -276,6 +286,9 @@ pub struct ExtrudePath {
     /// Optional per-segment flow multiplier (e.g., complementary scarf-seam flow taper).
     #[serde(default)]
     pub segment_flow_scale: Option<Vec<f64>>,
+    /// Optional preserved native `G2`/`G3` arc spans over tessellated `points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<ArcSpan>,
 }
 
 impl ExtrudePath {
@@ -294,6 +307,7 @@ impl ExtrudePath {
             contracts: Vec::new(),
             tool_normals: None,
             segment_flow_scale: None,
+            arcs: Vec::new(),
         }
     }
 
@@ -348,6 +362,19 @@ impl ExtrudePath {
             r.reverse();
             r
         });
+        let n_pts = self.points.len();
+        let mut arcs: Vec<ArcSpan> = self
+            .arcs
+            .iter()
+            .filter(|a| a.start_idx < a.end_idx && a.end_idx < n_pts)
+            .map(|a| ArcSpan {
+                start_idx: n_pts - 1 - a.end_idx,
+                end_idx: n_pts - 1 - a.start_idx,
+                cw: !a.cw,
+                center_xy: a.center_xy,
+            })
+            .collect();
+        arcs.reverse();
         Self {
             points: pts,
             role: self.role,
@@ -358,6 +385,7 @@ impl ExtrudePath {
             contracts: self.contracts.clone(),
             tool_normals: normals,
             segment_flow_scale: flow_scale,
+            arcs,
         }
     }
 }

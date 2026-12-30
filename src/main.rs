@@ -73,24 +73,24 @@ fn print_usage() {
 verge - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D previewer
 
 USAGE:
-    verge check <file.gcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
-    verge patch <file.gcode|file.gcode.3mf> [SELECTOR] [PATCH] [OPTIONS]
-    verge postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
-    verge preview <file.gcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
+    verge check <file.gcode|file.bgcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
+    verge patch <file.gcode|file.bgcode|file.gcode.3mf> [SELECTOR] [PATCH] [OPTIONS]
+    verge postprocess [OPTIONS] <file.gcode|file.bgcode|file.gcode.3mf>
+    verge preview <file.gcode|file.bgcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
     verge machine list
     verge machine dump <a1-mini|p1s|voron|prusa-mk4> [--material <pla|petg|abs|tpu>]
     verge --version | -V
     verge --help | -h
 
 SUBCOMMANDS:
-    check         Audit raw G-code (.gcode or .gcode.3mf) for safety, thermal, and kinematic issues.
+    check         Audit raw G-code (.gcode, .bgcode, or .gcode.3mf) for safety, thermal, and kinematic issues.
                   Auto-infers machine profile when --machine is omitted. Exits 0 on pass, 1 on fail.
-    patch         Surgically fix a localized defect in a .gcode or .gcode.3mf without touching
+    patch         Surgically fix a localized defect in a .gcode, .bgcode, or .gcode.3mf without touching
                   the rest of the print. Verifies by default before writing (--no-verify to skip).
     postprocess   Drop-in OrcaSlicer / PrusaSlicer post-processing binary.
                   Verifies by default (--no-verify to skip). If no transform flags and no -o are set,
                   verifies and reports PASS/FAIL without modifying <file> in-place.
-                  Supports .gcode and .gcode.3mf transparently.
+                  Supports .gcode, .bgcode, and .gcode.3mf transparently.
     preview       Generate a zero-dependency self-contained 3D HTML5 viewer for G-code or IR JSON.
     machine list  List built-in printer presets with bed dimensions and firmware.
     machine dump  Print a preset machine profile as pretty JSON to stdout.
@@ -348,6 +348,9 @@ fn read_input_plates(path: &str) -> Result<(bool, Vec<(String, String)>), String
     if is_3mf_archive(path) {
         let plates = read_3mf_plates(path)?;
         Ok((true, plates))
+    } else if verge::bgcode::is_bgcode(path) {
+        let text = verge::bgcode::decode_bgcode_file(path)?;
+        Ok((false, vec![(path.to_string(), text)]))
     } else {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read '{path}': {e}"))?;
@@ -863,6 +866,12 @@ fn cmd_patch(args: &[String]) -> ExitCode {
     };
 
     let is_in_place = output_path.is_none();
+    if is_in_place && verge::bgcode::is_bgcode(&in_path) {
+        eprintln!(
+            "Error: cannot overwrite binary .bgcode file '{in_path}' in-place; verge writes text .gcode or .3mf. Pass -o <out.gcode> to write patched output."
+        );
+        return ExitCode::from(2);
+    }
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
 
     let (is_3mf, plates) = match read_input_plates(&in_path) {
@@ -1211,6 +1220,12 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         || opt_spiral_zhop
         || !pause_at_zs.is_empty();
     let should_write = has_transforms || output_path.is_some();
+    if output_path.is_none() && has_transforms && verge::bgcode::is_bgcode(&in_path) {
+        eprintln!(
+            "Error: cannot overwrite binary .bgcode file '{in_path}' in-place; verge writes text .gcode or .3mf. Pass -o <out.gcode> to write post-processed output."
+        );
+        return ExitCode::from(2);
+    }
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
 
     pause_at_zs.sort_by(|a, b| a.total_cmp(b));

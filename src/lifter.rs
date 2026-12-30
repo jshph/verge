@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    ExtrudePath, IRNode, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance, Role,
+    ArcSpan, ExtrudePath, IRNode, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance, Role,
     SegmentValue, ToolChangeEvent, TravelMove, Vec3, dist3,
 };
 use crate::machine::{FirmwareType, MachineProfile, MaterialProfile};
@@ -40,6 +40,7 @@ struct ActiveExtrude {
     fan_speed: f64,
     accel: Option<f64>,
     pressure_advance: Option<f64>,
+    arcs: Vec<ArcSpan>,
 }
 
 impl ActiveExtrude {
@@ -80,6 +81,7 @@ impl ActiveExtrude {
             false,
         );
         ep.closed = closed;
+        ep.arcs = self.arcs;
         Some(IRNode::Extrude(ep))
     }
 }
@@ -184,8 +186,8 @@ fn estimate_width_and_flow(
     let cap_area = PI * (0.5 * h).powi(2);
     let est_w = (actual_area - cap_area) / h + h;
 
-    let min_w = default_w * 0.5;
-    let max_w = default_w * 2.5;
+    let min_w = default_w * 0.6;
+    let max_w = default_w * 2.2;
     if est_w.is_finite() && est_w >= min_w && est_w <= max_w {
         (est_w, 1.0)
     } else {
@@ -323,6 +325,48 @@ fn strip_line_number_and_checksum(raw_code: &str) -> &str {
         }
     }
     no_cksum
+}
+
+/// Resolves the XY center of a `G2`/`G3` arc from either `I`/`J` offsets (relative to `start`)
+/// or signed radius `R` (`R > 0` minor arc, `R < 0` major arc).
+fn resolve_arc_center(
+    start: Vec3,
+    end: Vec3,
+    i_opt: Option<f64>,
+    j_opt: Option<f64>,
+    r_opt: Option<f64>,
+    clockwise: bool,
+) -> Option<[f64; 2]> {
+    if i_opt.is_some() || j_opt.is_some() {
+        let i_off = i_opt.unwrap_or(0.0);
+        let j_off = j_opt.unwrap_or(0.0);
+        let r = i_off.hypot(j_off);
+        if r.is_finite() && r >= 1e-5 {
+            return Some([start[0] + i_off, start[1] + j_off]);
+        }
+        return None;
+    }
+    if let Some(r_signed) = r_opt {
+        let r = r_signed.abs();
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let d = dx.hypot(dy);
+        if !r.is_finite() || r < 1e-5 || d < 1e-6 {
+            return None;
+        }
+        let h = (r * r - 0.25 * d * d).max(0.0).sqrt();
+        let mx = 0.5 * (start[0] + end[0]);
+        let my = 0.5 * (start[1] + end[1]);
+        let px = -dy / d;
+        let py = dx / d;
+        let sign = if (r_signed > 0.0) != clockwise { 1.0 } else { -1.0 };
+        let cx = mx + sign * h * px;
+        let cy = my + sign * h * py;
+        if cx.is_finite() && cy.is_finite() {
+            return Some([cx, cy]);
+        }
+    }
+    None
 }
 
 /// Linearizes a G2 (CW) / G3 (CCW) XY arc into intermediate 3D points (excluding start, including end).
@@ -657,7 +701,13 @@ fn find_body_boundaries(raw_lines: &[&str]) -> (Option<usize>, Option<usize>) {
                 let move_dist = dist3(prev_xyz, next_xyz);
                 cur_xyz = next_xyz;
 
-                if matches!(cmd_upper.as_str(), "G1" | "G2" | "G3") && de > 1e-6 && move_dist > 1e-6
+                let has_arc_geom = matches!(cmd_upper.as_str(), "G2" | "G3")
+                    && (parse_word_f64(params, b'I').is_some_and(|v| v.abs() > 1e-6)
+                        || parse_word_f64(params, b'J').is_some_and(|v| v.abs() > 1e-6)
+                        || parse_word_f64(params, b'R').is_some_and(|v| v.abs() > 1e-6));
+                if matches!(cmd_upper.as_str(), "G1" | "G2" | "G3")
+                    && de > 1e-6
+                    && (move_dist > 1e-6 || has_arc_geom)
                 {
                     extrude_lines.push(idx);
                 }
@@ -700,6 +750,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     // Modal machine state
     let mut abs_pos = true;
     let mut abs_e = true;
+    let mut volumetric_e = false;
     let mut cur_xyz: Vec3 = [machine.origin[0], machine.origin[1], 0.0];
     let mut cur_e: f64 = 0.0;
     let mut cur_f: f64 = 60.0; // mm/s
@@ -978,6 +1029,11 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         }
                     }
                     "M107" => cur_fan = 0.0,
+                    "M200" => {
+                        if let Some(d) = parse_word_f64(params, b'D') {
+                            volumetric_e = d > 0.0;
+                        }
+                    }
                     "M204" => {
                         if let Some(s) =
                             parse_word_f64(params, b'S').or_else(|| parse_word_f64(params, b'P'))
@@ -1083,6 +1139,11 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         explicit_layer_height = true;
                     }
                 }
+            } else if c_upper.starts_with("FLAVOR:") {
+                let flavor = c_upper[7..].trim();
+                if flavor == "ULTIGCODE" {
+                    volumetric_e = true;
+                }
             } else if c_upper.starts_with("PAUSE:") {
                 let msg = c[6..].trim();
                 if !msg.is_empty() {
@@ -1139,7 +1200,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     }
                 }
 
-                let de = if let Some(e_val) = e_opt {
+                let raw_de = if let Some(e_val) = e_opt {
                     if abs_e {
                         let d = e_val - cur_e;
                         cur_e = e_val;
@@ -1150,6 +1211,16 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     }
                 } else {
                     0.0
+                };
+                let de = if volumetric_e {
+                    let fil_area = PI * (0.5 * machine.filament_diameter).powi(2);
+                    if fil_area > 1e-12 {
+                        raw_de / fil_area
+                    } else {
+                        raw_de
+                    }
+                } else {
+                    raw_de
                 };
 
                 let prev_obj = to_obj(prev_xyz, machine.origin);
@@ -1163,9 +1234,37 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     continue;
                 }
 
-                let is_extrude_cmd = matches!(cmd_upper.as_str(), "G1" | "G2" | "G3");
+                let is_arc_cmd = cmd_upper == "G2" || cmd_upper == "G3";
+                let is_extrude_cmd = cmd_upper == "G1" || is_arc_cmd;
+                let arc_i_opt = if is_arc_cmd {
+                    parse_word_f64(params, b'I')
+                } else {
+                    None
+                };
+                let arc_j_opt = if is_arc_cmd {
+                    parse_word_f64(params, b'J')
+                } else {
+                    None
+                };
+                let arc_r_opt = if is_arc_cmd {
+                    parse_word_f64(params, b'R')
+                } else {
+                    None
+                };
+                let arc_center_xy = if is_arc_cmd {
+                    resolve_arc_center(
+                        prev_obj,
+                        next_obj,
+                        arc_i_opt,
+                        arc_j_opt,
+                        arc_r_opt,
+                        cmd_upper == "G2",
+                    )
+                } else {
+                    None
+                };
 
-                if is_extrude_cmd && de > 1e-6 && move_dist > 1e-6 {
+                if is_extrude_cmd && de > 1e-6 && (move_dist > 1e-6 || arc_center_xy.is_some()) {
                     // Extruding move
                     just_toolchanged = false;
                     flush_travel(&mut active_travel, &mut nodes, &mut stats);
@@ -1186,14 +1285,14 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     last_extrude_z = Some(next_obj[2]);
 
                     // Build sub-segments (arc linearization for G2/G3, single segment for G1).
-                    let sub_targets: Vec<Vec3> = if cmd_upper == "G2" || cmd_upper == "G3" {
-                        let i_off = parse_word_f64(params, b'I').unwrap_or(0.0);
-                        let j_off = parse_word_f64(params, b'J').unwrap_or(0.0);
-                        if i_off.abs() > 1e-6 || j_off.abs() > 1e-6 {
-                            linearize_arc(prev_obj, next_obj, i_off, j_off, cmd_upper == "G2")
-                        } else {
-                            vec![next_obj]
-                        }
+                    let sub_targets: Vec<Vec3> = if let Some(center) = arc_center_xy {
+                        linearize_arc(
+                            prev_obj,
+                            next_obj,
+                            center[0] - prev_obj[0],
+                            center[1] - prev_obj[1],
+                            cmd_upper == "G2",
+                        )
                     } else {
                         vec![next_obj]
                     };
@@ -1208,6 +1307,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         })
                         .sum::<f64>()
                         .max(1e-9);
+
+                    let mut arc_start_idx: Option<usize> = None;
 
                     for pt in sub_targets {
                         let seg_len = dist3(seg_start, pt);
@@ -1252,7 +1353,14 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 fan_speed: cur_fan,
                                 accel: cur_accel,
                                 pressure_advance: cur_pa,
+                                arcs: Vec::new(),
                             });
+                        }
+
+                        if arc_start_idx.is_none() {
+                            if let Some(ext) = active_extrude.as_ref() {
+                                arc_start_idx = Some(ext.points.len() - 1);
+                            }
                         }
 
                         if let Some(ext) = active_extrude.as_mut() {
@@ -1264,6 +1372,20 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         }
                         pending_wipe_unretract = false;
                         seg_start = pt;
+                    }
+
+                    if let (Some(center_xy), Some(start_idx), Some(ext)) =
+                        (arc_center_xy, arc_start_idx, active_extrude.as_mut())
+                    {
+                        let end_idx = ext.points.len() - 1;
+                        if end_idx > start_idx {
+                            ext.arcs.push(ArcSpan {
+                                start_idx,
+                                end_idx,
+                                cw: cmd_upper == "G2",
+                                center_xy,
+                            });
+                        }
                     }
                 } else if de < -1e-6 && move_dist <= 1e-6 {
                     // Pure retraction
@@ -1393,12 +1515,32 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 }
             }
             "G10" => {
+                // RepRapFirmware (Duet) uses `G10 P<tool> S<temp> R<standby>` for tool temperatures/offsets.
+                // Marlin/UltiGCode/RepRap firmware retraction uses `G10` (or `G10 S1`) with no `P`/`R`.
+                if let Some(p_val) = parse_word_f64(params, b'P') {
+                    let ti = p_val.round().max(0.0) as u8;
+                    if let Some(s) = parse_word_f64(params, b'S') {
+                        if s >= 0.0 {
+                            tool_temps.insert(ti, s);
+                            if ti == cur_tool {
+                                cur_temp = s;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if parse_word_f64(params, b'R').is_some() {
+                    continue;
+                }
                 if in_preamble {
                     continue;
                 }
                 // Firmware retract
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
-                pending_retract = Some((0.8, 35.0));
+                let retract_len = 0.8_f64.min(machine.extruder.max_retract_distance);
+                let retract_spd = 35.0_f64.min(machine.max_retract_speed);
+                pending_retract = Some((retract_len, retract_spd));
+                pending_retract_lines.push(raw_line.to_string());
             }
             "G11" => {
                 if in_preamble {
@@ -1407,13 +1549,19 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 // Firmware unretract
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 if let Some(mut tr) = active_travel.take() {
-                    tr.unretract_speed = 30.0;
+                    tr.unretract_speed = 30.0_f64.min(machine.max_retract_speed);
                     if let Some(node) = tr.into_node() {
                         nodes.push(node);
                         stats.travel_moves += 1;
                     }
                 } else {
                     pending_retract = None;
+                    pending_retract_lines.clear();
+                }
+            }
+            "M200" => {
+                if let Some(d) = parse_word_f64(params, b'D') {
+                    volumetric_e = d > 0.0;
                 }
             }
             "G90" => {

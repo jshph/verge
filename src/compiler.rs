@@ -13,8 +13,8 @@ use std::f64::consts::PI;
 
 use crate::geometry::{compute_wipe_points, route_around_keepouts, segment_intersects_polygon};
 use crate::ir::{
-    ExtrudePath, IRNode, KeepOutZone, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance,
-    Role, SegmentValue, TravelMove, Vec2, Vec3, dist3,
+    ArcSpan, ExtrudePath, IRNode, KeepOutZone, MacroEvent, PauseEvent, ProcessRecipe, Program,
+    Provenance, Role, SegmentValue, TravelMove, Vec2, Vec3, dist_xy, dist3,
 };
 use crate::machine::FirmwareType;
 
@@ -983,6 +983,27 @@ fn split_extrude_before_end(
                 None => (None, None),
             };
 
+            let arcs1: Vec<ArcSpan> = path
+                .arcs
+                .iter()
+                .filter(|a| a.end_idx <= seg_idx && a.end_idx < pts1.len())
+                .cloned()
+                .collect();
+            let arcs2: Vec<ArcSpan> = if pts2.len() == path.points.len().saturating_sub(seg_idx) {
+                path.arcs
+                    .iter()
+                    .filter(|a| a.start_idx >= seg_idx + 1 && a.end_idx < path.points.len())
+                    .map(|a| ArcSpan {
+                        start_idx: a.start_idx - seg_idx,
+                        end_idx: a.end_idx - seg_idx,
+                        cw: a.cw,
+                        center_xy: a.center_xy,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             let first = ExtrudePath {
                 points: pts1,
                 role: path.role,
@@ -993,6 +1014,7 @@ fn split_extrude_before_end(
                 contracts: path.contracts.clone(),
                 tool_normals: normals1,
                 segment_flow_scale: flow_scale1,
+                arcs: arcs1,
             };
             let second = ExtrudePath {
                 points: pts2,
@@ -1004,6 +1026,7 @@ fn split_extrude_before_end(
                 contracts: path.contracts.clone(),
                 tool_normals: normals2,
                 segment_flow_scale: flow_scale2,
+                arcs: arcs2,
             };
             return Some((first, second));
         }
@@ -1018,6 +1041,34 @@ fn format_fan_cmd(firmware: FirmwareType, pwm: u8) -> String {
         FirmwareType::Bambu => format!("M106 P1 S{}", pwm),
         FirmwareType::Marlin | FirmwareType::Klipper => format!("M106 S{}", pwm),
     }
+}
+
+/// Maps a semantic `ExtrudePath` to OrcaSlicer / PrusaSlicer `;TYPE:` previewer feature labels,
+/// preserving fine-grained lifted subtypes (`Gap infill`, `Ironing`, `Top surface`, etc.).
+fn path_to_orca_type(path: &ExtrudePath) -> &'static str {
+    let feat = path.provenance.feature_id.as_str();
+    if feat == "gap_infill" {
+        return "Gap infill";
+    }
+    if feat.contains("ironing") {
+        return "Ironing";
+    }
+    if feat == "top_surface" {
+        return "Top surface";
+    }
+    if feat == "bottom_surface" {
+        return "Bottom surface";
+    }
+    if feat == "internal_solid_infill" || feat == "solid_infill" {
+        return "Internal solid infill";
+    }
+    if feat == "support_interface" {
+        return "Support interface";
+    }
+    if feat == "support" {
+        return "Support";
+    }
+    role_to_orca_type(path.role)
 }
 
 /// Maps a semantic `Role` to OrcaSlicer / PrusaSlicer `;TYPE:` previewer feature labels.
@@ -1118,124 +1169,222 @@ fn pass_fan_lookahead(
     out
 }
 
-/// Pass 2: Volume-conserving scarf seam Z & layer-height ramp (complementary lead-in +
-/// tail-out overlap so `F_in(t) + F_out(t) = 1.0`) on closed `OuterWall` and `Texture` loops.
-fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
-    for node in nodes.iter_mut() {
-        let IRNode::Extrude(path) = node else {
-            continue;
-        };
-        if !matches!(path.role, Role::OuterWall | Role::Texture)
-            || !path.closed
-            || path.recipe.scarf_seam_length <= 0.0
-            || path.points.len() < 3
-        {
-            continue;
-        }
+/// Parses the total relative retraction amount (positive mm) and retract/wipe feedrates
+/// from a lifted `RawPassthrough("wipe")` block. Returns `None` if any E value is non-negative
+/// (e.g. absolute extrusion) or no retraction is present.
+fn parse_relative_wipe_retract(lines: &[String], max_retract_speed: f64) -> Option<(f64, f64, f64)> {
+    let mut total_retract = 0.0_f64;
+    let max_f = (max_retract_speed * 60.0).max(60.0);
+    let mut retract_f = 1800.0_f64.min(max_f);
+    let mut wipe_f = 18000.0_f64;
+    let mut in_wipe = false;
+    let mut saw_e = false;
 
-        let total_len: f64 = path.points.windows(2).map(|w| dist3(w[0], w[1])).sum();
-        let scarf_len = path.recipe.scarf_seam_length.min(0.5 * total_len);
-        if scarf_len <= 1e-4 {
+    for raw in lines {
+        let trimmed = raw.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == ";WIPE_START" {
+            in_wipe = true;
             continue;
         }
-
-        let orig_segs = path.points.len() - 1;
-        let orig_widths = path.recipe.line_width.expand(orig_segs);
-        let orig_heights = path.recipe.layer_height.expand(orig_segs);
-        let orig_speeds = path.recipe.print_speed.expand(orig_segs);
-        let orig_flow_scales: Vec<f64> = match &path.segment_flow_scale {
-            Some(s) => (0..orig_segs)
-                .map(|i| s.get(i).copied().unwrap_or(1.0))
-                .collect(),
-            None => vec![1.0; orig_segs],
+        if upper == ";WIPE_END" {
+            in_wipe = false;
+            continue;
+        }
+        let code = match trimmed.find(';') {
+            Some(pos) => trimmed[..pos].trim(),
+            None => trimmed,
         };
-
-        let norm_at_pt = |norms: &[Vec3], idx: usize| -> Vec3 {
-            if norms.is_empty() {
-                [0.0, 0.0, 1.0]
-            } else {
-                norms[idx.min(norms.len() - 1)]
-            }
-        };
-        let interp_norm = |a: Vec3, b: Vec3, t: f64| -> Vec3 {
-            let raw = [
-                a[0] + t * (b[0] - a[0]),
-                a[1] + t * (b[1] - a[1]),
-                a[2] + t * (b[2] - a[2]),
-            ];
-            let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
-            if len > 1e-9 {
-                [raw[0] / len, raw[1] / len, raw[2] / len]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
-        };
-
-        // Subdivide segments overlapping `[0, scarf_len]` and split cleanly at `scarf_len`.
-        let step_size = (scarf_len / 10.0).clamp(0.25, 1.0);
-        let mut new_pts: Vec<Vec3> = Vec::with_capacity(path.points.len() + 24);
-        let mut new_widths: Vec<f64> = Vec::new();
-        let mut new_heights: Vec<f64> = Vec::new();
-        let mut new_speeds: Vec<f64> = Vec::new();
-        let mut new_flow_scales: Vec<f64> = Vec::new();
-        let mut new_stress: Option<Vec<Vec3>> = path.stress_direction.as_ref().map(|_| Vec::new());
-        let mut new_normals: Option<Vec<Vec3>> = path
-            .tool_normals
-            .as_ref()
-            .map(|norms| vec![norm_at_pt(norms, 0)]);
-
-        new_pts.push(path.points[0]);
-        let mut cum_s = 0.0;
-
-        for i in 0..orig_segs {
-            let p0 = path.points[i];
-            let p1 = path.points[i + 1];
-            let seg_len = dist3(p0, p1);
-            if seg_len < 1e-9 {
-                continue;
-            }
-            let w = orig_widths[i];
-            let h = orig_heights[i];
-            let spd = orig_speeds[i];
-            let f_scale = orig_flow_scales[i];
-            let st = path
-                .stress_direction
-                .as_ref()
-                .and_then(|arr| arr.get(i).copied());
-            let norm_pair = path
-                .tool_normals
-                .as_ref()
-                .map(|norms| (norm_at_pt(norms, i), norm_at_pt(norms, i + 1)));
-
-            if cum_s < scarf_len {
-                let overlap_end = (scarf_len - cum_s).min(seg_len);
-                let frac_end = (overlap_end / seg_len).clamp(0.0, 1.0);
-                let p_mid = [
-                    p0[0] + frac_end * (p1[0] - p0[0]),
-                    p0[1] + frac_end * (p1[1] - p0[1]),
-                    p0[2] + frac_end * (p1[2] - p0[2]),
-                ];
-                let n_sub = ((overlap_end / step_size).ceil() as usize).max(1);
-                for sub in 0..n_sub {
-                    let f1 = ((sub + 1) as f64) / (n_sub as f64);
-                    let pt = [
-                        p0[0] + f1 * (p_mid[0] - p0[0]),
-                        p0[1] + f1 * (p_mid[1] - p0[1]),
-                        p0[2] + f1 * (p_mid[2] - p0[2]),
-                    ];
-                    new_pts.push(pt);
-                    new_widths.push(w);
-                    new_heights.push(h);
-                    new_speeds.push(spd);
-                    new_flow_scales.push(f_scale);
-                    if let (Some(dst), Some(v)) = (&mut new_stress, st) {
-                        dst.push(v);
-                    }
-                    if let (Some(dst), Some((n0, n1))) = (&mut new_normals, norm_pair) {
-                        dst.push(interp_norm(n0, n1, f1 * frac_end));
+        if code.is_empty() {
+            continue;
+        }
+        let toks: Vec<&str> = code.split_whitespace().collect();
+        if toks.is_empty() || !toks[0].eq_ignore_ascii_case("G1") {
+            continue;
+        }
+        let mut line_f: Option<f64> = None;
+        let mut line_has_neg_e = false;
+        for &tok in &toks[1..] {
+            if let Some(rest) = tok.strip_prefix('F').or_else(|| tok.strip_prefix('f')) {
+                if let Ok(f) = rest.parse::<f64>() {
+                    if f.is_finite() && f > 0.0 {
+                        line_f = Some(f);
                     }
                 }
-                if seg_len - overlap_end > 1e-6 {
+            } else if let Some(rest) = tok.strip_prefix('E').or_else(|| tok.strip_prefix('e')) {
+                if let Ok(e) = rest.parse::<f64>() {
+                    if !e.is_finite() || e > 1e-6 {
+                        return None;
+                    }
+                    if e < -1e-6 {
+                        total_retract += -e;
+                        saw_e = true;
+                        line_has_neg_e = true;
+                    }
+                }
+            }
+        }
+        if let Some(f) = line_f {
+            if in_wipe {
+                wipe_f = f;
+            } else if line_has_neg_e {
+                retract_f = f.min(max_f).max(60.0);
+            }
+        }
+    }
+
+    if saw_e && total_retract > 1e-6 {
+        Some((total_retract, retract_f.min(max_f).max(60.0), wipe_f))
+    } else {
+        None
+    }
+}
+
+/// Pass 2: Volume-conserving scarf seam Z & layer-height ramp (complementary lead-in +
+/// tail-out overlap so `F_in(t) + F_out(t) = 1.0`) on closed `OuterWall` and `Texture` loops.
+/// Also reconciles any immediately following `TravelMove` or `RawPassthrough("wipe")` anchored
+/// at the pre-scarf loop endpoint so the nozzle never jumps back across the part.
+fn pass_scarf_seam(
+    nodes: &mut [IRNode],
+    origin: [f64; 2],
+    max_retract_speed: f64,
+    stats: &mut CompileStats,
+) {
+    let n_nodes = nodes.len();
+    for idx in 0..n_nodes {
+        let old_end = match &nodes[idx] {
+            IRNode::Extrude(path) => {
+                if !matches!(path.role, Role::OuterWall | Role::Texture)
+                    || !path.closed
+                    || path.recipe.scarf_seam_length <= 0.0
+                    || path.points.len() < 3
+                {
+                    continue;
+                }
+                path.end()
+            }
+            _ => continue,
+        };
+
+        let mut scarfed_snapshot: Option<ExtrudePath> = None;
+        if let IRNode::Extrude(path) = &mut nodes[idx] {
+            let total_len: f64 = path.points.windows(2).map(|w| dist3(w[0], w[1])).sum();
+            let scarf_len = path.recipe.scarf_seam_length.min(0.5 * total_len);
+            if scarf_len <= 1e-4 {
+                continue;
+            }
+
+            let orig_segs = path.points.len() - 1;
+            let orig_widths = path.recipe.line_width.expand(orig_segs);
+            let orig_heights = path.recipe.layer_height.expand(orig_segs);
+            let orig_speeds = path.recipe.print_speed.expand(orig_segs);
+            let orig_flow_scales: Vec<f64> = match &path.segment_flow_scale {
+                Some(s) => (0..orig_segs)
+                    .map(|i| s.get(i).copied().unwrap_or(1.0))
+                    .collect(),
+                None => vec![1.0; orig_segs],
+            };
+
+            let norm_at_pt = |norms: &[Vec3], i: usize| -> Vec3 {
+                if norms.is_empty() {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    norms[i.min(norms.len() - 1)]
+                }
+            };
+            let interp_norm = |a: Vec3, b: Vec3, t: f64| -> Vec3 {
+                let raw = [
+                    a[0] + t * (b[0] - a[0]),
+                    a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]),
+                ];
+                let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+                if len > 1e-9 {
+                    [raw[0] / len, raw[1] / len, raw[2] / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                }
+            };
+
+            // Subdivide segments overlapping `[0, scarf_len]` and split cleanly at `scarf_len`.
+            let step_size = (scarf_len / 10.0).clamp(0.25, 1.0);
+            let mut new_pts: Vec<Vec3> = Vec::with_capacity(path.points.len() + 24);
+            let mut new_widths: Vec<f64> = Vec::new();
+            let mut new_heights: Vec<f64> = Vec::new();
+            let mut new_speeds: Vec<f64> = Vec::new();
+            let mut new_flow_scales: Vec<f64> = Vec::new();
+            let mut new_stress: Option<Vec<Vec3>> =
+                path.stress_direction.as_ref().map(|_| Vec::new());
+            let mut new_normals: Option<Vec<Vec3>> = path
+                .tool_normals
+                .as_ref()
+                .map(|norms| vec![norm_at_pt(norms, 0)]);
+
+            new_pts.push(path.points[0]);
+            let mut cum_s = 0.0;
+
+            for i in 0..orig_segs {
+                let p0 = path.points[i];
+                let p1 = path.points[i + 1];
+                let seg_len = dist3(p0, p1);
+                if seg_len < 1e-9 {
+                    continue;
+                }
+                let w = orig_widths[i];
+                let h = orig_heights[i];
+                let spd = orig_speeds[i];
+                let f_scale = orig_flow_scales[i];
+                let st = path
+                    .stress_direction
+                    .as_ref()
+                    .and_then(|arr| arr.get(i).copied());
+                let norm_pair = path
+                    .tool_normals
+                    .as_ref()
+                    .map(|norms| (norm_at_pt(norms, i), norm_at_pt(norms, i + 1)));
+
+                if cum_s < scarf_len {
+                    let overlap_end = (scarf_len - cum_s).min(seg_len);
+                    let frac_end = (overlap_end / seg_len).clamp(0.0, 1.0);
+                    let p_mid = [
+                        p0[0] + frac_end * (p1[0] - p0[0]),
+                        p0[1] + frac_end * (p1[1] - p0[1]),
+                        p0[2] + frac_end * (p1[2] - p0[2]),
+                    ];
+                    let n_sub = ((overlap_end / step_size).ceil() as usize).max(1);
+                    for sub in 0..n_sub {
+                        let f1 = ((sub + 1) as f64) / (n_sub as f64);
+                        let pt = [
+                            p0[0] + f1 * (p_mid[0] - p0[0]),
+                            p0[1] + f1 * (p_mid[1] - p0[1]),
+                            p0[2] + f1 * (p_mid[2] - p0[2]),
+                        ];
+                        new_pts.push(pt);
+                        new_widths.push(w);
+                        new_heights.push(h);
+                        new_speeds.push(spd);
+                        new_flow_scales.push(f_scale);
+                        if let (Some(dst), Some(v)) = (&mut new_stress, st) {
+                            dst.push(v);
+                        }
+                        if let (Some(dst), Some((n0, n1))) = (&mut new_normals, norm_pair) {
+                            dst.push(interp_norm(n0, n1, f1 * frac_end));
+                        }
+                    }
+                    if seg_len - overlap_end > 1e-6 {
+                        new_pts.push(p1);
+                        new_widths.push(w);
+                        new_heights.push(h);
+                        new_speeds.push(spd);
+                        new_flow_scales.push(f_scale);
+                        if let (Some(dst), Some(v)) = (&mut new_stress, st) {
+                            dst.push(v);
+                        }
+                        if let (Some(dst), Some((_, n1))) = (&mut new_normals, norm_pair) {
+                            dst.push(n1);
+                        }
+                    }
+                } else {
                     new_pts.push(p1);
                     new_widths.push(w);
                     new_heights.push(h);
@@ -1248,116 +1397,206 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
                         dst.push(n1);
                     }
                 }
-            } else {
-                new_pts.push(p1);
-                new_widths.push(w);
-                new_heights.push(h);
-                new_speeds.push(spd);
-                new_flow_scales.push(f_scale);
-                if let (Some(dst), Some(v)) = (&mut new_stress, st) {
-                    dst.push(v);
-                }
-                if let (Some(dst), Some((_, n1))) = (&mut new_normals, norm_pair) {
-                    dst.push(n1);
+                cum_s += seg_len;
+            }
+
+            if new_pts.len() < 3 {
+                continue;
+            }
+
+            // Compute cumulative 3D arc lengths along the subdivided loop.
+            let mut arc = vec![0.0; new_pts.len()];
+            for i in 1..new_pts.len() {
+                arc[i] = arc[i - 1] + dist3(new_pts[i - 1], new_pts[i]);
+            }
+
+            // Count segments strictly inside the `[0, scarf_len]` overlap region.
+            let mut lead_segs = 0usize;
+            for seg_idx in 0..new_heights.len() {
+                if arc[seg_idx + 1] <= scarf_len + 1e-5 {
+                    lead_segs = seg_idx + 1;
+                } else {
+                    break;
                 }
             }
-            cum_s += seg_len;
+            if lead_segs == 0 || lead_segs >= new_heights.len() {
+                continue;
+            }
+
+            // Prepare complementary outgoing tail-out overlap BEFORE modifying Z for lead-in.
+            // Tail-out holds nominal Z (`z_layer`) and nominal `layer_height`, tapering
+            // `segment_flow_scale` by `F_out(t) = 0.5 * (1.0 - t)` so
+            // `F_in(t) + F_out(t) = (0.5 + 0.5*t) + 0.5*(1 - t) = 1.0`.
+            let mut tail_pts: Vec<Vec3> = Vec::with_capacity(lead_segs);
+            let mut tail_widths: Vec<f64> = Vec::with_capacity(lead_segs);
+            let mut tail_heights: Vec<f64> = Vec::with_capacity(lead_segs);
+            let mut tail_speeds: Vec<f64> = Vec::with_capacity(lead_segs);
+            let mut tail_flow_scales: Vec<f64> = Vec::with_capacity(lead_segs);
+            let mut tail_stress: Option<Vec<Vec3>> =
+                new_stress.as_ref().map(|_| Vec::with_capacity(lead_segs));
+            let mut tail_normals: Option<Vec<Vec3>> =
+                new_normals.as_ref().map(|_| Vec::with_capacity(lead_segs));
+
+            for seg_idx in 0..lead_segs {
+                let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
+                let t = (s_mid / scarf_len).clamp(0.0, 1.0);
+                let f_out = 0.5 * (1.0 - t);
+                tail_pts.push(new_pts[seg_idx + 1]);
+                tail_widths.push(new_widths[seg_idx]);
+                tail_heights.push(new_heights[seg_idx]);
+                tail_speeds.push(new_speeds[seg_idx]);
+                tail_flow_scales.push(new_flow_scales[seg_idx] * f_out);
+                if let (Some(dst), Some(src)) = (&mut tail_stress, &new_stress) {
+                    if let Some(&v) = src.get(seg_idx) {
+                        dst.push(v);
+                    }
+                }
+                if let (Some(dst), Some(src)) = (&mut tail_normals, &new_normals) {
+                    if let Some(&n) = src.get(seg_idx + 1) {
+                        dst.push(n);
+                    }
+                }
+            }
+
+            let base_lh = path.recipe.layer_height.mean().max(0.05);
+
+            // Apply incoming lead-in ramp: Z ramps linearly from `z - 0.5 * lh` to `z` over `[0, scarf_len]`.
+            for i in 0..=lead_segs {
+                let t = (arc[i] / scarf_len).clamp(0.0, 1.0);
+                new_pts[i][2] = (new_pts[i][2] - 0.5 * base_lh * (1.0 - t)).max(0.05);
+            }
+
+            // Apply incoming lead-in flow ramp: `F_in(t) = 0.5 + 0.5 * t` (keeping `layer_height` nominal).
+            for seg_idx in 0..lead_segs {
+                let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
+                let t = (s_mid / scarf_len).clamp(0.0, 1.0);
+                new_flow_scales[seg_idx] *= 0.5 + 0.5 * t;
+            }
+
+            // Append complementary outgoing tail-out overlap starting from loop end (`P[m] == P[0]`).
+            new_pts.extend(tail_pts);
+            new_widths.extend(tail_widths);
+            new_heights.extend(tail_heights);
+            new_speeds.extend(tail_speeds);
+            new_flow_scales.extend(tail_flow_scales);
+            if let (Some(dst), Some(src)) = (&mut new_stress, tail_stress) {
+                dst.extend(src);
+            }
+            if let (Some(dst), Some(src)) = (&mut new_normals, tail_normals) {
+                dst.extend(src);
+            }
+
+            path.points = new_pts;
+            path.recipe.line_width = SegmentValue::PerSegment(new_widths);
+            path.recipe.layer_height = SegmentValue::PerSegment(new_heights);
+            path.recipe.print_speed = SegmentValue::PerSegment(new_speeds);
+            path.stress_direction = new_stress;
+            path.tool_normals = new_normals;
+            path.segment_flow_scale = Some(new_flow_scales);
+            path.arcs.clear();
+            stats.scarf_seams += 1;
+            scarfed_snapshot = Some(path.clone());
         }
 
-        if new_pts.len() < 3 {
+        // Reconcile the immediately following TravelMove or RawPassthrough("wipe") with the new tail-out endpoint.
+        let Some(scarfed_path) = scarfed_snapshot else {
+            continue;
+        };
+        let new_end = scarfed_path.end();
+        let moved_dist = ((new_end[0] - old_end[0]).powi(2) + (new_end[1] - old_end[1]).powi(2)).sqrt();
+        if moved_dist <= 0.05 || idx + 1 >= n_nodes {
             continue;
         }
 
-        // Compute cumulative 3D arc lengths along the subdivided loop.
-        let mut arc = vec![0.0; new_pts.len()];
-        for i in 1..new_pts.len() {
-            arc[i] = arc[i - 1] + dist3(new_pts[i - 1], new_pts[i]);
-        }
-
-        // Count segments strictly inside the `[0, scarf_len]` overlap region.
-        let mut lead_segs = 0usize;
-        for seg_idx in 0..new_heights.len() {
-            if arc[seg_idx + 1] <= scarf_len + 1e-5 {
-                lead_segs = seg_idx + 1;
-            } else {
-                break;
-            }
-        }
-        if lead_segs == 0 || lead_segs >= new_heights.len() {
-            continue;
-        }
-
-        // Prepare complementary outgoing tail-out overlap BEFORE modifying Z for lead-in.
-        // Tail-out holds nominal Z (`z_layer`) and nominal `layer_height`, tapering
-        // `segment_flow_scale` by `F_out(t) = 0.5 * (1.0 - t)` so
-        // `F_in(t) + F_out(t) = (0.5 + 0.5*t) + 0.5*(1 - t) = 1.0`.
-        let mut tail_pts: Vec<Vec3> = Vec::with_capacity(lead_segs);
-        let mut tail_widths: Vec<f64> = Vec::with_capacity(lead_segs);
-        let mut tail_heights: Vec<f64> = Vec::with_capacity(lead_segs);
-        let mut tail_speeds: Vec<f64> = Vec::with_capacity(lead_segs);
-        let mut tail_flow_scales: Vec<f64> = Vec::with_capacity(lead_segs);
-        let mut tail_stress: Option<Vec<Vec3>> =
-            new_stress.as_ref().map(|_| Vec::with_capacity(lead_segs));
-        let mut tail_normals: Option<Vec<Vec3>> =
-            new_normals.as_ref().map(|_| Vec::with_capacity(lead_segs));
-
-        for seg_idx in 0..lead_segs {
-            let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
-            let t = (s_mid / scarf_len).clamp(0.0, 1.0);
-            let f_out = 0.5 * (1.0 - t);
-            tail_pts.push(new_pts[seg_idx + 1]);
-            tail_widths.push(new_widths[seg_idx]);
-            tail_heights.push(new_heights[seg_idx]);
-            tail_speeds.push(new_speeds[seg_idx]);
-            tail_flow_scales.push(new_flow_scales[seg_idx] * f_out);
-            if let (Some(dst), Some(src)) = (&mut tail_stress, &new_stress) {
-                if let Some(&v) = src.get(seg_idx) {
-                    dst.push(v);
+        match &mut nodes[idx + 1] {
+            IRNode::Travel(t) => {
+                let anchored_at_old = t.points.first().is_some_and(|p| {
+                    ((p[0] - old_end[0]).powi(2) + (p[1] - old_end[1]).powi(2)).sqrt() <= 0.25
+                });
+                if anchored_at_old || t.wipe_points.is_some() {
+                    let mut start_pt = new_end;
+                    if let Some(first_pt) = t.points.first_mut() {
+                        first_pt[0] = new_end[0];
+                        first_pt[1] = new_end[1];
+                        first_pt[2] = new_end[2];
+                    }
+                    let xy_dist: f64 = t
+                        .points
+                        .windows(2)
+                        .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+                        .sum();
+                    if xy_dist > 2.0 || t.wipe_points.is_some() {
+                        let wipe_len = scarfed_path.recipe.wipe_distance.max(1.5);
+                        if let Some(wp) = compute_wipe_points(&scarfed_path, wipe_len) {
+                            if let Some(&wend) = wp.last() {
+                                start_pt = wend;
+                            }
+                            t.wipe_points = Some(wp);
+                            if let Some(first_pt) = t.points.first_mut() {
+                                *first_pt = start_pt;
+                            }
+                        }
+                        if !t.retract && scarfed_path.recipe.retract_distance > 0.0 {
+                            t.retract = true;
+                            t.retract_distance = scarfed_path.recipe.retract_distance;
+                            t.retract_speed = scarfed_path.recipe.retract_speed;
+                            t.unretract_speed = scarfed_path.recipe.unretract_speed;
+                        }
+                        if t.retract && t.wipe_points.is_some() {
+                            t.wipe_while_retracting = true;
+                        }
+                    }
                 }
             }
-            if let (Some(dst), Some(src)) = (&mut tail_normals, &new_normals) {
-                if let Some(&n) = src.get(seg_idx + 1) {
-                    dst.push(n);
+            IRNode::RawPassthrough { label, lines } if label == "wipe" => {
+                if let Some((total_retract, retract_f, wipe_f)) =
+                    parse_relative_wipe_retract(lines, max_retract_speed)
+                {
+                    let wipe_pts = compute_wipe_points(&scarfed_path, 2.0);
+                    let mut rebuilt: Vec<String> = Vec::new();
+                    let mut wipe_end = new_end;
+                    if let Some(ref wp) = wipe_pts {
+                        if wp.len() >= 2 {
+                            let seg_lens: Vec<f64> = wp.windows(2).map(|w| dist3(w[0], w[1])).collect();
+                            let total_wlen: f64 = seg_lens.iter().sum();
+                            if total_wlen > 1e-6 {
+                                let pre_retract = total_retract * 0.90;
+                                let wipe_retract = total_retract - pre_retract;
+                                rebuilt.push(format!("G1 E-{:.5} F{:.0}", pre_retract, retract_f));
+                                rebuilt.push(";WIPE_START".to_string());
+                                rebuilt.push(format!("G1 F{:.0}", wipe_f));
+                                for (k, seg) in wp.windows(2).enumerate() {
+                                    let seg_e = wipe_retract * (seg_lens[k] / total_wlen);
+                                    rebuilt.push(format!(
+                                        "G1 X{:.3} Y{:.3} E-{:.5}",
+                                        seg[1][0] + origin[0],
+                                        seg[1][1] + origin[1],
+                                        seg_e
+                                    ));
+                                }
+                                rebuilt.push(";WIPE_END".to_string());
+                                wipe_end = *wp.last().unwrap();
+                            }
+                        }
+                    }
+                    if rebuilt.is_empty() {
+                        rebuilt.push(format!("G1 E-{:.5} F{:.0}", total_retract, retract_f));
+                        rebuilt.push(";WIPE_START".to_string());
+                        rebuilt.push(";WIPE_END".to_string());
+                    }
+                    *lines = rebuilt;
+                    if idx + 2 < n_nodes {
+                        if let IRNode::Travel(ref mut t) = nodes[idx + 2] {
+                            if let Some(first_pt) = t.points.first_mut() {
+                                first_pt[0] = wipe_end[0];
+                                first_pt[1] = wipe_end[1];
+                            }
+                        }
+                    }
                 }
             }
+            _ => {}
         }
-
-        let base_lh = path.recipe.layer_height.mean().max(0.05);
-
-        // Apply incoming lead-in ramp: Z ramps linearly from `z - 0.5 * lh` to `z` over `[0, scarf_len]`.
-        for i in 0..=lead_segs {
-            let t = (arc[i] / scarf_len).clamp(0.0, 1.0);
-            new_pts[i][2] = (new_pts[i][2] - 0.5 * base_lh * (1.0 - t)).max(0.05);
-        }
-
-        // Apply incoming lead-in flow ramp: `F_in(t) = 0.5 + 0.5 * t` (keeping `layer_height` nominal).
-        for seg_idx in 0..lead_segs {
-            let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
-            let t = (s_mid / scarf_len).clamp(0.0, 1.0);
-            new_flow_scales[seg_idx] *= 0.5 + 0.5 * t;
-        }
-
-        // Append complementary outgoing tail-out overlap starting from loop end (`P[m] == P[0]`).
-        new_pts.extend(tail_pts);
-        new_widths.extend(tail_widths);
-        new_heights.extend(tail_heights);
-        new_speeds.extend(tail_speeds);
-        new_flow_scales.extend(tail_flow_scales);
-        if let (Some(dst), Some(src)) = (&mut new_stress, tail_stress) {
-            dst.extend(src);
-        }
-        if let (Some(dst), Some(src)) = (&mut new_normals, tail_normals) {
-            dst.extend(src);
-        }
-
-        path.points = new_pts;
-        path.recipe.line_width = SegmentValue::PerSegment(new_widths);
-        path.recipe.layer_height = SegmentValue::PerSegment(new_heights);
-        path.recipe.print_speed = SegmentValue::PerSegment(new_speeds);
-        path.stress_direction = new_stress;
-        path.tool_normals = new_normals;
-        path.segment_flow_scale = Some(new_flow_scales);
-        stats.scarf_seams += 1;
     }
 }
 
@@ -1583,6 +1822,133 @@ pub fn insert_pause_at_z(
     Ok((out, insert_idx))
 }
 
+/// Validates whether `span` on `path` is still geometrically and parametrically intact
+/// (not mutated by transforms such as scarf seams or non-uniform speed/flow edits) and,
+/// if valid, returns `(arc_len_3d, total_chord_len, width, height, speed, flow_scale)`.
+fn validate_arc_span(
+    path: &ExtrudePath,
+    span: &ArcSpan,
+    max_velocity: f64,
+    max_tilt_deg: f64,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    if span.start_idx >= span.end_idx || span.end_idx >= path.points.len() {
+        return None;
+    }
+
+    // Do not emit G2/G3 if 5-axis tool tilt is active on any vertex in the span.
+    if max_tilt_deg > 0.0 {
+        if let Some(norms) = path.tool_normals.as_ref() {
+            if !norms.is_empty() {
+                for k in span.start_idx..=span.end_idx {
+                    let idx = if norms.len() >= path.points.len() {
+                        k
+                    } else {
+                        k.min(norms.len() - 1)
+                    };
+                    if norms[idx][2] < 0.9999 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let p_start = path.points[span.start_idx];
+    let p_end = path.points[span.end_idx];
+    let cx = span.center_xy[0];
+    let cy = span.center_xy[1];
+    let r_start = (p_start[0] - cx).hypot(p_start[1] - cy);
+    let r_end = (p_end[0] - cx).hypot(p_end[1] - cy);
+    if !r_start.is_finite() || !r_end.is_finite() || r_start < 1e-4 || (r_end - r_start).abs() > 0.05
+    {
+        return None;
+    }
+
+    // Check recipe uniformity across the arc span.
+    let w0 = path.recipe.line_width.at(span.start_idx);
+    let h0 = path.recipe.layer_height.at(span.start_idx);
+    let spd0 = path
+        .recipe
+        .print_speed
+        .at(span.start_idx)
+        .clamp(1.0, max_velocity);
+    let flow0 = path
+        .segment_flow_scale
+        .as_ref()
+        .and_then(|s| s.get(span.start_idx).copied())
+        .unwrap_or(1.0);
+
+    let mut total_chord_len = 0.0;
+    let mut cum_chord = Vec::with_capacity(span.end_idx - span.start_idx + 1);
+    cum_chord.push(0.0);
+
+    for k in span.start_idx..span.end_idx {
+        let w = path.recipe.line_width.at(k);
+        let h = path.recipe.layer_height.at(k);
+        let spd = path.recipe.print_speed.at(k).clamp(1.0, max_velocity);
+        let fl = path
+            .segment_flow_scale
+            .as_ref()
+            .and_then(|s| s.get(k).copied())
+            .unwrap_or(1.0);
+        if (w - w0).abs() > 1e-4
+            || (h - h0).abs() > 1e-4
+            || (spd - spd0).abs() > 0.1
+            || (fl - flow0).abs() > 1e-5
+        {
+            return None;
+        }
+        let d = dist3(path.points[k], path.points[k + 1]);
+        total_chord_len += d;
+        cum_chord.push(total_chord_len);
+    }
+
+    if total_chord_len <= 1e-6 {
+        return None;
+    }
+
+    // Check all points still lie on the arc radius and Z is flat or linear.
+    let dz = p_end[2] - p_start[2];
+    for (rel_idx, k) in (span.start_idx..=span.end_idx).enumerate() {
+        let p = path.points[k];
+        let r_p = (p[0] - cx).hypot(p[1] - cy);
+        if !r_p.is_finite() || (r_p - r_start).abs() > 0.05 {
+            return None;
+        }
+        let t = cum_chord[rel_idx] / total_chord_len;
+        let expected_z = p_start[2] + dz * t;
+        if (p[2] - expected_z).abs() > 0.02 {
+            return None;
+        }
+    }
+
+    // Compute exact arc sweep (including full-circle case when start == end).
+    let start_ang = (p_start[1] - cy).atan2(p_start[0] - cx);
+    let end_ang = (p_end[1] - cy).atan2(p_end[0] - cx);
+    let mut sweep = end_ang - start_ang;
+    if span.cw {
+        if sweep >= 0.0 {
+            sweep -= 2.0 * PI;
+        }
+        if sweep.abs() < 1e-6 && dist_xy(p_start, p_end) < 1e-3 {
+            sweep = -2.0 * PI;
+        }
+    } else {
+        if sweep <= 0.0 {
+            sweep += 2.0 * PI;
+        }
+        if sweep.abs() < 1e-6 && dist_xy(p_start, p_end) < 1e-3 {
+            sweep = 2.0 * PI;
+        }
+    }
+    let arc_len_3d = (r_start * sweep.abs()).hypot(dz);
+    if !arc_len_3d.is_finite() || arc_len_3d <= 1e-6 {
+        return None;
+    }
+
+    Some((arc_len_3d, total_chord_len, w0, h0, spd0, flow0))
+}
+
 /// Compiles a semantic `Program` into modal-safe G-code with full provenance tracking.
 pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProgram {
     let mut stats = CompileStats::default();
@@ -1611,7 +1977,12 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     // Pass 2: Volume-conserving scarf seam ramp on closed outer/texture walls
     // (runs before travel insertion so wipe/travel starts at the true tail-out endpoint).
     if opts.enable_scarf_seam {
-        pass_scarf_seam(&mut nodes, &mut stats);
+        pass_scarf_seam(
+            &mut nodes,
+            program.machine.origin,
+            program.machine.max_retract_speed,
+            &mut stats,
+        );
     }
 
     // Pass 3: Travel insertion, keepout combing, wipe, Z-hop, and safe park/purge routing.
@@ -1787,10 +2158,16 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         format!(";Z:{:.3}", z_rep),
                         prov,
                     );
+                    emit(
+                        &mut lines,
+                        &mut provenance_map,
+                        format!(";HEIGHT:{:.3}", path.recipe.layer_height.mean()),
+                        prov,
+                    );
                     cur_layer_z = Some(z_rep);
                     cur_layer_idx = path.provenance.layer_index;
                 }
-                let orc_type = role_to_orca_type(path.role);
+                let orc_type = path_to_orca_type(path);
                 if cur_orca_type != Some(orc_type) {
                     emit(
                         &mut lines,
@@ -1951,12 +2328,80 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     stats.total_extrusion_mm += unretract_e;
                 }
 
-                // Emit extrusion segments.
-                for i in 0..(path.points.len() - 1) {
+                // Emit extrusion segments (preserving intact native G2/G3 arcs).
+                let ox = program.machine.origin[0];
+                let oy = program.machine.origin[1];
+                let mut i = 0usize;
+                let mut arc_cursor = 0usize;
+                while i + 1 < path.points.len() {
+                    while arc_cursor < path.arcs.len() && path.arcs[arc_cursor].start_idx < i {
+                        arc_cursor += 1;
+                    }
+                    if arc_cursor < path.arcs.len() && path.arcs[arc_cursor].start_idx == i {
+                        let span = &path.arcs[arc_cursor];
+                        if let Some((arc_len_3d, total_chord_len, w0, h0, spd0, flow_scale)) =
+                            validate_arc_span(
+                                path,
+                                span,
+                                program.machine.max_velocity,
+                                program.machine.max_tilt_deg,
+                            )
+                        {
+                            let p_start = path.points[span.start_idx];
+                            let p_end = path.points[span.end_idx];
+                            let mut effective_flow = path.recipe.flow_ratio * flow_scale;
+                            if opts.enable_safc
+                                && matches!(path.role, Role::Infill | Role::Optical)
+                                && arc_len_3d < 4.0
+                            {
+                                let safc_factor =
+                                    (0.85 + 0.15 * (arc_len_3d / 4.0)).clamp(0.85, 1.0);
+                                effective_flow *= safc_factor;
+                                stats.safc_adjusted_segments += 1;
+                            }
+                            let e = stadium_extrusion_e(
+                                total_chord_len,
+                                w0,
+                                h0,
+                                program.machine.filament_diameter,
+                                effective_flow,
+                            );
+                            let f = spd0 * 60.0;
+                            let need_f = cur_feedrate.map_or(true, |cf| (cf - f).abs() > 0.5);
+                            let need_z = (p_end[2] - p_start[2]).abs() >= 1e-4
+                                || cur_pos.map_or(true, |cp| (cp[2] - p_end[2]).abs() >= 1e-4);
+                            let cmd = if span.cw { "G2" } else { "G3" };
+                            let i_off = span.center_xy[0] - p_start[0];
+                            let j_off = span.center_xy[1] - p_start[1];
+                            let mut line = format!(
+                                "{} X{:.3} Y{:.3}",
+                                cmd,
+                                p_end[0] + ox,
+                                p_end[1] + oy
+                            );
+                            if need_z {
+                                line.push_str(&format!(" Z{:.3}", p_end[2]));
+                            }
+                            line.push_str(&format!(" I{:.4} J{:.4} E{:.5}", i_off, j_off, e));
+                            if need_f {
+                                line.push_str(&format!(" F{:.0}", f));
+                            }
+                            emit(&mut lines, &mut provenance_map, line, prov);
+                            cur_feedrate = Some(f);
+                            cur_pos = Some(p_end);
+                            stats.total_extrusion_mm += e;
+                            stats.extrude_moves += 1;
+                            i = span.end_idx;
+                            arc_cursor += 1;
+                            continue;
+                        }
+                    }
+
                     let p0 = path.points[i];
                     let p1 = path.points[i + 1];
                     let seg_len = dist3(p0, p1);
                     if seg_len < 1e-6 {
+                        i += 1;
                         continue;
                     }
                     let w = path.recipe.line_width.at(i);
@@ -1989,8 +2434,6 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     );
                     let f = spd * 60.0;
                     let need_f = cur_feedrate.map_or(true, |cf| (cf - f).abs() > 0.5);
-                    let ox = program.machine.origin[0];
-                    let oy = program.machine.origin[1];
                     let tilt_suffix = if program.machine.max_tilt_deg > 0.0 {
                         path.tool_normals.as_ref().and_then(|norms| {
                             if norms.is_empty() {
@@ -2029,6 +2472,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     cur_pos = Some(p1);
                     stats.total_extrusion_mm += e;
                     stats.extrude_moves += 1;
+                    i += 1;
                 }
             }
             IRNode::Travel(t) => {
