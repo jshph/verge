@@ -737,6 +737,12 @@ fn pass_travel_and_combing(
                 out.push(IRNode::Extrude(path));
             }
             IRNode::Travel(mut t) => {
+                if let (Some(lp), Some(first)) = (last_pos, t.points.first_mut()) {
+                    let dxy = ((first[0] - lp[0]).powi(2) + (first[1] - lp[1]).powi(2)).sqrt();
+                    if dxy < 1e-3 && first[2] < lp[2] {
+                        first[2] = lp[2];
+                    }
+                }
                 if opts.enable_combing
                     && !program.keepout_zones.is_empty()
                     && t.points.len() == 2
@@ -1555,6 +1561,10 @@ pub fn insert_pause_at_z(
             "Pause height Z={z_mm:.3} mm is outside the print's Z range [{min_z:.3}, {max_z:.3}] mm (must be strictly above first layer and <= top layer)"
         ));
     };
+
+    if insert_idx > 0 && matches!(program.nodes[insert_idx - 1], IRNode::Pause(_)) {
+        return Ok((program.clone(), insert_idx - 1));
+    }
 
     let park_xy = clamp_xy_to_bed(
         program.machine.park_position,

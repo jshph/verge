@@ -1377,18 +1377,28 @@ pub fn verify_program_with_stress(
                                         for &(_z_lo, z_hi, st, dep_t) in &z_grid[cell_idx] {
                                             if st < cutoff_step {
                                                 any_old = true;
-                                                // Strictly below/at z_k; ignore taller walls above z_k + 0.25 * lh
-                                                if d <= near_r && z_hi <= z_near_ceil {
-                                                    if !has_near || z_hi > z_near {
-                                                        z_near = z_hi;
-                                                        has_near = true;
-                                                    }
-                                                    if z_hi >= z_floor
-                                                        && z_hi < z_below_ceil
-                                                        && z_hi > weld_sub_z
+                                                // Strictly below/at z_k, or a BrickLayers-staggered adjacent wall (up to +0.6*lh)
+                                                // whose merged Z-interval extends below z_k; ignore much taller walls.
+                                                if d <= near_r {
+                                                    if z_hi <= z_near_ceil {
+                                                        if !has_near || z_hi > z_near {
+                                                            z_near = z_hi;
+                                                            has_near = true;
+                                                        }
+                                                        if z_hi >= z_floor
+                                                            && z_hi < z_below_ceil
+                                                            && z_hi > weld_sub_z
+                                                        {
+                                                            weld_sub_z = z_hi;
+                                                            weld_sub_t = Some(dep_t);
+                                                        }
+                                                    } else if _z_lo < z_below_ceil
+                                                        && z_hi <= z_k + 0.6 * lh_k
                                                     {
-                                                        weld_sub_z = z_hi;
-                                                        weld_sub_t = Some(dep_t);
+                                                        if !has_near || z_below_ceil > z_near {
+                                                            z_near = z_below_ceil;
+                                                            has_near = true;
+                                                        }
                                                     }
                                                 }
                                                 if z_hi >= z_floor && z_hi <= z_wall_ceil {

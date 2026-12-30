@@ -464,6 +464,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
 
     pause_at_zs.sort_by(|a, b| a.total_cmp(b));
+    pause_at_zs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
     let (is_3mf, plates) = match read_input_plates(&in_path) {
         Ok(v) => v,
