@@ -118,7 +118,7 @@ _DEFAULT_ENV_WEIGHTS: dict[str, float] = {
     "process_compliance": 0.08,
 }
 
-_DEFAULT_COMPILE_OPTIONS: dict[str, bool] = {
+_DEFAULT_COMPILE_OPTIONS: dict[str, Any] = {
     "enable_island_ordering": True,
     "enable_cooling_pass": True,
     "enable_fan_lookahead": True,
@@ -126,6 +126,15 @@ _DEFAULT_COMPILE_OPTIONS: dict[str, bool] = {
     "enable_wipe": True,
     "enable_scarf_seam": True,
     "enable_safc": True,
+    "enable_bricklayers": False,
+    "bricklayers_flow_boost": 1.05,
+    "enable_reverse_overhangs": False,
+    "spiral_z_hop": False,
+}
+
+_COMPILE_OPTION_ALIASES: dict[str, str] = {
+    "bricklayers": "enable_bricklayers",
+    "reverse_overhangs": "enable_reverse_overhangs",
 }
 
 
@@ -229,11 +238,16 @@ def _build_compile_options_json(options: dict[str, Any]) -> str | None:
         return None
     opts = dict(_DEFAULT_COMPILE_OPTIONS)
     for k, v in options.items():
-        if k not in opts:
+        key = _COMPILE_OPTION_ALIASES.get(k, k)
+        if key not in opts:
+            valid = sorted(set(opts) | set(_COMPILE_OPTION_ALIASES))
             raise TypeError(
-                f"Unknown compile option {k!r}. Valid options: {sorted(opts)}"
+                f"Unknown compile option {k!r}. Valid options: {valid}"
             )
-        opts[k] = bool(v)
+        if key == "bricklayers_flow_boost":
+            opts[key] = float(v)
+        else:
+            opts[key] = bool(v)
     return json.dumps(opts)
 
 
@@ -1522,8 +1536,29 @@ class Program:
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.to_dict(), indent=indent)
 
-    def compile(self, **options: Any) -> Compiled:
-        opts_json = _build_compile_options_json(options)
+    def insert_pause(self, z: float, message: str | None = None) -> Program:
+        """Insert a verified mid-print pause at the first layer transition with Z >= ``z`` mm."""
+        paused_json, _idx = _native.insert_pause_at_z_json(
+            self.to_json(), float(z), message
+        )
+        return Program._from_dict(json.loads(paused_json))
+
+    def compile(
+        self,
+        *,
+        bricklayers: bool = False,
+        reverse_overhangs: bool = False,
+        spiral_z_hop: bool = False,
+        **options: Any,
+    ) -> Compiled:
+        merged = dict(options)
+        if bricklayers:
+            merged["enable_bricklayers"] = True
+        if reverse_overhangs:
+            merged["enable_reverse_overhangs"] = True
+        if spiral_z_hop:
+            merged["spiral_z_hop"] = True
+        opts_json = _build_compile_options_json(merged)
         raw = _native.compile_program_json(self.to_json(), opts_json)
         return Compiled(json.loads(raw), raw, program=self)
 

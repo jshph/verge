@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-use crate::geometry::{compute_wipe_points, route_around_keepouts};
+use crate::geometry::{compute_wipe_points, route_around_keepouts, segment_intersects_polygon};
 use crate::ir::{
-    ExtrudePath, IRNode, KeepOutZone, MacroEvent, ProcessRecipe, Program, Role, SegmentValue,
-    TravelMove, Vec2, Vec3, dist3,
+    ExtrudePath, IRNode, KeepOutZone, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance,
+    Role, SegmentValue, TravelMove, Vec2, Vec3, dist3,
 };
 use crate::machine::FirmwareType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompileOptions {
     pub enable_island_ordering: bool,
     pub enable_cooling_pass: bool,
@@ -27,6 +28,10 @@ pub struct CompileOptions {
     pub enable_wipe: bool,
     pub enable_scarf_seam: bool,
     pub enable_safc: bool,
+    pub enable_bricklayers: bool,
+    pub bricklayers_flow_boost: f64,
+    pub enable_reverse_overhangs: bool,
+    pub spiral_z_hop: bool,
 }
 
 impl Default for CompileOptions {
@@ -39,11 +44,16 @@ impl Default for CompileOptions {
             enable_wipe: true,
             enable_scarf_seam: true,
             enable_safc: true,
+            enable_bricklayers: false,
+            bricklayers_flow_boost: 1.05,
+            enable_reverse_overhangs: false,
+            spiral_z_hop: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompileStats {
     pub total_extrusion_mm: f64,
     pub extrude_moves: usize,
@@ -56,6 +66,9 @@ pub struct CompileStats {
     pub sloped_z_hops: usize,
     pub safc_adjusted_segments: usize,
     pub islands_reordered: usize,
+    pub bricklayers_shifted: usize,
+    pub reversed_overhang_loops: usize,
+    pub spiral_z_hops: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +420,105 @@ fn apply_z_hop(
     (deduped, used_sloped)
 }
 
+/// Applies an upward helical spiral Z-hop lift of radius `(1.2 * nozzle_diameter).clamp(0.4, 0.8)` mm
+/// linearized into micro-segments, strictly checked against `bed_bounds`, `printable_height`, and
+/// `keepouts`. Falls back to sloped Z-hop (`apply_z_hop`) if any spiral segment is out of bounds or
+/// intersects a keep-out zone. Returns `(waypoints, used_spiral, used_sloped)`.
+fn apply_spiral_z_hop(
+    waypoints: &[Vec3],
+    z_hop: f64,
+    nozzle_diameter: f64,
+    bed_bounds: (f64, f64, f64, f64),
+    printable_height: f64,
+    keepouts: &[KeepOutZone],
+) -> (Vec<Vec3>, bool, bool) {
+    if waypoints.len() < 2 || z_hop <= 1e-6 {
+        return (waypoints.to_vec(), false, false);
+    }
+    let start = waypoints[0];
+    let next = waypoints[1];
+    let end = *waypoints.last().unwrap();
+    let hop_z = (start[2].max(end[2]) + z_hop).min(printable_height);
+    let dz = hop_z - start[2];
+    if dz <= 1e-6 {
+        let (hopped, used_sloped) = apply_z_hop(waypoints, z_hop, bed_bounds, printable_height);
+        return (hopped, false, used_sloped);
+    }
+
+    let radius = (1.2 * nozzle_diameter).clamp(0.4, 0.8);
+    let climb_tan = 15.0_f64.to_radians().tan();
+    let phi_total = (dz / (radius * climb_tan)).clamp(PI / 3.0, 2.0 * PI);
+    let n_steps = ((phi_total / 15.0_f64.to_radians()).ceil() as usize).max(4);
+
+    let mut helix_pts: Vec<Vec3> = Vec::with_capacity(n_steps + 1);
+    helix_pts.push(start);
+    for k in 1..=n_steps {
+        let frac = (k as f64) / (n_steps as f64);
+        let phi = phi_total * frac;
+        let x = start[0] + radius * (phi.cos() - 1.0);
+        let y = start[1] + radius * phi.sin();
+        let z = start[2] + dz * frac;
+        helix_pts.push([x, y, z]);
+    }
+
+    // Verify all helix vertices stay within bed bounds and printable height.
+    let mut safe = helix_pts
+        .iter()
+        .all(|p| is_xy_in_bounds([p[0], p[1]], bed_bounds) && p[2] <= printable_height + 1e-6);
+
+    // Verify no helix segment or exit segment into `next` intersects an active keep-out zone.
+    if safe && !keepouts.is_empty() {
+        let z_lo = start[2].min(hop_z);
+        let z_hi = start[2].max(hop_z);
+        let next_at_hop = [next[0], next[1], hop_z];
+        'kz_check: for kz in keepouts {
+            if z_hi < kz.z_min - 1e-6 || z_lo > kz.z_max + 1e-6 {
+                continue;
+            }
+            for w in helix_pts.windows(2) {
+                if segment_intersects_polygon(
+                    [w[0][0], w[0][1]],
+                    [w[1][0], w[1][1]],
+                    &kz.polygon_xy,
+                ) {
+                    safe = false;
+                    break 'kz_check;
+                }
+            }
+            let helix_end = *helix_pts.last().unwrap();
+            if segment_intersects_polygon(
+                [helix_end[0], helix_end[1]],
+                [next_at_hop[0], next_at_hop[1]],
+                &kz.polygon_xy,
+            ) {
+                safe = false;
+                break 'kz_check;
+            }
+        }
+    }
+
+    if !safe {
+        let (hopped, used_sloped) = apply_z_hop(waypoints, z_hop, bed_bounds, printable_height);
+        return (hopped, false, used_sloped);
+    }
+
+    let mut lifted = Vec::with_capacity(helix_pts.len() + waypoints.len() + 1);
+    lifted.extend(helix_pts);
+    for &p in &waypoints[1..waypoints.len() - 1] {
+        lifted.push([p[0], p[1], hop_z]);
+    }
+    lifted.push([end[0], end[1], hop_z]);
+    lifted.push(end);
+
+    let mut deduped: Vec<Vec3> = Vec::with_capacity(lifted.len());
+    for p in lifted {
+        if deduped.last().map_or(true, |&prev| dist3(prev, p) > 1e-6) {
+            deduped.push(p);
+        }
+    }
+    (deduped, true, false)
+}
+
 #[inline]
 fn clamp_xy_to_bed(xy: Vec2, bounds: (f64, f64, f64, f64)) -> Vec2 {
     let (xmin, xmax, ymin, ymax) = bounds;
@@ -561,16 +673,40 @@ fn pass_travel_and_combing(
                                         vec![travel_start, target]
                                     };
 
-                                if retract && recipe.z_hop > 0.0 {
-                                    let (hopped, used_sloped) = apply_z_hop(
-                                        &waypoints,
-                                        recipe.z_hop,
-                                        bed_bounds,
-                                        printable_height,
-                                    );
-                                    waypoints = hopped;
-                                    if used_sloped {
-                                        stats.sloped_z_hops += 1;
+                                let effective_z_hop = if recipe.z_hop > 0.0 {
+                                    recipe.z_hop
+                                } else if opts.spiral_z_hop {
+                                    0.4
+                                } else {
+                                    0.0
+                                };
+                                if retract && effective_z_hop > 0.0 {
+                                    if opts.spiral_z_hop {
+                                        let (hopped, used_spiral, used_sloped) = apply_spiral_z_hop(
+                                            &waypoints,
+                                            effective_z_hop,
+                                            program.machine.nozzle_diameter,
+                                            bed_bounds,
+                                            printable_height,
+                                            &program.keepout_zones,
+                                        );
+                                        waypoints = hopped;
+                                        if used_spiral {
+                                            stats.spiral_z_hops += 1;
+                                        } else if used_sloped {
+                                            stats.sloped_z_hops += 1;
+                                        }
+                                    } else {
+                                        let (hopped, used_sloped) = apply_z_hop(
+                                            &waypoints,
+                                            effective_z_hop,
+                                            bed_bounds,
+                                            printable_height,
+                                        );
+                                        waypoints = hopped;
+                                        if used_sloped {
+                                            stats.sloped_z_hops += 1;
+                                        }
                                     }
                                 }
 
@@ -611,6 +747,48 @@ fn pass_travel_and_combing(
                         &program.keepout_zones,
                         1.5,
                     );
+                }
+                if opts.spiral_z_hop && t.retract && t.points.len() >= 2 {
+                    let start = t.points[0];
+                    let end = *t.points.last().unwrap();
+                    if dist3(start, end) > 1e-4 {
+                        let max_mid_z = t
+                            .points
+                            .iter()
+                            .map(|p| p[2])
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let base_z = start[2].max(end[2]);
+                        let recipe_hop = last_extrude
+                            .as_ref()
+                            .map(|e| e.recipe.z_hop)
+                            .unwrap_or(0.0);
+                        let effective_hop = if max_mid_z > base_z + 0.05 {
+                            max_mid_z - base_z
+                        } else if recipe_hop > 0.0 {
+                            recipe_hop
+                        } else {
+                            0.4
+                        };
+                        let base_waypoints = if max_mid_z > base_z + 0.05 {
+                            vec![start, end]
+                        } else {
+                            t.points.clone()
+                        };
+                        let (hopped, used_spiral, used_sloped) = apply_spiral_z_hop(
+                            &base_waypoints,
+                            effective_hop,
+                            program.machine.nozzle_diameter,
+                            bed_bounds,
+                            printable_height,
+                            &program.keepout_zones,
+                        );
+                        t.points = hopped;
+                        if used_spiral {
+                            stats.spiral_z_hops += 1;
+                        } else if used_sloped {
+                            stats.sloped_z_hops += 1;
+                        }
+                    }
                 }
                 if let Some(&end) = t.points.last() {
                     last_pos = Some(end);
@@ -1196,6 +1374,205 @@ fn parse_m106_pwm(line: &str) -> Option<u8> {
     None
 }
 
+/// BrickLayers staggered interlocking walls pass:
+/// Keeps `Role::OuterWall`, first layer, and top layer at nominal Z, and shifts alternating
+/// `Role::InnerWall` loops on intermediate layers vertically by `+0.5 * layer_height` with
+/// flow scaled by `flow_boost`, clamping against `[0, printable_height]`.
+fn pass_bricklayers(
+    nodes: &mut [IRNode],
+    program: &Program,
+    flow_boost: f64,
+    stats: &mut CompileStats,
+) {
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut min_layer_idx: Option<usize> = None;
+    let mut max_layer_idx: Option<usize> = None;
+
+    for node in nodes.iter() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.points.is_empty() {
+            continue;
+        }
+        let mean_z = path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+        min_z = min_z.min(mean_z);
+        max_z = max_z.max(mean_z);
+        if let Some(li) = path.provenance.layer_index {
+            min_layer_idx = Some(min_layer_idx.map_or(li, |m| m.min(li)));
+            max_layer_idx = Some(max_layer_idx.map_or(li, |m| m.max(li)));
+        }
+    }
+
+    if !min_z.is_finite() || !max_z.is_finite() {
+        return;
+    }
+
+    let printable_height = program.machine.printable_height;
+    let mut inner_wall_counts: HashMap<LayerKey, usize> = HashMap::new();
+
+    for node in nodes.iter_mut() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.role != Role::InnerWall || path.points.len() < 2 {
+            continue;
+        }
+
+        let lh = path.recipe.layer_height.mean().max(0.05);
+        let mean_z = path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+
+        // Preserve first layer (bed adhesion) and top layer (flat top surface).
+        let is_first = path.provenance.layer_index == Some(0)
+            || (min_layer_idx.is_some() && path.provenance.layer_index == min_layer_idx)
+            || (mean_z - min_z).abs() <= 0.5 * lh;
+        let is_top = (max_layer_idx.is_some() && path.provenance.layer_index == max_layer_idx)
+            || (max_z - mean_z).abs() <= 0.5 * lh;
+        if is_first || is_top {
+            continue;
+        }
+
+        let key = if let Some(li) = path.provenance.layer_index {
+            LayerKey::Explicit(li)
+        } else {
+            LayerKey::ZBucket((mean_z / (0.5 * lh).max(0.05)).round() as i64)
+        };
+        let count = inner_wall_counts.entry(key).or_insert(0);
+        let inner_idx = *count;
+        *count += 1;
+
+        // Shift alternating InnerWall loops (0, 2, 4, ...) by +0.5 * layer_height.
+        if inner_idx % 2 != 0 {
+            continue;
+        }
+
+        let dz = 0.5 * lh;
+        let max_pt_z = path
+            .points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_pt_z = path
+            .points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::INFINITY, f64::min);
+        if min_pt_z + dz < 0.0 || max_pt_z + dz > printable_height {
+            continue;
+        }
+
+        for p in &mut path.points {
+            p[2] += dz;
+        }
+        if flow_boost > 0.0 && (flow_boost - 1.0).abs() > 1e-6 {
+            path.recipe.flow_ratio *= flow_boost;
+        }
+        stats.bricklayers_shifted += 1;
+    }
+}
+
+/// Reverse-on-Odd Overhangs pass:
+/// Reverses `Role::Overhang` paths (or paths tagged overhang) on odd layers (`layer_index % 2 == 1`)
+/// to alternate directional nozzle-drag torque and cancel asymmetric curling.
+fn pass_reverse_overhangs(nodes: &mut [IRNode], stats: &mut CompileStats) {
+    for node in nodes.iter_mut() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.points.len() < 2 {
+            continue;
+        }
+        let is_overhang = path.role == Role::Overhang
+            || path.provenance.feature_id.to_ascii_lowercase().contains("overhang")
+            || path.provenance.source_tag.to_ascii_lowercase().contains("overhang");
+        if !is_overhang {
+            continue;
+        }
+
+        let is_odd_layer = if let Some(li) = path.provenance.layer_index {
+            li % 2 == 1
+        } else {
+            let lh = path.recipe.layer_height.mean().max(0.05);
+            let mean_z =
+                path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+            let est_idx = ((mean_z / lh).round() as usize).saturating_sub(1);
+            est_idx % 2 == 1
+        };
+
+        if is_odd_layer {
+            *path = path.reversed();
+            stats.reversed_overhang_loops += 1;
+        }
+    }
+}
+
+/// Inserts a verified mid-print `PauseEvent` right before the first `Extrude` node whose average
+/// Z is `>= z_mm` (after at least one extrusion layer strictly below `z_mm`).
+/// Returns `(updated_program, inserted_node_index)` or an error if `z_mm` is outside the print's Z range.
+pub fn insert_pause_at_z(
+    program: &Program,
+    z_mm: f64,
+    message: Option<String>,
+) -> Result<(Program, usize), String> {
+    if !z_mm.is_finite() || z_mm <= 0.0 {
+        return Err(format!(
+            "Invalid pause height Z={z_mm}; expected a finite positive value in mm"
+        ));
+    }
+
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut seen_below = false;
+    let mut target_idx: Option<(usize, Option<usize>)> = None;
+
+    for (idx, node) in program.nodes.iter().enumerate() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.points.is_empty() {
+            continue;
+        }
+        let mean_z = path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+        min_z = min_z.min(mean_z);
+        max_z = max_z.max(mean_z);
+
+        if mean_z < z_mm - 1e-6 {
+            seen_below = true;
+        } else if seen_below && target_idx.is_none() {
+            target_idx = Some((idx, path.provenance.layer_index));
+        }
+    }
+
+    if !min_z.is_finite() {
+        return Err(format!(
+            "Program has no extrusion paths; cannot insert pause at Z={z_mm:.3} mm"
+        ));
+    }
+
+    let Some((insert_idx, layer_idx)) = target_idx else {
+        return Err(format!(
+            "Pause height Z={z_mm:.3} mm is outside the print's Z range [{min_z:.3}, {max_z:.3}] mm (must be strictly above first layer and <= top layer)"
+        ));
+    };
+
+    let park_xy = clamp_xy_to_bed(
+        program.machine.park_position,
+        program.machine.bed_bounds_object(),
+    );
+    let pause_node = IRNode::Pause(PauseEvent {
+        reason: "user_pause_at_z".to_string(),
+        park_xy,
+        park_z_lift: 5.0,
+        message: message.unwrap_or_else(|| "Insert hardware and resume".to_string()),
+        provenance: Provenance::new("pause_at_z", layer_idx),
+    });
+
+    let mut out = program.clone();
+    out.nodes.insert(insert_idx, pause_node);
+    Ok((out, insert_idx))
+}
+
 /// Compiles a semantic `Program` into modal-safe G-code with full provenance tracking.
 pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProgram {
     let mut stats = CompileStats::default();
@@ -1209,6 +1586,16 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     // Pass 1: Dynamic layer-time cooling (with layer-0 fan guard).
     if opts.enable_cooling_pass {
         pass_cooling(&mut nodes, program, &mut stats);
+    }
+
+    // Pass 1b: BrickLayers staggered interlocking inner walls.
+    if opts.enable_bricklayers {
+        pass_bricklayers(&mut nodes, program, opts.bricklayers_flow_boost, &mut stats);
+    }
+
+    // Pass 1c: Reverse-on-Odd overhangs.
+    if opts.enable_reverse_overhangs {
+        pass_reverse_overhangs(&mut nodes, &mut stats);
     }
 
     // Pass 2: Volume-conserving scarf seam ramp on closed outer/texture walls
