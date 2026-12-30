@@ -6,6 +6,7 @@ pub mod env;
 pub mod geometry;
 pub mod ir;
 pub mod kinematics;
+pub mod lifter;
 pub mod machine;
 pub mod optimizers;
 pub mod verifier;

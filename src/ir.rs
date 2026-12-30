@@ -234,6 +234,16 @@ impl Default for ProcessRecipe {
     }
 }
 
+/// Semantic functional contract declared on an extruded path for domain-specific physical verification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FunctionalContract {
+    Airtight,
+    ConductiveTrace,
+    IntentionalUnderExtrusion { min_flow_ratio: f64 },
+    StressAligned,
+    InterlockingInterface,
+}
+
 /// A 3D extruded polyline with explicit semantic role, recipe, and provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtrudePath {
@@ -244,6 +254,12 @@ pub struct ExtrudePath {
     pub closed: bool,
     /// Optional per-segment target stress direction unit vectors (for anisotropic strength alignment).
     pub stress_direction: Option<Vec<Vec3>>,
+    /// Functional contracts enforced by the physical verifier.
+    #[serde(default)]
+    pub contracts: Vec<FunctionalContract>,
+    /// Optional per-point or per-segment 5-axis tool orientation unit normals.
+    #[serde(default)]
+    pub tool_normals: Option<Vec<Vec3>>,
 }
 
 impl ExtrudePath {
@@ -259,11 +275,23 @@ impl ExtrudePath {
             provenance,
             closed,
             stress_direction: None,
+            contracts: Vec::new(),
+            tool_normals: None,
         }
     }
 
     pub fn with_stress(mut self, stress: Vec<Vec3>) -> Self {
         self.stress_direction = Some(stress);
+        self
+    }
+
+    pub fn with_contract(mut self, c: FunctionalContract) -> Self {
+        self.contracts.push(c);
+        self
+    }
+
+    pub fn with_normals(mut self, normals: Vec<Vec3>) -> Self {
+        self.tool_normals = Some(normals);
         self
     }
 
@@ -293,6 +321,11 @@ impl ExtrudePath {
             r.reverse();
             r
         });
+        let normals = self.tool_normals.as_ref().map(|n| {
+            let mut r = n.clone();
+            r.reverse();
+            r
+        });
         Self {
             points: pts,
             role: self.role,
@@ -300,6 +333,8 @@ impl ExtrudePath {
             provenance: self.provenance.clone(),
             closed: self.closed,
             stress_direction: stress,
+            contracts: self.contracts.clone(),
+            tool_normals: normals,
         }
     }
 }

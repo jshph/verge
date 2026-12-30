@@ -1,0 +1,386 @@
+//! `pathcraft` CLI binary: verify raw G-code files via the G-code -> IR lifter and run benchmarks.
+
+use serde::Serialize;
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use pathcraft::compiler::CompileOptions;
+use pathcraft::demos::{
+    apply_self_healing_patch, demo_1_nonplanar_bracket, demo_2_zero_travel_auxetic,
+    demo_3_support_free_overhang, demo_4_multiprocess_enclosure, demo_5_self_healing_loop,
+};
+use pathcraft::env::ToolpathEnv;
+use pathcraft::lifter::{LiftStats, lift_gcode};
+use pathcraft::machine::MachineProfile;
+use pathcraft::verifier::{VerificationReport, verify_program};
+
+#[derive(Serialize)]
+struct CheckJsonOutput {
+    file: String,
+    machine: String,
+    lift_stats: LiftStats,
+    report: VerificationReport,
+}
+
+fn print_usage() {
+    println!(
+        "\
+pathcraft - Semantic Toolpath IR verifier, G-code lifter, and benchmark CLI
+
+USAGE:
+    pathcraft check <file.gcode> [--machine a1-mini|p1s|voron] [--json]
+    pathcraft benchmark
+    pathcraft --help | -h
+
+SUBCOMMANDS:
+    check       Lift raw G-code into PathCraft IR and run full physical verification.
+                Exits 0 if verification passes, 1 otherwise.
+    benchmark   Run all 5 flagship demos through ToolpathEnv and print a summary table.
+
+OPTIONS (check):
+    --machine <profile>   Target machine profile: a1-mini (default), p1s, voron
+    --json                Emit machine-readable JSON instead of human summary"
+    );
+}
+
+fn parse_machine(name: &str) -> Result<MachineProfile, String> {
+    match name.to_ascii_lowercase().as_str() {
+        "a1-mini" | "a1_mini" | "a1mini" => Ok(MachineProfile::bambu_a1_mini()),
+        "p1s" | "bambu-p1s" | "bambu_p1s" => Ok(MachineProfile::bambu_p1s()),
+        "voron" | "voron-2.4" | "voron_24" => Ok(MachineProfile::voron_24_klipper()),
+        other => Err(format!(
+            "Unknown machine profile '{other}'. Expected one of: a1-mini, p1s, voron"
+        )),
+    }
+}
+
+fn cmd_check(args: &[String]) -> ExitCode {
+    let mut file_path: Option<String> = None;
+    let mut machine_name = String::from("a1-mini");
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            "--json" => {
+                as_json = true;
+            }
+            "--machine" | "-m" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --machine requires a value (a1-mini|p1s|voron)");
+                    return ExitCode::from(2);
+                }
+                machine_name = args[i].clone();
+            }
+            arg if arg.starts_with("--machine=") => {
+                machine_name = arg.trim_start_matches("--machine=").to_string();
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("Error: unknown option '{arg}'");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if file_path.is_some() {
+                    eprintln!("Error: unexpected extra argument '{positional}'");
+                    return ExitCode::from(2);
+                }
+                file_path = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = file_path else {
+        eprintln!("Error: missing <file.gcode> argument.\n");
+        print_usage();
+        return ExitCode::from(2);
+    };
+
+    let machine = match parse_machine(&machine_name) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let text = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: failed to read '{path}': {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let (prog, stats) = lift_gcode(&text, machine);
+    let report = verify_program(&prog, None, None);
+
+    if as_json {
+        let out = CheckJsonOutput {
+            file: path,
+            machine: prog.machine.name.clone(),
+            lift_stats: stats,
+            report,
+        };
+        match serde_json::to_string_pretty(&out) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("Error: failed to serialize JSON report: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        if out.report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    } else {
+        println!("PathCraft Check: {path}");
+        println!("Machine: {}", prog.machine.name);
+        println!(
+            "Lifted: {} lines | {} extrude paths | {} travels | {} pauses | {} tool changes | {} macros | {} unknown",
+            stats.lines_parsed,
+            stats.extrude_paths,
+            stats.travel_moves,
+            stats.pause_events,
+            stats.tool_changes,
+            stats.macro_events,
+            stats.unknown_commands
+        );
+        println!("{}", report.summary());
+        if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+}
+
+struct BenchRow {
+    demo: &'static str,
+    variant: &'static str,
+    elapsed_ms: f64,
+    reward: f64,
+    ok: bool,
+    errors: usize,
+    warnings: usize,
+}
+
+fn cmd_benchmark() -> ExitCode {
+    let opts = CompileOptions::default();
+    let mut no_comb = CompileOptions::default();
+    no_comb.enable_combing = false;
+    no_comb.enable_island_ordering = false;
+
+    let mut rows: Vec<BenchRow> = Vec::new();
+    let total_start = Instant::now();
+
+    // Demo 1: Non-planar stress-aligned cantilever bracket
+    {
+        let d = demo_1_nonplanar_bracket();
+        let env = ToolpathEnv::new(d.spec.clone());
+
+        let t0 = Instant::now();
+        let imp = env.evaluate(&d.improved, &opts);
+        rows.push(BenchRow {
+            demo: "1. Non-Planar Bracket",
+            variant: "improved",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: imp.reward,
+            ok: imp.report.ok,
+            errors: imp.report.errors.len(),
+            warnings: imp.report.warnings.len(),
+        });
+
+        let t0 = Instant::now();
+        let base = env.evaluate(&d.baseline, &opts);
+        rows.push(BenchRow {
+            demo: "1. Non-Planar Bracket",
+            variant: "baseline",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: base.reward,
+            ok: base.report.ok,
+            errors: base.report.errors.len(),
+            warnings: base.report.warnings.len(),
+        });
+    }
+
+    // Demo 2: Zero-travel auxetic lattice
+    {
+        let d = demo_2_zero_travel_auxetic();
+        let env = ToolpathEnv::new(d.spec.clone());
+
+        let t0 = Instant::now();
+        let imp = env.evaluate(&d.improved, &opts);
+        rows.push(BenchRow {
+            demo: "2. Zero-Travel Auxetic",
+            variant: "improved",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: imp.reward,
+            ok: imp.report.ok,
+            errors: imp.report.errors.len(),
+            warnings: imp.report.warnings.len(),
+        });
+
+        let t0 = Instant::now();
+        let base = env.evaluate(&d.baseline, &opts);
+        rows.push(BenchRow {
+            demo: "2. Zero-Travel Auxetic",
+            variant: "baseline",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: base.reward,
+            ok: base.report.ok,
+            errors: base.report.errors.len(),
+            warnings: base.report.warnings.len(),
+        });
+    }
+
+    // Demo 3: Support-free overhang
+    {
+        let d = demo_3_support_free_overhang();
+        let env = ToolpathEnv::new(d.spec.clone());
+
+        let t0 = Instant::now();
+        let imp = env.evaluate(&d.improved, &opts);
+        rows.push(BenchRow {
+            demo: "3. Support-Free Overhang",
+            variant: "improved",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: imp.reward,
+            ok: imp.report.ok,
+            errors: imp.report.errors.len(),
+            warnings: imp.report.warnings.len(),
+        });
+
+        let t0 = Instant::now();
+        let base = env.evaluate(&d.baseline, &opts);
+        rows.push(BenchRow {
+            demo: "3. Support-Free Overhang",
+            variant: "baseline",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: base.reward,
+            ok: base.report.ok,
+            errors: base.report.errors.len(),
+            warnings: base.report.warnings.len(),
+        });
+    }
+
+    // Demo 4: Multi-process enclosure
+    {
+        let d = demo_4_multiprocess_enclosure();
+        let env = ToolpathEnv::new(d.spec.clone());
+
+        let t0 = Instant::now();
+        let imp = env.evaluate(&d.improved, &opts);
+        rows.push(BenchRow {
+            demo: "4. Multi-Proc Enclosure",
+            variant: "improved",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: imp.reward,
+            ok: imp.report.ok,
+            errors: imp.report.errors.len(),
+            warnings: imp.report.warnings.len(),
+        });
+
+        let t0 = Instant::now();
+        let base = env.evaluate(&d.baseline, &no_comb);
+        rows.push(BenchRow {
+            demo: "4. Multi-Proc Enclosure",
+            variant: "baseline",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: base.reward,
+            ok: base.report.ok,
+            errors: base.report.errors.len(),
+            warnings: base.report.warnings.len(),
+        });
+    }
+
+    // Demo 5: Self-healing defect loop
+    {
+        let d = demo_5_self_healing_loop();
+        let env = ToolpathEnv::new(d.spec.clone());
+
+        let t0 = Instant::now();
+        let def = env.evaluate(&d.defective, &opts);
+        rows.push(BenchRow {
+            demo: "5. Self-Healing Loop",
+            variant: "defective",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: def.reward,
+            ok: def.report.ok,
+            errors: def.report.errors.len(),
+            warnings: def.report.warnings.len(),
+        });
+
+        let t0 = Instant::now();
+        let attrs: Vec<_> = d
+            .defects
+            .iter()
+            .map(|df| env.attribute_defect(&d.defective, df, Some(&def.compiled)))
+            .collect();
+        let healed = apply_self_healing_patch(&d.defective, &attrs);
+        let heal = env.evaluate(&healed, &opts);
+        rows.push(BenchRow {
+            demo: "5. Self-Healing Loop",
+            variant: "healed",
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            reward: heal.reward,
+            ok: heal.report.ok,
+            errors: heal.report.errors.len(),
+            warnings: heal.report.warnings.len(),
+        });
+    }
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "{:<26} {:<10} {:>10} {:>10} {:>6} {:>7} {:>9}",
+        "Demo", "Variant", "Time (ms)", "Reward", "OK", "Errors", "Warnings"
+    );
+    println!("{}", "-".repeat(84));
+    for r in &rows {
+        println!(
+            "{:<26} {:<10} {:>10.2} {:>10.2} {:>6} {:>7} {:>9}",
+            r.demo,
+            r.variant,
+            r.elapsed_ms,
+            r.reward,
+            if r.ok { "PASS" } else { "FAIL" },
+            r.errors,
+            r.warnings
+        );
+    }
+    println!("{}", "-".repeat(84));
+    println!("Total benchmark wall-clock time: {:.2} ms", total_ms);
+
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "check" => cmd_check(&args[1..]),
+        "benchmark" => cmd_benchmark(),
+        "--help" | "-h" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("Error: unknown subcommand '{other}'\n");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}

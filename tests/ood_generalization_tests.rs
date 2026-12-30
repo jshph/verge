@@ -1084,11 +1084,12 @@ fn test_ood_safe_toolchange_parks_at_purge_zone() {
                 saw_purge = true;
                 let px = cur_x.expect("Nozzle X position must be established before purge");
                 let py = cur_y.expect("Nozzle Y position must be established before purge");
+                let gcode_purge = [purge_x + program.machine.origin[0], purge_y + program.machine.origin[1]];
                 assert!(
-                    dist2([px, py], [purge_x, purge_y]) < 1.0,
+                    dist2([px, py], gcode_purge) < 1.0,
                     "Toolchange purge must happen at machine.purge_position ({:.2}, {:.2}), got ({:.2}, {:.2})",
-                    purge_x,
-                    purge_y,
+                    gcode_purge[0],
+                    gcode_purge[1],
                     px,
                     py
                 );

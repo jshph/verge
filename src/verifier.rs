@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use crate::compiler::CompiledProgram;
 use crate::geometry::{point_in_polygon, segment_intersects_polygon};
 use crate::ir::{
-    IRNode, Program, Role, SegmentValue, StressField, TargetGeometry, Vec2, Vec3, dist2, dist3,
-    dist_xy,
+    ExtrudePath, FunctionalContract, IRNode, Program, Role, SegmentValue, StressField,
+    TargetGeometry, Vec2, Vec3, dist2, dist3, dist_xy,
 };
 use crate::kinematics::{KinematicReport, simulate_kinematics};
 use crate::machine::MachineProfile;
@@ -55,6 +55,10 @@ pub struct VerificationMetrics {
     pub exclusion_zone_violations: usize,
     pub macro_hazards: usize,
     pub max_z_mm: f64,
+    pub mean_weld_strength: Option<f64>,
+    pub cold_weld_ratio: f64,
+    pub thermal_slump_ratio: f64,
+    pub contract_violations: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,20 +140,24 @@ impl VerificationReport {
 }
 
 /// Resample a 3D polyline at spacing `<= step_mm`.
+#[allow(clippy::too_many_arguments)]
 fn sample_polyline(
     pts: &[Vec3],
     step_mm: f64,
     lh_val: Option<&SegmentValue>,
     lw_val: Option<&SegmentValue>,
+    spd_val: Option<&SegmentValue>,
     out_pts: &mut Vec<Vec3>,
     out_ds: &mut Vec<f64>,
     out_lh: &mut Vec<f64>,
     out_lw: &mut Vec<f64>,
+    out_spd: &mut Vec<f64>,
 ) {
     out_pts.clear();
     out_ds.clear();
     out_lh.clear();
     out_lw.clear();
+    out_spd.clear();
     if pts.is_empty() {
         return;
     }
@@ -161,6 +169,9 @@ fn sample_polyline(
         }
         if let Some(lw) = lw_val {
             out_lw.push(lw.at(0));
+        }
+        if let Some(spd) = spd_val {
+            out_spd.push(spd.at(0));
         }
         return;
     }
@@ -177,6 +188,7 @@ fn sample_polyline(
         let ds = seg_len / c as f64;
         let lh = lh_val.map(|v| v.at(i)).unwrap_or(0.0);
         let lw = lw_val.map(|v| v.at(i)).unwrap_or(0.0);
+        let spd = spd_val.map(|v| v.at(i)).unwrap_or(0.0);
         for k in 0..c {
             let t = k as f64 / c as f64;
             out_pts.push([p0[0] + t * dx, p0[1] + t * dy, p0[2] + t * dz]);
@@ -187,6 +199,9 @@ fn sample_polyline(
             if lw_val.is_some() {
                 out_lw.push(lw);
             }
+            if spd_val.is_some() {
+                out_spd.push(spd);
+            }
         }
     }
     out_pts.push(*pts.last().unwrap());
@@ -196,6 +211,9 @@ fn sample_polyline(
     }
     if let Some(lw) = lw_val {
         out_lw.push(lw.at(n_segs - 1));
+    }
+    if let Some(spd) = spd_val {
+        out_spd.push(spd.at(n_segs - 1));
     }
 }
 
@@ -485,25 +503,50 @@ fn audit_compiled_gcode(compiled: &CompiledProgram, machine: &MachineProfile, er
     }
 }
 
-/// Insert `(z_lo, z_hi, stamp)` into a cell's sorted Z-interval list, merging overlapping intervals.
-fn stamp_z_interval(cell: &mut Vec<(f64, f64, i32)>, z_lo: f64, z_hi: f64, stamp: i32) {
+/// Insert `(z_lo, z_hi, stamp, deposit_time_s)` into a cell's sorted Z-interval list, merging overlapping intervals.
+fn stamp_z_interval(
+    cell: &mut Vec<(f64, f64, i32, f64)>,
+    z_lo: f64,
+    z_hi: f64,
+    stamp: i32,
+    deposit_time_s: f64,
+) {
     let mut lo = z_lo;
     let mut hi = z_hi;
     let mut st = stamp;
+    let mut dep_t = deposit_time_s;
     let mut i = 0;
     while i < cell.len() {
-        let (a_lo, a_hi, a_st) = cell[i];
+        let (a_lo, a_hi, a_st, a_t) = cell[i];
         if a_lo <= hi + 1e-6 && lo <= a_hi + 1e-6 {
             lo = lo.min(a_lo);
             hi = hi.max(a_hi);
-            st = st.max(a_st);
+            if a_st > st {
+                st = a_st;
+                dep_t = a_t;
+            } else if a_st == st {
+                dep_t = dep_t.max(a_t);
+            }
             cell.remove(i);
         } else {
             i += 1;
         }
     }
-    let pos = cell.partition_point(|&(a_lo, _, _)| a_lo < lo);
-    cell.insert(pos, (lo, hi, st));
+    let pos = cell.partition_point(|&(a_lo, _, _, _)| a_lo < lo);
+    cell.insert(pos, (lo, hi, st, dep_t));
+}
+
+fn infer_path_layer_bucket(path: &ExtrudePath) -> i32 {
+    if let Some(li) = path.provenance.layer_index {
+        return li as i32;
+    }
+    let z_mid = if path.points.is_empty() {
+        0.0
+    } else {
+        path.points.iter().map(|p| p[2]).sum::<f64>() / path.points.len() as f64
+    };
+    let lh = path.recipe.layer_height.mean().max(0.05);
+    ((z_mid / lh).round() as i32 - 1).max(0)
 }
 
 fn segment_value_min_max(v: &SegmentValue) -> Option<(f64, f64)> {
@@ -669,12 +712,18 @@ pub fn verify_program_with_stress(
     }
 
     // ------------------------------------------------------------------
-    // Check 2 (3D Printhead Clearance Cone Collision) &
-    // Check 3 (Order-Aware Overhang, Bridge & Sideways-Ledge)
+    // Check 2 (3D Printhead Clearance Cone Collision),
+    // Check 3 (Order-Aware Overhang, Bridge & Sideways-Ledge) &
+    // NIST-Inspired Local Thermal Weld History
     // ------------------------------------------------------------------
     let mut collision_count = 0usize;
     let mut overhang_bad_len = 0.0;
     let mut non_bed_extrude_len = 0.0;
+    let mut weld_score_sum = 0.0_f64;
+    let mut weld_contact_count = 0usize;
+    let mut cold_weld_contacts = 0usize;
+    let mut thermal_slump_contacts = 0usize;
+    let mut unthrottled_slump_contacts = 0usize;
 
     if has_xy_pts {
         let pad = machine.printhead.shroud_radius + 4.0;
@@ -694,8 +743,8 @@ pub fn verify_program_with_stress(
 
         let nx = (span_x / cell).ceil() as usize + 2;
         let ny = (span_y / cell).ceil() as usize + 2;
-        // Multi-interval 3D Z-occupancy per XY cell: sorted non-overlapping (z_lo, z_hi, stamp)
-        let mut z_grid: Vec<Vec<(f64, f64, i32)>> = vec![Vec::new(); ny * nx];
+        // Multi-interval 3D Z-occupancy per XY cell: sorted non-overlapping (z_lo, z_hi, stamp, deposit_time_s)
+        let mut z_grid: Vec<Vec<(f64, f64, i32, f64)>> = vec![Vec::new(); ny * nx];
 
         let tip_kernel = disk_offsets(machine.printhead.tip_radius, cell, 0.0, 1);
         let shroud_kernel = build_shroud_kernel(machine, cell);
@@ -710,6 +759,7 @@ pub fn verify_program_with_stress(
         let recent_steps = ((2.0 / cell).ceil() as i32).max(4);
         let mut global_step: i32 = 0;
         let mut max_deposited_z = 0.0_f64;
+        let mut sim_time_s = 0.0_f64;
 
         let shroud_stride = ((1.0 / cell).round() as usize).max(1);
         let default_lh = (0.5 * machine.nozzle_diameter).max(0.2);
@@ -719,12 +769,14 @@ pub fn verify_program_with_stress(
         let mut s_ds: Vec<f64> = Vec::with_capacity(512);
         let mut s_lh: Vec<f64> = Vec::with_capacity(512);
         let mut s_lw: Vec<f64> = Vec::with_capacity(512);
+        let mut s_spd: Vec<f64> = Vec::with_capacity(512);
+        let mut s_time: Vec<f64> = Vec::with_capacity(512);
         let mut iy_all: Vec<isize> = Vec::with_capacity(512);
         let mut ix_all: Vec<isize> = Vec::with_capacity(512);
         let mut in_air_flags: Vec<bool> = Vec::with_capacity(512);
         let mut steep_flags: Vec<bool> = Vec::with_capacity(512);
 
-        let check_shroud_slice = |z_grid: &[Vec<(f64, f64, i32)>],
+        let check_shroud_slice = |z_grid: &[Vec<(f64, f64, i32, f64)>],
                                   pts: &[Vec3],
                                   iys: &[isize],
                                   ixs: &[isize],
@@ -746,7 +798,7 @@ pub fn verify_program_with_stress(
                         let xx = cx + dx;
                         if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
                             let intervals = &z_grid[yy as usize * nx + xx as usize];
-                            if let Some(&(_, z_hi, _)) = intervals.last() {
+                            if let Some(&(_, z_hi, _, _)) = intervals.last() {
                                 let pen = z_hi - (p[2] + cz);
                                 if pen > worst_pen {
                                     worst_pen = pen;
@@ -772,12 +824,16 @@ pub fn verify_program_with_stress(
                         cell,
                         Some(&path.recipe.layer_height),
                         Some(&path.recipe.line_width),
+                        Some(&path.recipe.print_speed),
                         &mut s_pts,
                         &mut s_ds,
                         &mut s_lh,
                         &mut s_lw,
+                        &mut s_spd,
                     );
                     let n_samp = s_pts.len();
+                    s_time.clear();
+                    s_time.resize(n_samp, 0.0);
                     iy_all.clear();
                     ix_all.clear();
                     for &p in &s_pts {
@@ -828,6 +884,10 @@ pub fn verify_program_with_stress(
                             let z_k = p[2];
                             let lh_k = s_lh[k];
                             let lw_k = s_lw[k];
+                            let spd_k = s_spd[k].clamp(1e-3, machine.max_velocity);
+                            let t_k = sim_time_s;
+                            s_time[k] = t_k;
+                            sim_time_s += s_ds[k] / spd_k;
                             let iy_k = iy_all[k];
                             let ix_k = ix_all[k];
                             let cutoff_step = global_step + (k - start_k) as i32 - recent_steps;
@@ -839,7 +899,7 @@ pub fn verify_program_with_stress(
                                 let xx = ix_k + dx;
                                 if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
                                     let cell_idx = yy as usize * nx + xx as usize;
-                                    for &(z_lo, z_hi, st) in &z_grid[cell_idx] {
+                                    for &(z_lo, z_hi, st, _) in &z_grid[cell_idx] {
                                         if st < cutoff_step
                                             && z_lo <= z_tip_tol
                                             && z_hi > z_tip_tol + 0.02
@@ -854,7 +914,7 @@ pub fn verify_program_with_stress(
                                 }
                             }
 
-                            // Check 3: Order-aware overhang, bridge & sideways-ledge
+                            // Check 3: Order-aware overhang, bridge & sideways-ledge + Local Thermal Weld History
                             if z_k > 1.6 * lh_k && !matches!(path.role, Role::Skirt | Role::Brim) {
                                 non_bed_extrude_len += s_ds[k];
                                 let mut any_old = false;
@@ -863,6 +923,8 @@ pub fn verify_program_with_stress(
                                 let mut has_ledge_sup = false;
                                 let mut min_below_step = f64::INFINITY;
                                 let mut min_any_step = f64::INFINITY;
+                                let mut weld_sub_z = f64::NEG_INFINITY;
+                                let mut weld_sub_t: Option<f64> = None;
 
                                 let z_floor = z_k - 2.2 * lh_k;
                                 let z_below_ceil = z_k - 0.05 * lh_k;
@@ -880,7 +942,7 @@ pub fn verify_program_with_stress(
                                         && (xx as usize) < nx
                                     {
                                         let cell_idx = yy as usize * nx + xx as usize;
-                                        for &(_z_lo, z_hi, st) in &z_grid[cell_idx] {
+                                        for &(_z_lo, z_hi, st, dep_t) in &z_grid[cell_idx] {
                                             if st < cutoff_step {
                                                 any_old = true;
                                                 // Strictly below/at z_k; ignore taller walls above z_k + 0.25 * lh
@@ -888,6 +950,13 @@ pub fn verify_program_with_stress(
                                                     if !has_near || z_hi > z_near {
                                                         z_near = z_hi;
                                                         has_near = true;
+                                                    }
+                                                    if z_hi >= z_floor
+                                                        && z_hi < z_below_ceil
+                                                        && z_hi > weld_sub_z
+                                                    {
+                                                        weld_sub_z = z_hi;
+                                                        weld_sub_t = Some(dep_t);
                                                     }
                                                 }
                                                 if z_hi >= z_floor && z_hi <= z_wall_ceil {
@@ -904,6 +973,27 @@ pub fn verify_program_with_stress(
                                             }
                                         }
                                     }
+                                }
+
+                                if let Some(prev_t) = weld_sub_t {
+                                    let dt_sub = (t_k - prev_t).max(0.0);
+                                    let t_sub = 40.0
+                                        + (path.recipe.nozzle_temp - 40.0)
+                                            * (-dt_sub / 12.0).exp();
+                                    let weld_score = if t_sub < 60.0 {
+                                        cold_weld_contacts += 1;
+                                        ((t_sub - 40.0) / 20.0).clamp(0.1, 1.0)
+                                    } else if t_sub > 165.0 {
+                                        thermal_slump_contacts += 1;
+                                        if spd_k > machine.min_print_speed * 1.2 {
+                                            unthrottled_slump_contacts += 1;
+                                        }
+                                        ((215.0 - t_sub) / 50.0).clamp(0.2, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    weld_score_sum += weld_score;
+                                    weld_contact_count += 1;
                                 }
 
                                 if !any_old {
@@ -938,8 +1028,9 @@ pub fn verify_program_with_stress(
                             let iy_k = iy_all[k];
                             let ix_k = ix_all[k];
                             let step_id = global_step + (k - start_k) as i32;
+                            let dep_t = s_time[k];
                             let cidx = iy_k as usize * nx + ix_k as usize;
-                            stamp_z_interval(&mut z_grid[cidx], z_lo, z_k, step_id);
+                            stamp_z_interval(&mut z_grid[cidx], z_lo, z_k, step_id, dep_t);
 
                             if s_lw[k] > 1.1 * cell {
                                 for &(dy_n, dx_n) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
@@ -951,7 +1042,13 @@ pub fn verify_program_with_stress(
                                         && (nx_i as usize) < nx
                                     {
                                         let nidx = ny_i as usize * nx + nx_i as usize;
-                                        stamp_z_interval(&mut z_grid[nidx], z_lo, z_k, step_id);
+                                        stamp_z_interval(
+                                            &mut z_grid[nidx],
+                                            z_lo,
+                                            z_k,
+                                            step_id,
+                                            dep_t,
+                                        );
                                     }
                                 }
                             }
@@ -1115,6 +1212,28 @@ pub fn verify_program_with_stress(
                     }
                 }
                 IRNode::Travel(t) => {
+                    // Advance running simulation time by retraction/unretraction + wipe + travel duration
+                    if t.retract && t.retract_distance > 0.0 {
+                        if !(t.wipe_points.is_some() && t.wipe_while_retracting) {
+                            sim_time_s += t.retract_distance / t.retract_speed.max(1e-3);
+                        }
+                        sim_time_s += (t.retract_distance + t.unretract_extra.max(0.0))
+                            / t.unretract_speed.max(1e-3);
+                    }
+                    if let Some(ref wp) = t.wipe_points {
+                        let wipe_v = t
+                            .speed
+                            .min(t.retract_speed.max(30.0))
+                            .clamp(1e-3, machine.max_velocity);
+                        for w in wp.windows(2) {
+                            sim_time_s += dist3(w[0], w[1]) / wipe_v;
+                        }
+                    }
+                    let travel_v = t.speed.clamp(1e-3, machine.max_velocity);
+                    for w in t.points.windows(2) {
+                        sim_time_s += dist3(w[0], w[1]) / travel_v;
+                    }
+
                     let mut t_tip_loc: Option<Vec3> = None;
                     let mut t_tip_pen = 0.0_f64;
                     let mut t_shroud_loc: Option<Vec3> = None;
@@ -1136,10 +1255,12 @@ pub fn verify_program_with_stress(
                             cell,
                             None,
                             None,
+                            None,
                             &mut s_pts,
                             &mut s_ds,
                             &mut s_lh,
                             &mut s_lw,
+                            &mut s_spd,
                         );
                         iy_all.clear();
                         ix_all.clear();
@@ -1173,7 +1294,8 @@ pub fn verify_program_with_stress(
                                         && xx >= 0
                                         && (xx as usize) < nx
                                     {
-                                        for &(z_lo, z_hi, _) in &z_grid[yy as usize * nx + xx as usize]
+                                        for &(z_lo, z_hi, _, _) in
+                                            &z_grid[yy as usize * nx + xx as usize]
                                         {
                                             if z_lo <= z_tip_tol && z_hi > z_tip_tol {
                                                 let pen = z_hi - z_tip_tol;
@@ -1240,6 +1362,48 @@ pub fn verify_program_with_stress(
                 IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {}
             }
         }
+    }
+
+    let (mean_weld_strength, cold_weld_ratio, thermal_slump_ratio, unthrottled_slump_ratio) =
+        if weld_contact_count > 0 {
+            let denom = weld_contact_count as f64;
+            (
+                Some((weld_score_sum / denom).clamp(0.0, 1.0)),
+                cold_weld_contacts as f64 / denom,
+                thermal_slump_contacts as f64 / denom,
+                unthrottled_slump_contacts as f64 / denom,
+            )
+        } else {
+            (None, 0.0, 0.0, 0.0)
+        };
+
+    if thermal_slump_ratio > 0.25 && unthrottled_slump_ratio > 0.25 {
+        warnings.push(Issue {
+            severity: Severity::Warning,
+            code: "thermal_slump_risk".into(),
+            message: format!(
+                "Local thermal slump risk: {:.1}% of inter-layer contacts deposited on molten substrate (> 165 C)",
+                thermal_slump_ratio * 100.0
+            ),
+            node_index: None,
+            feature_id: None,
+            location_xyz: None,
+            metric: Some(thermal_slump_ratio),
+        });
+    }
+    if cold_weld_ratio > 0.45 {
+        warnings.push(Issue {
+            severity: Severity::Warning,
+            code: "cold_weld_delamination_risk".into(),
+            message: format!(
+                "Cold-weld delamination risk: {:.1}% of inter-layer contacts deposited on substrate cooled below 60 C",
+                cold_weld_ratio * 100.0
+            ),
+            node_index: None,
+            feature_id: None,
+            location_xyz: None,
+            metric: Some(cold_weld_ratio),
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1606,6 +1770,7 @@ pub fn verify_program_with_stress(
         let mut tmp_ds: Vec<f64> = Vec::new();
         let mut tmp_a: Vec<f64> = Vec::new();
         let mut tmp_b: Vec<f64> = Vec::new();
+        let mut tmp_c: Vec<f64> = Vec::new();
 
         for node in nodes {
             if let IRNode::Extrude(path) = node {
@@ -1621,10 +1786,12 @@ pub fn verify_program_with_stress(
                     sample_step,
                     None,
                     None,
+                    None,
                     &mut tmp_pts,
                     &mut tmp_ds,
                     &mut tmp_a,
                     &mut tmp_b,
+                    &mut tmp_c,
                 );
                 for &p in &tmp_pts {
                     for d in 0..3 {
@@ -1956,7 +2123,14 @@ pub fn verify_program_with_stress(
                         .is_some_and(|(lo, hi)| lo < lw_min - 1e-6 || hi > lw_max + 1e-6);
                     let lh_bad = segment_value_min_max(&r.layer_height)
                         .is_some_and(|(lo, hi)| lo < lh_min - 1e-6 || hi > lh_max + 1e-6);
-                    if lw_bad || lh_bad {
+                    let intentional_under_ext = path.contracts.iter().any(|c| {
+                        matches!(
+                            c,
+                            FunctionalContract::IntentionalUnderExtrusion { min_flow_ratio }
+                                if r.flow_ratio >= *min_flow_ratio - 1e-9
+                        )
+                    });
+                    if (lw_bad || lh_bad) && !intentional_under_ext {
                         geom_warn_count += 1;
                         if geom_warn_count <= 5 {
                             warnings.push(Issue {
@@ -2116,6 +2290,120 @@ pub fn verify_program_with_stress(
         }
     }
 
+    // ------------------------------------------------------------------
+    // Check 13: Functional Contract Enforcement
+    // ------------------------------------------------------------------
+    let mut contract_violations = 0usize;
+    {
+        // (feature_id, layer_bucket) -> saw_travel_or_retract_since_last_extrude
+        let mut airtight_active: HashMap<(String, i32), bool> = HashMap::new();
+        // feature_id -> (saw_big_travel, max_travel_mm)
+        let mut conductive_active: HashMap<String, (bool, f64, Vec3)> = HashMap::new();
+
+        for (idx, node) in nodes.iter().enumerate() {
+            match node {
+                IRNode::Extrude(path) => {
+                    let has_airtight = path
+                        .contracts
+                        .iter()
+                        .any(|c| matches!(c, FunctionalContract::Airtight));
+                    let has_conductive = path
+                        .contracts
+                        .iter()
+                        .any(|c| matches!(c, FunctionalContract::ConductiveTrace));
+
+                    if has_airtight {
+                        if path.closed && path.recipe.scarf_seam_length <= 0.0 {
+                            contract_violations += 1;
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "airtight_seam_breach".into(),
+                                message: format!(
+                                    "Closed Airtight path '{}' has scarf_seam_length <= 0.0 (abrupt Z-seam pinhole risk)",
+                                    path.provenance.feature_id
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: path.points.first().copied(),
+                                metric: Some(path.recipe.scarf_seam_length),
+                            });
+                        }
+
+                        let key = (
+                            path.provenance.feature_id.clone(),
+                            infer_path_layer_bucket(path),
+                        );
+                        if let Some(saw_break) = airtight_active.get_mut(&key) {
+                            if *saw_break {
+                                contract_violations += 1;
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "airtight_seam_breach".into(),
+                                    message: format!(
+                                        "Airtight feature '{}' broken by retraction/travel within the same layer",
+                                        path.provenance.feature_id
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: path.points.first().copied(),
+                                    metric: None,
+                                });
+                                *saw_break = false;
+                            }
+                        } else {
+                            airtight_active.insert(key, false);
+                        }
+                    }
+
+                    if has_conductive && !path.points.is_empty() {
+                        let feat = path.provenance.feature_id.clone();
+                        let cur_start = path.points[0];
+                        let cur_end = *path.points.last().unwrap();
+                        if let Some((saw_big_travel, max_t_len, prev_end)) = conductive_active.get_mut(&feat) {
+                            let direct_gap = dist3(*prev_end, cur_start);
+                            let break_len = if *saw_big_travel { max_t_len.max(direct_gap) } else { direct_gap };
+                            if *saw_big_travel || direct_gap > 1.0 {
+                                contract_violations += 1;
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "conductive_trace_break".into(),
+                                    message: format!(
+                                        "ConductiveTrace feature '{}' broken across a {:.2} mm gap/travel (> 1.0 mm)",
+                                        feat, break_len
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(feat.clone()),
+                                    location_xyz: Some(cur_start),
+                                    metric: Some(break_len),
+                                });
+                                *saw_big_travel = false;
+                                *max_t_len = 0.0;
+                            }
+                            *prev_end = cur_end;
+                        } else {
+                            conductive_active.insert(feat, (false, 0.0, cur_end));
+                        }
+                    }
+                }
+                IRNode::Travel(t) => {
+                    let t_len: f64 = t.points.windows(2).map(|w| dist3(w[0], w[1])).sum();
+                    if t.retract || t_len > 1e-6 {
+                        for saw_break in airtight_active.values_mut() {
+                            *saw_break = true;
+                        }
+                    }
+                    if t_len > 1.0 {
+                        for (saw_big, max_len, _) in conductive_active.values_mut() {
+                            *saw_big = true;
+                            *max_len = max_len.max(t_len);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let total_motion_len = extrude_length + travel_length;
     let travel_ratio = if total_motion_len > 1e-9 {
         travel_length / total_motion_len
@@ -2153,6 +2441,10 @@ pub fn verify_program_with_stress(
         exclusion_zone_violations,
         macro_hazards,
         max_z_mm: max_z,
+        mean_weld_strength,
+        cold_weld_ratio,
+        thermal_slump_ratio,
+        contract_violations,
     };
 
     VerificationReport {

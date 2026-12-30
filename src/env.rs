@@ -257,7 +257,16 @@ impl ToolpathEnv {
         let stringing = (100.0 * (-0.12 * m.unwiped_visible_travels as f64).exp()).clamp(0.0, 100.0);
 
         // 5. Thermal health [0, 100]
-        let thermal = (100.0 - 25.0 * count_warn("thermal_layer_too_fast")).clamp(0.0, 100.0);
+        let mut thermal_layer_score = 100.0 - 25.0 * count_warn("thermal_layer_too_fast");
+        thermal_layer_score -= 20.0 * count_warn("thermal_slump_risk");
+        thermal_layer_score -= 20.0 * count_warn("cold_weld_delamination_risk");
+        thermal_layer_score = thermal_layer_score.clamp(0.0, 100.0);
+        let thermal = match m.mean_weld_strength {
+            Some(weld) => {
+                (0.6 * thermal_layer_score + 0.4 * (100.0 * weld.clamp(0.0, 1.0))).clamp(0.0, 100.0)
+            }
+            None => thermal_layer_score,
+        };
 
         // 6. Stress alignment [0, 100]
         let stress_score = match m.stress_alignment {
@@ -297,6 +306,9 @@ impl ToolpathEnv {
         }
         if !m.missing_features.is_empty() {
             compliance -= 40.0 * m.missing_features.len() as f64;
+        }
+        if m.contract_violations > 0 {
+            compliance -= 50.0 * m.contract_violations as f64;
         }
         compliance = compliance.clamp(0.0, 100.0);
 

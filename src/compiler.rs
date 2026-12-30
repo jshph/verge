@@ -761,6 +761,13 @@ fn split_extrude_before_end(
                 ),
                 None => (None, None),
             };
+            let (normals1, normals2) = match &path.tool_normals {
+                Some(n) => (
+                    Some(n[..pts1.len().min(n.len())].to_vec()),
+                    Some(n[start2.min(n.len())..].iter().copied().take(pts2.len()).collect()),
+                ),
+                None => (None, None),
+            };
 
             let first = ExtrudePath {
                 points: pts1,
@@ -769,6 +776,8 @@ fn split_extrude_before_end(
                 provenance: path.provenance.clone(),
                 closed: false,
                 stress_direction: stress1,
+                contracts: path.contracts.clone(),
+                tool_normals: normals1,
             };
             let second = ExtrudePath {
                 points: pts2,
@@ -777,6 +786,8 @@ fn split_extrude_before_end(
                 provenance: path.provenance.clone(),
                 closed: false,
                 stress_direction: stress2,
+                contracts: path.contracts.clone(),
+                tool_normals: normals2,
             };
             return Some((first, second));
         }
@@ -1286,12 +1297,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     let travel_f =
                         (path.recipe.travel_speed.min(program.machine.max_velocity) * 60.0)
                             .max(60.0);
+                    let ox = program.machine.origin[0];
+                    let oy = program.machine.origin[1];
                     emit(
                         &mut lines,
                         &mut provenance_map,
                         format!(
                             "G0 X{:.3} Y{:.3} Z{:.3} F{:.0}",
-                            start_pt[0], start_pt[1], start_pt[2], travel_f
+                            start_pt[0] + ox, start_pt[1] + oy, start_pt[2], travel_f
                         ),
                         prov,
                     );
@@ -1353,13 +1366,15 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     );
                     let f = spd * 60.0;
                     let need_f = cur_feedrate.map_or(true, |cf| (cf - f).abs() > 0.5);
+                    let ox = program.machine.origin[0];
+                    let oy = program.machine.origin[1];
                     let line = if need_f {
                         format!(
                             "G1 X{:.3} Y{:.3} Z{:.3} E{:.5} F{:.0}",
-                            p1[0], p1[1], p1[2], e, f
+                            p1[0] + ox, p1[1] + oy, p1[2], e, f
                         )
                     } else {
-                        format!("G1 X{:.3} Y{:.3} Z{:.3} E{:.5}", p1[0], p1[1], p1[2], e)
+                        format!("G1 X{:.3} Y{:.3} Z{:.3} E{:.5}", p1[0] + ox, p1[1] + oy, p1[2], e)
                     };
                     emit(&mut lines, &mut provenance_map, line, prov);
                     cur_feedrate = Some(f);
@@ -1397,12 +1412,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                                     continue;
                                 }
                                 let de = -(remaining_retract * (dl / total_wipe_len));
+                                let ox = program.machine.origin[0];
+                                let oy = program.machine.origin[1];
                                 emit(
                                     &mut lines,
                                     &mut provenance_map,
                                     format!(
                                         "G1 X{:.3} Y{:.3} Z{:.3} E{:.4} F{:.0} ; wipe-retract",
-                                        w[1][0], w[1][1], w[1][2], de, wipe_f
+                                        w[1][0] + ox, w[1][1] + oy, w[1][2], de, wipe_f
                                     ),
                                     prov,
                                 );
@@ -1422,12 +1439,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                                 if dist3(w[0], w[1]) < 1e-6 {
                                     continue;
                                 }
+                                let ox = program.machine.origin[0];
+                                let oy = program.machine.origin[1];
                                 emit(
                                     &mut lines,
                                     &mut provenance_map,
                                     format!(
                                         "G0 X{:.3} Y{:.3} Z{:.3} F{:.0} ; wipe",
-                                        w[1][0], w[1][1], w[1][2], wipe_f
+                                        w[1][0] + ox, w[1][1] + oy, w[1][2], wipe_f
                                     ),
                                     prov,
                                 );
@@ -1464,13 +1483,15 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                 for &pt in &t.points {
                     if cur_pos.map_or(true, |cp| dist3(cp, pt) > 1e-4) {
                         let need_f = cur_feedrate.map_or(true, |cf| (cf - travel_f).abs() > 0.5);
+                        let ox = program.machine.origin[0];
+                        let oy = program.machine.origin[1];
                         let line = if need_f {
                             format!(
                                 "G0 X{:.3} Y{:.3} Z{:.3} F{:.0}",
-                                pt[0], pt[1], pt[2], travel_f
+                                pt[0] + ox, pt[1] + oy, pt[2], travel_f
                             )
                         } else {
-                            format!("G0 X{:.3} Y{:.3} Z{:.3}", pt[0], pt[1], pt[2])
+                            format!("G0 X{:.3} Y{:.3} Z{:.3}", pt[0] + ox, pt[1] + oy, pt[2])
                         };
                         emit(&mut lines, &mut provenance_map, line, prov);
                         cur_pos = Some(pt);
@@ -1511,10 +1532,12 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         );
                     }
                     let park_f = (program.machine.max_velocity.min(180.0) * 60.0).max(60.0);
+                    let ox = program.machine.origin[0];
+                    let oy = program.machine.origin[1];
                     emit(
                         &mut lines,
                         &mut provenance_map,
-                        format!("G0 X{:.3} Y{:.3} F{:.0}", park_xy[0], park_xy[1], park_f),
+                        format!("G0 X{:.3} Y{:.3} F{:.0}", park_xy[0] + ox, park_xy[1] + oy, park_f),
                         prov,
                     );
                     target_z
