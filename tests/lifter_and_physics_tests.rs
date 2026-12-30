@@ -8,7 +8,7 @@ use pathcraft::ir::{
 };
 use pathcraft::lifter::lift_gcode;
 use pathcraft::machine::MachineProfile;
-use pathcraft::verifier::verify_program;
+use pathcraft::verifier::{audit_raw_gcode, verify_program};
 
 fn program_extrude_bounds(prog: &Program) -> ([f64; 3], [f64; 3], usize) {
     let mut bmin = [f64::INFINITY; 3];
@@ -449,4 +449,46 @@ fn test_functional_contracts_airtight_conductive_defextiles() {
             rep.warnings
         );
     }
+}
+
+#[test]
+fn test_audit_m82_absolute_extrusion_gcode() {
+    let machine = MachineProfile::bambu_a1_mini();
+
+    // Valid Cura/Marlin-style G90 + M82 + G92 E0 G-code with safe retraction feedrate
+    let valid_m82 = "\
+G90
+M82
+G92 E0
+G1 X90.0 Y90.0 Z0.2 F6000
+G1 X110.0 Y90.0 E1.2000 F1800
+G1 E0.4000 F2400
+G0 X110.0 Y110.0 F15000
+G1 E1.2000 F1800
+G92 E0
+G1 X90.0 Y110.0 E1.2000 F1800
+";
+    let (errs, _warns) = audit_raw_gcode(valid_m82, &machine);
+    assert!(
+        errs.is_empty(),
+        "Valid M82 G-code with safe retraction should pass audit_raw_gcode with 0 errors, got: {:?}",
+        errs
+    );
+
+    // M82 G-code with a fast travel-speed retraction (F15000) must trigger retraction_feedrate_bug
+    let fast_retract_m82 = "\
+G90
+M82
+G92 E0
+G1 X90.0 Y90.0 Z0.2 F6000
+G1 X110.0 Y90.0 E1.2000 F1800
+G1 E0.4000 F15000
+G0 X110.0 Y110.0 F15000
+";
+    let (bad_errs, _) = audit_raw_gcode(fast_retract_m82, &machine);
+    assert!(
+        bad_errs.iter().any(|e| e.code == "retraction_feedrate_bug"),
+        "Expected retraction_feedrate_bug on fast M82 retraction, got: {:?}",
+        bad_errs
+    );
 }

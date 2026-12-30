@@ -97,7 +97,7 @@ struct ActiveTravel {
 
 impl ActiveTravel {
     fn into_node(self) -> Option<IRNode> {
-        if self.points.len() < 2 {
+        if self.points.len() < 2 && self.wipe_points.len() < 2 {
             return None;
         }
         let wipe_points = if self.wipe_points.len() >= 2 {
@@ -799,13 +799,13 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             } else {
                                 (false, 0.0, 35.0, false)
                             };
-                        let wipe_points = if wipe_flag {
-                            vec![prev_obj, next_obj]
+                        let (points, wipe_points) = if wipe_flag {
+                            (vec![next_obj], vec![prev_obj, next_obj])
                         } else {
-                            Vec::new()
+                            (vec![prev_obj, next_obj], Vec::new())
                         };
                         active_travel = Some(ActiveTravel {
-                            points: vec![prev_obj, next_obj],
+                            points,
                             speed: cur_f,
                             retract,
                             retract_distance: r_dist,
@@ -817,8 +817,6 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             provenance: make_prov(&cur_feature_id, cur_layer_idx),
                         });
                     } else if let Some(tr) = active_travel.as_mut() {
-                        tr.points.push(next_obj);
-                        tr.speed = tr.speed.max(cur_f);
                         if let Some(wd) = wipe_retract {
                             tr.retract = true;
                             tr.retract_distance += wd;
@@ -830,6 +828,12 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 tr.wipe_points.push(prev_obj);
                             }
                             tr.wipe_points.push(next_obj);
+                            if tr.points.len() <= 1 {
+                                tr.points = vec![next_obj];
+                            }
+                        } else {
+                            tr.points.push(next_obj);
+                            tr.speed = tr.speed.max(cur_f);
                         }
                     }
                 }

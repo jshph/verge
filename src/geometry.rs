@@ -147,17 +147,6 @@ pub fn segments_intersect_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     false
 }
 
-/// Strict interior crossing test (excludes shared endpoints).
-fn segments_strictly_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
-    let eps = 1e-9;
-    let o1 = orient2d(a, b, c);
-    let o2 = orient2d(a, b, d);
-    let o3 = orient2d(c, d, a);
-    let o4 = orient2d(c, d, b);
-    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
-        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
-}
-
 /// Tests whether segment `ab` intersects or lies inside `poly`.
 pub fn segment_intersects_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> bool {
     let verts = open_ring(poly);

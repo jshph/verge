@@ -227,7 +227,13 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                     let lh = path.recipe.layer_height.at(k);
                     let z_mid = 0.5 * (p0[2] + p1[2]);
                     let lb = infer_layer_bucket(path.provenance.layer_index, z_mid, lh);
-                    let area_flow = stadium_area(lw, lh).max(0.0) * path.recipe.flow_ratio;
+                    let flow_scale = path
+                        .segment_flow_scale
+                        .as_ref()
+                        .and_then(|s| s.get(k).copied())
+                        .unwrap_or(1.0);
+                    let area_flow =
+                        stadium_area(lw, lh).max(0.0) * path.recipe.flow_ratio * flow_scale;
 
                     segs.push(MoveSeg {
                         start: p0,

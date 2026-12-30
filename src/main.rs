@@ -32,13 +32,15 @@ pathcraft - Semantic Toolpath IR verifier, G-code lifter, and benchmark CLI
 
 USAGE:
     pathcraft check <file.gcode> [--machine a1-mini|p1s|voron|<path.json>] [--json]
+    pathcraft machine dump <a1-mini|p1s|voron>
     pathcraft benchmark
     pathcraft --help | -h
 
 SUBCOMMANDS:
-    check       Lift raw G-code into PathCraft IR and run full physical verification.
-                Exits 0 if verification passes, 1 otherwise.
-    benchmark   Run all 5 flagship demos through ToolpathEnv and print a summary table.
+    check         Lift raw G-code into PathCraft IR and run full physical verification.
+                  Exits 0 if verification passes, 1 otherwise.
+    machine dump  Print a preset machine profile as pretty JSON to stdout.
+    benchmark     Run all 5 flagship demos through ToolpathEnv and print a summary table.
 
 OPTIONS (check):
     --machine <profile>   Target machine profile: a1-mini (default), p1s, voron, or path to a JSON profile
@@ -377,6 +379,59 @@ fn cmd_benchmark() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_machine(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("Error: missing machine subcommand. Expected 'dump <a1-mini|p1s|voron>'.\n");
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    match args[0].as_str() {
+        "--help" | "-h" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        "dump" => {
+            let rest = &args[1..];
+            if rest.is_empty() {
+                eprintln!("Error: missing machine preset (a1-mini|p1s|voron).\n");
+                print_usage();
+                return ExitCode::from(2);
+            }
+            if matches!(rest[0].as_str(), "--help" | "-h") {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            if rest.len() > 1 {
+                eprintln!("Error: unexpected extra argument '{}'", rest[1]);
+                return ExitCode::from(2);
+            }
+            let machine = match parse_machine(&rest[0]) {
+                Ok(m) => m,
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
+            match machine.to_json_pretty() {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Error: failed to serialize machine profile: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("Error: unknown machine subcommand '{other}'. Expected 'dump'.\n");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -386,6 +441,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
+        "machine" => cmd_machine(&args[1..]),
         "benchmark" => cmd_benchmark(),
         "--help" | "-h" | "help" => {
             print_usage();

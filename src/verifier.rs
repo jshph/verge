@@ -420,7 +420,7 @@ fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Opti
     (g_val, m_val, f_val, e_val, has_xy)
 }
 
-/// Audit raw G-code lines for G90/M83 modes and retraction feedrate bugs.
+/// Audit raw G-code lines for G90 and M82/M83 modes and retraction feedrate bugs.
 fn audit_gcode_lines<'a>(
     lines: impl Iterator<Item = &'a str>,
     machine: &MachineProfile,
@@ -428,7 +428,9 @@ fn audit_gcode_lines<'a>(
     let mut errors: Vec<Issue> = Vec::new();
     let warnings: Vec<Issue> = Vec::new();
     let mut has_g90 = false;
-    let mut has_m83 = false;
+    let mut has_e_mode = false;
+    let mut is_abs_e = true;
+    let mut cur_e = 0.0_f64;
     let mut modal_f: Option<f64> = None;
     let max_retract_f = machine.max_retract_speed * 60.0 * 1.05;
     let mut retract_bug_count = 0usize;
@@ -440,8 +442,19 @@ fn audit_gcode_lines<'a>(
         if g_val == Some(90) {
             has_g90 = true;
         }
-        if m_val == Some(83) {
-            has_m83 = true;
+        if m_val == Some(82) {
+            has_e_mode = true;
+            is_abs_e = true;
+        } else if m_val == Some(83) {
+            has_e_mode = true;
+            is_abs_e = false;
+        }
+
+        if g_val == Some(92) {
+            if let Some(ev) = e_val {
+                cur_e = ev;
+            }
+            continue;
         }
 
         if matches!(g_val, Some(0) | Some(1)) {
@@ -449,8 +462,16 @@ fn audit_gcode_lines<'a>(
                 modal_f = Some(f);
             }
             if let Some(ev) = e_val {
-                let is_pure_retract_or_unretract = !has_xy && ev.abs() > 1e-6;
-                let is_wipe_retract = has_xy && ev < -1e-6;
+                let de = if is_abs_e {
+                    let d = ev - cur_e;
+                    cur_e = ev;
+                    d
+                } else {
+                    cur_e += ev;
+                    ev
+                };
+                let is_pure_retract_or_unretract = !has_xy && de.abs() > 1e-6;
+                let is_wipe_retract = has_xy && de < -1e-6;
                 if is_pure_retract_or_unretract || is_wipe_retract {
                     let bad_f = match modal_f {
                         None => true,
@@ -485,13 +506,13 @@ fn audit_gcode_lines<'a>(
         }
     }
 
-    if !has_g90 || !has_m83 {
+    if !has_g90 || !has_e_mode {
         let mut missing = Vec::new();
         if !has_g90 {
             missing.push("G90");
         }
-        if !has_m83 {
-            missing.push("M83");
+        if !has_e_mode {
+            missing.push("M82/M83");
         }
         errors.push(Issue {
             severity: Severity::Error,
@@ -510,7 +531,7 @@ fn audit_gcode_lines<'a>(
     (errors, warnings)
 }
 
-/// Audit raw G-code text for G90/M83 modal safety and retraction feedrate bugs.
+/// Audit raw G-code text for G90 and M82/M83 modal safety and retraction feedrate bugs.
 pub fn audit_raw_gcode(gcode: &str, machine: &MachineProfile) -> (Vec<Issue>, Vec<Issue>) {
     audit_gcode_lines(gcode.lines(), machine)
 }

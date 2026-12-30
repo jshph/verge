@@ -3,6 +3,10 @@ name = "pathcraft"
 version = "0.2.0"
 edition = "2024"
 description = "High-performance Semantic Toolpath IR, deterministic compiler, physical verifier, and RL/hillclimbing environment for 3D printing"
+license = "MIT"
+readme = "README.md"
+keywords = ["3d-printing", "gcode", "additive-manufacturing", "toolpath", "robotics"]
+categories = ["science::robotics", "simulation", "command-line-utilities"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
