@@ -256,8 +256,36 @@ fn pass_island_ordering(nodes: &mut [IRNode], stats: &mut CompileStats) {
     }
 }
 
-/// Pass 1: Dynamic layer-time cooling throttle (never boosts fan on layer 0).
+/// Pass 1: Dynamic layer-time cooling throttle and material-aware fan clamping
+/// (clamps layer 0 to `material.layer0_fan_speed_pct` and layers > 0 to `material.max_fan_speed_pct`).
 fn pass_cooling(nodes: &mut [IRNode], program: &Program, stats: &mut CompileStats) {
+    let layer0_fan = program.machine.material.layer0_fan_speed_pct.clamp(0.0, 100.0);
+    let max_fan = program.machine.material.max_fan_speed_pct.clamp(0.0, 100.0);
+
+    let is_path_layer_0 = |path: &ExtrudePath| -> bool {
+        if let Some(li) = path.provenance.layer_index {
+            return li == 0;
+        }
+        let lh = path.recipe.layer_height.mean().max(0.05);
+        let mean_z = if path.points.is_empty() {
+            0.0
+        } else {
+            path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64)
+        };
+        mean_z <= 1.25 * lh
+    };
+
+    // Always enforce material-aware fan bounds (layer-0 guard + max fan ceiling).
+    for node in nodes.iter_mut() {
+        if let IRNode::Extrude(path) = node {
+            if is_path_layer_0(path) {
+                path.recipe.fan_speed = path.recipe.fan_speed.min(layer0_fan);
+            } else {
+                path.recipe.fan_speed = path.recipe.fan_speed.min(max_fan);
+            }
+        }
+    }
+
     let min_layer_time = program.machine.min_layer_time;
     if min_layer_time <= 0.0 {
         return;
@@ -311,15 +339,10 @@ fn pass_cooling(nodes: &mut [IRNode], program: &Program, stats: &mut CompileStat
                         .recipe
                         .print_speed
                         .scaled(factor, program.machine.min_print_speed);
-                    let lh = path.recipe.layer_height.mean().max(0.05);
-                    let mean_z = if path.points.is_empty() {
-                        0.0
+                    if is_path_layer_0(path) {
+                        path.recipe.fan_speed = path.recipe.fan_speed.min(layer0_fan);
                     } else {
-                        path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64)
-                    };
-                    let is_layer_0 = path.provenance.layer_index == Some(0) || mean_z <= 1.25 * lh;
-                    if !is_layer_0 {
-                        path.recipe.fan_speed = 100.0;
+                        path.recipe.fan_speed = max_fan;
                     }
                 }
             }
@@ -805,8 +828,42 @@ fn split_extrude_before_end(
     None
 }
 
-/// Pass 3: Look-ahead fan pre-ramp injection.
-fn pass_fan_lookahead(nodes: Vec<IRNode>, stats: &mut CompileStats) -> Vec<IRNode> {
+/// Formats a part-cooling fan command for the target firmware dialect.
+fn format_fan_cmd(firmware: FirmwareType, pwm: u8) -> String {
+    match firmware {
+        FirmwareType::Bambu => format!("M106 P1 S{}", pwm),
+        FirmwareType::Marlin | FirmwareType::Klipper => format!("M106 S{}", pwm),
+    }
+}
+
+/// Maps a semantic `Role` to OrcaSlicer / PrusaSlicer `;TYPE:` previewer feature labels.
+fn role_to_orca_type(role: Role) -> &'static str {
+    match role {
+        Role::OuterWall => "Outer wall",
+        Role::InnerWall => "Inner wall",
+        Role::Infill => "Sparse infill",
+        Role::Bridge => "Bridge",
+        Role::Overhang => "Overhang wall",
+        Role::Optical => "Top surface",
+        Role::Texture => "Outer wall",
+        Role::Skirt => "Skirt",
+        Role::Brim => "Brim",
+        Role::Anchor
+        | Role::SupportFreeLedge
+        | Role::Travel
+        | Role::Wipe
+        | Role::Pause
+        | Role::ToolChange
+        | Role::Macro => "Custom",
+    }
+}
+
+/// Pass 4: Look-ahead fan pre-ramp injection.
+fn pass_fan_lookahead(
+    nodes: Vec<IRNode>,
+    firmware: FirmwareType,
+    stats: &mut CompileStats,
+) -> Vec<IRNode> {
     let mut out: Vec<IRNode> = Vec::with_capacity(nodes.len() + 16);
     let mut prev_fan: Option<f64> = None;
 
@@ -818,7 +875,7 @@ fn pass_fan_lookahead(nodes: Vec<IRNode>, stats: &mut CompileStats) -> Vec<IRNod
             {
                 let pwm = ((target_fan / 100.0).clamp(0.0, 1.0) * 255.0).round() as u8;
                 let macro_node = IRNode::Macro(MacroEvent {
-                    gcode: format!("M106 S{} ; fan pre-ramp", pwm),
+                    gcode: format!("{} ; fan pre-ramp", format_fan_cmd(firmware, pwm)),
                     comment: format!("fan pre-ramp to {:.0}%", target_fan),
                     provenance: path.provenance.clone(),
                 });
@@ -1120,13 +1177,16 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
     }
 }
 
-/// Parses `M106 S<pwm>` from a raw macro line to keep modal fan state synchronized.
+/// Parses `M106 [P<idx>] S<pwm>` from a raw macro line to keep modal fan state synchronized.
 fn parse_m106_pwm(line: &str) -> Option<u8> {
     let trimmed = line.trim();
     if !trimmed.starts_with("M106") {
         return None;
     }
     for tok in trimmed.split_whitespace().skip(1) {
+        if tok.starts_with(';') {
+            break;
+        }
         if let Some(rest) = tok.strip_prefix('S') {
             if let Ok(val) = rest.parse::<f64>() {
                 return Some(val.clamp(0.0, 255.0).round() as u8);
@@ -1162,7 +1222,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
 
     // Pass 4: Look-ahead fan pre-ramp.
     if opts.enable_fan_lookahead {
-        nodes = pass_fan_lookahead(nodes, &mut stats);
+        nodes = pass_fan_lookahead(nodes, program.machine.firmware, &mut stats);
     }
 
     // Pass 5: Modal-safe G-code emission.
@@ -1179,24 +1239,11 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
         }
     };
 
-    // Header.
+    // Header / preamble (lossless shell -> machine template -> safe fallback).
     emit(
         &mut lines,
         &mut provenance_map,
         format!("; Generated by pathcraft-rs ({})", program.machine.name),
-        None,
-    );
-    emit(&mut lines, &mut provenance_map, "G21 ; mm units".into(), None);
-    emit(
-        &mut lines,
-        &mut provenance_map,
-        "G90 ; absolute positioning".into(),
-        None,
-    );
-    emit(
-        &mut lines,
-        &mut provenance_map,
-        "M83 ; relative extrusion".into(),
         None,
     );
 
@@ -1204,44 +1251,116 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
         IRNode::Extrude(p) => Some(&p.recipe),
         _ => None,
     });
+    let init_bed_temp = first_recipe
+        .map(|r| r.bed_temp)
+        .unwrap_or(program.machine.material.default_bed_temp_c);
+    let init_nozzle_temp = first_recipe
+        .map(|r| r.nozzle_temp)
+        .unwrap_or(program.machine.material.default_nozzle_temp_c);
 
     let mut cur_bed_temp: Option<f64> = None;
     let mut cur_nozzle_temp: Option<f64> = None;
-    if let Some(r) = first_recipe {
+
+    if let Some(ref raw_preamble) = program.preamble_raw {
+        for raw_line in raw_preamble.lines() {
+            emit(&mut lines, &mut provenance_map, raw_line.to_string(), None);
+        }
+        // Modal reconciliation so the compiled body always starts in a known state.
         emit(
             &mut lines,
             &mut provenance_map,
-            format!("M140 S{:.0}", r.bed_temp),
+            "G90 ; absolute positioning".into(),
             None,
         );
         emit(
             &mut lines,
             &mut provenance_map,
-            format!("M104 S{:.0}", r.nozzle_temp),
+            "M83 ; relative extrusion".into(),
+            None,
+        );
+        emit(&mut lines, &mut provenance_map, "G92 E0".into(), None);
+    } else if let Some(ref tmpl) = program.machine.start_gcode {
+        let expanded = tmpl
+            .replace("{nozzle_temp}", &format!("{:.0}", init_nozzle_temp))
+            .replace("{bed_temp}", &format!("{:.0}", init_bed_temp));
+        for tmpl_line in expanded.lines() {
+            emit(&mut lines, &mut provenance_map, tmpl_line.to_string(), None);
+        }
+        emit(&mut lines, &mut provenance_map, "G21 ; mm units".into(), None);
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G90 ; absolute positioning".into(),
             None,
         );
         emit(
             &mut lines,
             &mut provenance_map,
-            format!("M190 S{:.0}", r.bed_temp),
+            "M83 ; relative extrusion".into(),
+            None,
+        );
+        emit(&mut lines, &mut provenance_map, "G92 E0".into(), None);
+        cur_bed_temp = Some(init_bed_temp);
+        cur_nozzle_temp = Some(init_nozzle_temp);
+    } else {
+        emit(&mut lines, &mut provenance_map, "G21 ; mm units".into(), None);
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G90 ; absolute positioning".into(),
             None,
         );
         emit(
             &mut lines,
             &mut provenance_map,
-            format!("M109 S{:.0}", r.nozzle_temp),
+            "M83 ; relative extrusion".into(),
             None,
         );
-        cur_bed_temp = Some(r.bed_temp);
-        cur_nozzle_temp = Some(r.nozzle_temp);
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G28 ; home all axes".into(),
+            None,
+        );
+        if let Some(r) = first_recipe {
+            emit(
+                &mut lines,
+                &mut provenance_map,
+                format!("M140 S{:.0}", r.bed_temp),
+                None,
+            );
+            emit(
+                &mut lines,
+                &mut provenance_map,
+                format!("M104 S{:.0}", r.nozzle_temp),
+                None,
+            );
+            emit(
+                &mut lines,
+                &mut provenance_map,
+                format!("M190 S{:.0}", r.bed_temp),
+                None,
+            );
+            emit(
+                &mut lines,
+                &mut provenance_map,
+                format!("M109 S{:.0}", r.nozzle_temp),
+                None,
+            );
+            cur_bed_temp = Some(r.bed_temp);
+            cur_nozzle_temp = Some(r.nozzle_temp);
+        }
+        emit(&mut lines, &mut provenance_map, "G92 E0".into(), None);
     }
-    emit(&mut lines, &mut provenance_map, "G92 E0".into(), None);
 
     let mut cur_fan_pwm: Option<u8> = None;
     let mut cur_accel: Option<f64> = None;
     let mut cur_pa: Option<f64> = None;
     let mut cur_feedrate: Option<f64> = None;
     let mut cur_pos: Option<Vec3> = None;
+    let mut cur_layer_z: Option<f64> = None;
+    let mut cur_layer_idx: Option<usize> = None;
+    let mut cur_orca_type: Option<&'static str> = None;
     let mut retracted = false;
     // Stores (retract_distance, unretract_extra, unretract_speed) for next unretract.
     let mut pending_unretract: Option<(f64, f64, f64)> = None;
@@ -1255,6 +1374,34 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
             IRNode::Extrude(path) => {
                 if path.points.len() < 2 {
                     continue;
+                }
+
+                // OrcaSlicer / PrusaSlicer previewer compatibility comments.
+                let z_rep = path.points[path.points.len() / 2][2];
+                let is_new_layer = match path.provenance.layer_index {
+                    Some(li) => cur_layer_idx != Some(li),
+                    None => cur_layer_z.map_or(true, |pz| (z_rep - pz).abs() > 0.02),
+                };
+                if is_new_layer {
+                    emit(&mut lines, &mut provenance_map, ";LAYER_CHANGE".into(), prov);
+                    emit(
+                        &mut lines,
+                        &mut provenance_map,
+                        format!(";Z:{:.3}", z_rep),
+                        prov,
+                    );
+                    cur_layer_z = Some(z_rep);
+                    cur_layer_idx = path.provenance.layer_index;
+                }
+                let orc_type = role_to_orca_type(path.role);
+                if cur_orca_type != Some(orc_type) {
+                    emit(
+                        &mut lines,
+                        &mut provenance_map,
+                        format!(";TYPE:{}", orc_type),
+                        prov,
+                    );
+                    cur_orca_type = Some(orc_type);
                 }
 
                 // Modal temperature updates.
@@ -1359,7 +1506,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     emit(
                         &mut lines,
                         &mut provenance_map,
-                        format!("M106 S{}", pwm),
+                        format_fan_cmd(program.machine.firmware, pwm),
                         prov,
                     );
                     cur_fan_pwm = Some(pwm);
@@ -1648,7 +1795,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                 };
                 let pause_cmd = match program.machine.firmware {
                     FirmwareType::Klipper => "PAUSE".to_string(),
-                    FirmwareType::Bambu | FirmwareType::Marlin => {
+                    FirmwareType::Bambu => {
+                        if p.message.is_empty() {
+                            "M400 U1".to_string()
+                        } else {
+                            format!("M400 U1 ; {}", p.message)
+                        }
+                    }
+                    FirmwareType::Marlin => {
                         if p.message.is_empty() {
                             "M0".to_string()
                         } else {
@@ -1697,29 +1851,94 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     emit(&mut lines, &mut provenance_map, raw_line.to_string(), prov);
                 }
             }
+            IRNode::RawPassthrough {
+                lines: raw_lines,
+                label,
+            } => {
+                emit(
+                    &mut lines,
+                    &mut provenance_map,
+                    format!("; [pathcraft:passthrough {}]", label),
+                    prov,
+                );
+                for raw_line in raw_lines {
+                    if let Some(pwm) = parse_m106_pwm(raw_line) {
+                        cur_fan_pwm = Some(pwm);
+                    }
+                    emit(&mut lines, &mut provenance_map, raw_line.clone(), prov);
+                }
+            }
         }
     }
 
-    // Footer.
-    emit(&mut lines, &mut provenance_map, "M107 ; fan off".into(), None);
-    emit(
-        &mut lines,
-        &mut provenance_map,
-        "M104 S0 ; nozzle off".into(),
-        None,
-    );
-    emit(
-        &mut lines,
-        &mut provenance_map,
-        "M140 S0 ; bed off".into(),
-        None,
-    );
-    emit(
-        &mut lines,
-        &mut provenance_map,
-        "M84 ; disable motors".into(),
-        None,
-    );
+    // Footer / epilogue (lossless shell -> machine template -> safe fallback).
+    if let Some(ref raw_epilogue) = program.epilogue_raw {
+        for raw_line in raw_epilogue.lines() {
+            emit(&mut lines, &mut provenance_map, raw_line.to_string(), None);
+        }
+    } else if let Some(ref tmpl) = program.machine.end_gcode {
+        for tmpl_line in tmpl.lines() {
+            emit(&mut lines, &mut provenance_map, tmpl_line.to_string(), None);
+        }
+    } else {
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G1 E-2.0 F1800 ; retract".into(),
+            None,
+        );
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G91 ; relative positioning".into(),
+            None,
+        );
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G1 Z10 F600 ; lift nozzle".into(),
+            None,
+        );
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "G90 ; absolute positioning".into(),
+            None,
+        );
+        let park_x = program.machine.park_position[0] + program.machine.origin[0];
+        let park_y = program.machine.park_position[1] + program.machine.origin[1];
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            format!("G0 X{:.3} Y{:.3} F6000 ; park head", park_x, park_y),
+            None,
+        );
+        let fan_off = match program.machine.firmware {
+            FirmwareType::Bambu => "M106 P1 S0 ; fan off",
+            FirmwareType::Marlin | FirmwareType::Klipper => "M107 ; fan off",
+        };
+        emit(&mut lines, &mut provenance_map, fan_off.into(), None);
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "M104 S0 ; nozzle off".into(),
+            None,
+        );
+        emit(
+            &mut lines,
+            &mut provenance_map,
+            "M140 S0 ; bed off".into(),
+            None,
+        );
+        if program.machine.firmware != FirmwareType::Klipper {
+            emit(
+                &mut lines,
+                &mut provenance_map,
+                "M84 ; disable motors".into(),
+                None,
+            );
+        }
+    }
 
     let gcode = lines.join("\n");
 

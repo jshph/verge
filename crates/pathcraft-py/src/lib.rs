@@ -11,9 +11,10 @@ use pathcraft::compiler::{CompileOptions, CompileStats, CompiledProgram, compile
 use pathcraft::env::{DefectReport, TaskSpec, ToolpathEnv};
 use pathcraft::geometry::{fill_polygon, offset_polygon, polyhole_xy};
 use pathcraft::ir::{Program, StressField, TargetGeometry};
-use pathcraft::lifter::{LiftStats, lift_gcode};
+use pathcraft::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
 use pathcraft::machine::MachineProfile;
 use pathcraft::optimizers::generate_fermat_spiral_fill;
+use pathcraft::preview::render_preview_html as render_preview_html_rs;
 use pathcraft::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,
 };
@@ -45,9 +46,10 @@ fn machine_preset_json(name: &str) -> PyResult<String> {
         "a1-mini" | "a1_mini" | "a1mini" => MachineProfile::bambu_a1_mini(),
         "p1s" | "bambu-p1s" | "bambu_p1s" => MachineProfile::bambu_p1s(),
         "voron" | "voron-2.4" | "voron_24" => MachineProfile::voron_24_klipper(),
+        "prusa_mk4" | "prusa-mk4" | "mk4" => MachineProfile::prusa_mk4(),
         other => {
             return Err(PyValueError::new_err(format!(
-                "Unknown machine preset '{other}'. Expected one of: a1-mini, p1s, voron"
+                "Unknown machine preset '{other}'. Expected one of: a1-mini, p1s, voron, prusa-mk4"
             )));
         }
     };
@@ -108,6 +110,53 @@ fn check_gcode_json(gcode: &str, machine_json: &str) -> PyResult<String> {
 
     let out = CheckGcodeOutput { lift_stats, report };
     serde_json::to_string(&out).map_err(json_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (gcode, machine_json=None))]
+fn lift_gcode_json(
+    gcode: &str,
+    machine_json: Option<&str>,
+) -> PyResult<(String, String, Vec<String>)> {
+    let (machine, notes) = match machine_json {
+        Some(s) => (
+            serde_json::from_str::<MachineProfile>(s).map_err(json_err)?,
+            Vec::new(),
+        ),
+        None => infer_machine_from_gcode(gcode, None),
+    };
+    let inferred_machine_json = serde_json::to_string(&machine).map_err(json_err)?;
+    let (prog, _stats) = lift_gcode(gcode, machine);
+    let program_json = serde_json::to_string(&prog).map_err(json_err)?;
+    Ok((program_json, inferred_machine_json, notes))
+}
+
+#[pyfunction]
+fn splice_region_json(
+    base_program_json: &str,
+    z_min: f64,
+    z_max: f64,
+    replacement_program_json: &str,
+) -> PyResult<String> {
+    let base: Program = serde_json::from_str(base_program_json).map_err(json_err)?;
+    let replacement: Program = serde_json::from_str(replacement_program_json).map_err(json_err)?;
+    let spliced = splice_region(&base, z_min, z_max, replacement.nodes);
+    serde_json::to_string(&spliced).map_err(json_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (program_json, report_json=None, title="PathCraft 3D Preview"))]
+fn render_preview_html(
+    program_json: &str,
+    report_json: Option<&str>,
+    title: &str,
+) -> PyResult<String> {
+    let prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let report: Option<VerificationReport> = match report_json {
+        Some(s) => Some(serde_json::from_str(s).map_err(json_err)?),
+        None => None,
+    };
+    Ok(render_preview_html_rs(&prog, report.as_ref(), title))
 }
 
 #[pyfunction]
@@ -202,6 +251,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(check_gcode_json, m)?)?;
+    m.add_function(wrap_pyfunction!(lift_gcode_json, m)?)?;
+    m.add_function(wrap_pyfunction!(splice_region_json, m)?)?;
+    m.add_function(wrap_pyfunction!(render_preview_html, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
     m.add_function(wrap_pyfunction!(offset_polygon_native, m)?)?;

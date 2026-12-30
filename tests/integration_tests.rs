@@ -107,7 +107,7 @@ fn test_compiler_retraction_wipe_scarf_fan_dialects_and_toolchange() {
 
     for (machine, pa_tok, pause_tok) in [
         (MachineProfile::voron_24_klipper(), "SET_PRESSURE_ADVANCE ADVANCE=0.04", "PAUSE"),
-        (MachineProfile::bambu_p1s(), "M900 K0.04", "M0"),
+        (MachineProfile::bambu_p1s(), "M900 K0.04", "M400 U1"),
     ] {
         let prog = Program::new(vec![p1.clone(), p2.clone(), pause.clone(), tc.clone(), mac.clone()], machine);
         let mut opts = CompileOptions::default();

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::machine::MachineProfile;
 
@@ -234,6 +235,18 @@ impl Default for ProcessRecipe {
     }
 }
 
+impl ProcessRecipe {
+    /// Builds a `ProcessRecipe` initialized with a material's default temperatures and fan ceiling.
+    pub fn for_material(mat: &crate::machine::MaterialProfile) -> Self {
+        Self {
+            nozzle_temp: mat.default_nozzle_temp_c,
+            bed_temp: mat.default_bed_temp_c,
+            fan_speed: mat.max_fan_speed_pct,
+            ..Self::default()
+        }
+    }
+}
+
 /// Semantic functional contract declared on an extruded path for domain-specific physical verification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FunctionalContract {
@@ -399,16 +412,24 @@ pub enum IRNode {
     Pause(PauseEvent),
     ToolChange(ToolChangeEvent),
     Macro(MacroEvent),
+    RawPassthrough {
+        lines: Vec<String>,
+        label: String,
+    },
 }
 
 impl IRNode {
     pub fn provenance(&self) -> &Provenance {
+        static RAW_PASSTHROUGH_PROV: OnceLock<Provenance> = OnceLock::new();
         match self {
             IRNode::Extrude(p) => &p.provenance,
             IRNode::Travel(t) => &t.provenance,
             IRNode::Pause(p) => &p.provenance,
             IRNode::ToolChange(t) => &t.provenance,
             IRNode::Macro(m) => &m.provenance,
+            IRNode::RawPassthrough { .. } => {
+                RAW_PASSTHROUGH_PROV.get_or_init(|| Provenance::new("raw_passthrough", None))
+            }
         }
     }
 
@@ -419,6 +440,7 @@ impl IRNode {
             IRNode::Pause(_) => Role::Pause,
             IRNode::ToolChange(_) => Role::ToolChange,
             IRNode::Macro(_) => Role::Macro,
+            IRNode::RawPassthrough { .. } => Role::Macro,
         }
     }
 }
@@ -505,6 +527,10 @@ pub struct Program {
     pub machine: MachineProfile,
     pub keepout_zones: Vec<KeepOutZone>,
     pub metadata: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epilogue_raw: Option<String>,
 }
 
 impl Program {
@@ -514,6 +540,8 @@ impl Program {
             machine,
             keepout_zones: Vec::new(),
             metadata: HashMap::new(),
+            preamble_raw: None,
+            epilogue_raw: None,
         }
     }
 

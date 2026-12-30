@@ -3,6 +3,7 @@
 //! Parses G-code from OrcaSlicer, PrusaSlicer, Bambu Studio, Cura, Klipper, Marlin,
 //! `gcoordinator`, and `pathcraft` into a semantic [`Program`] for physical verification.
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use crate::ir::{
     ExtrudePath, IRNode, MacroEvent, PauseEvent, ProcessRecipe, Program, Provenance, Role,
     SegmentValue, ToolChangeEvent, TravelMove, Vec3, dist3,
 };
-use crate::machine::MachineProfile;
+use crate::machine::{FirmwareType, MachineProfile, MaterialProfile};
 
 /// Summary statistics produced by [`lift_gcode`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -435,10 +436,188 @@ fn is_known_harmless_command(cmd_upper: &str) -> bool {
     )
 }
 
+fn is_layer_change_comment(c_upper: &str) -> bool {
+    c_upper == "CHANGE_LAYER"
+        || c_upper.starts_with("CHANGE_LAYER ")
+        || c_upper == "LAYER_CHANGE"
+        || c_upper.starts_with("LAYER_CHANGE ")
+        || (c_upper.starts_with("LAYER:") && c_upper[6..].trim().parse::<usize>().is_ok())
+}
+
+fn parse_print_start_temps(params: &[&str]) -> (Option<f64>, Option<f64>) {
+    let mut nozzle: Option<f64> = None;
+    let mut bed: Option<f64> = None;
+    for &tok in params {
+        if let Some((k, v)) = tok.split_once('=') {
+            let v_clean = v.trim_matches(|c: char| c == '"' || c == '\'' || c == ',');
+            let Ok(val) = v_clean.parse::<f64>() else {
+                continue;
+            };
+            if !val.is_finite() {
+                continue;
+            }
+            let k_upper = k.trim().to_ascii_uppercase();
+            match k_upper.as_str() {
+                "EXTRUDER"
+                | "EXTRUDER_TEMP"
+                | "NOZZLE_TEMP"
+                | "NOZZLE"
+                | "HOTEND"
+                | "HOTEND_TEMP"
+                | "T_EXTRUDER"
+                | "FIRST_LAYER_TEMPERATURE" => {
+                    if val > 0.0 {
+                        nozzle = Some(val);
+                    }
+                }
+                "BED" | "BED_TEMP" | "FIRST_LAYER_BED_TEMPERATURE" | "T_BED" => {
+                    if val >= 0.0 {
+                        bed = Some(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (nozzle, bed)
+}
+
+/// Pre-scans raw G-code lines to locate `(preamble_end, last_extrude_idx)`.
+///
+/// `preamble_end` is the first `;LAYER_CHANGE`/`;CHANGE_LAYER`/`;LAYER:N` marker that contains
+/// extrusion (so start-gcode prime lines stay in `preamble_raw`), or the first extrusion move
+/// if no layer markers precede print extrusion.
+fn find_body_boundaries(raw_lines: &[&str]) -> (Option<usize>, Option<usize>) {
+    let mut abs_pos = true;
+    let mut abs_e = true;
+    let mut cur_xyz: Vec3 = [0.0, 0.0, 0.0];
+    let mut cur_e: f64 = 0.0;
+
+    let mut layer_markers: Vec<usize> = Vec::new();
+    let mut extrude_lines: Vec<usize> = Vec::new();
+
+    for (idx, &raw_line) in raw_lines.iter().enumerate() {
+        let (code_raw, comment_opt) = match raw_line.find(';') {
+            Some(pos) => (&raw_line[..pos], Some(&raw_line[pos + 1..])),
+            None => (raw_line, None),
+        };
+        if let Some(c_raw) = comment_opt {
+            let c_upper = c_raw.trim().to_ascii_uppercase();
+            if is_layer_change_comment(&c_upper) {
+                layer_markers.push(idx);
+            }
+        }
+        let code = strip_line_number_and_checksum(code_raw);
+        if code.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = code.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let cmd_upper = tokens[0].to_ascii_uppercase();
+        let params = &tokens[1..];
+
+        match cmd_upper.as_str() {
+            "G90" => abs_pos = true,
+            "G91" => abs_pos = false,
+            "M82" => abs_e = true,
+            "M83" => abs_e = false,
+            "G92" => {
+                if let Some(e) = parse_word_f64(params, b'E') {
+                    cur_e = e;
+                }
+                if let Some(x) = parse_word_f64(params, b'X') {
+                    cur_xyz[0] = x;
+                }
+                if let Some(y) = parse_word_f64(params, b'Y') {
+                    cur_xyz[1] = y;
+                }
+                if let Some(z) = parse_word_f64(params, b'Z') {
+                    cur_xyz[2] = z;
+                }
+            }
+            "G0" | "G1" | "G2" | "G3" => {
+                let x_opt = parse_word_f64(params, b'X');
+                let y_opt = parse_word_f64(params, b'Y');
+                let z_opt = parse_word_f64(params, b'Z');
+                let e_opt = parse_word_f64(params, b'E');
+
+                let prev_xyz = cur_xyz;
+                let mut next_xyz = cur_xyz;
+                if abs_pos {
+                    if let Some(x) = x_opt {
+                        next_xyz[0] = x;
+                    }
+                    if let Some(y) = y_opt {
+                        next_xyz[1] = y;
+                    }
+                    if let Some(z) = z_opt {
+                        next_xyz[2] = z;
+                    }
+                } else {
+                    if let Some(dx) = x_opt {
+                        next_xyz[0] += dx;
+                    }
+                    if let Some(dy) = y_opt {
+                        next_xyz[1] += dy;
+                    }
+                    if let Some(dz) = z_opt {
+                        next_xyz[2] += dz;
+                    }
+                }
+                let de = if let Some(ev) = e_opt {
+                    if abs_e {
+                        let d = ev - cur_e;
+                        cur_e = ev;
+                        d
+                    } else {
+                        cur_e += ev;
+                        ev
+                    }
+                } else {
+                    0.0
+                };
+                let move_dist = dist3(prev_xyz, next_xyz);
+                cur_xyz = next_xyz;
+
+                if matches!(cmd_upper.as_str(), "G1" | "G2" | "G3") && de > 1e-6 && move_dist > 1e-6
+                {
+                    extrude_lines.push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if extrude_lines.is_empty() {
+        return (None, None);
+    }
+
+    let first_ext = extrude_lines[0];
+    let last_ext = *extrude_lines.last().unwrap();
+
+    // Find the first layer marker that actually contains at least one extrusion before the next marker.
+    let mut first_extruding_layer: Option<usize> = None;
+    for (i, &lm) in layer_markers.iter().enumerate() {
+        let next_lm = layer_markers.get(i + 1).copied().unwrap_or(usize::MAX);
+        if extrude_lines.iter().any(|&ex| ex > lm && ex < next_lm) {
+            first_extruding_layer = Some(lm);
+            break;
+        }
+    }
+
+    let preamble_end = first_extruding_layer.unwrap_or(first_ext);
+    (Some(preamble_end), Some(last_ext))
+}
+
 /// Parses arbitrary G-code into a semantic [`Program`] and [`LiftStats`].
 ///
 /// Never panics on malformed, empty, or comment-only lines.
 pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) {
+    let raw_lines: Vec<&str> = gcode.lines().collect();
+    let (preamble_end, last_extrude_idx) = find_body_boundaries(&raw_lines);
+
     let mut stats = LiftStats::default();
     let mut nodes: Vec<IRNode> = Vec::new();
 
@@ -474,6 +653,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     // Active builders
     let mut active_extrude: Option<ActiveExtrude> = None;
     let mut active_travel: Option<ActiveTravel> = None;
+    let mut active_passthrough: Option<(String, Vec<String>)> = None;
     let mut pending_retract: Option<(f64, f64)> = None; // (distance_mm, speed_mm_s)
 
     let make_prov = |feat: &str, layer: Option<usize>| -> Provenance {
@@ -502,18 +682,203 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
         }
     };
 
-    for raw_line in gcode.lines() {
+    let flush_passthrough = |active: &mut Option<(String, Vec<String>)>, nodes: &mut Vec<IRNode>| {
+        if let Some((label, lines)) = active.take() {
+            if !lines.is_empty() {
+                nodes.push(IRNode::RawPassthrough { lines, label });
+            }
+        }
+    };
+
+    for (line_idx, &raw_line) in raw_lines.iter().enumerate() {
         stats.lines_parsed += 1;
+
+        let in_preamble = preamble_end.is_some_and(|pe| line_idx < pe);
 
         let (code_raw, comment_opt) = match raw_line.find(';') {
             Some(idx) => (&raw_line[..idx], Some(&raw_line[idx + 1..])),
             None => (raw_line, None),
         };
 
+        let comment_upper = comment_opt.map(|c| c.trim().to_ascii_uppercase());
+        let code = strip_line_number_and_checksum(code_raw);
+        let tokens: Vec<&str> = if code.is_empty() {
+            Vec::new()
+        } else {
+            code.split_whitespace().collect()
+        };
+        let cmd_upper = tokens
+            .first()
+            .map(|t| t.to_ascii_uppercase())
+            .unwrap_or_default();
+        let params: &[&str] = if tokens.len() > 1 { &tokens[1..] } else { &[] };
+
+        // Check if an active passthrough block (AMS toolchange or wipe) should close BEFORE this line.
+        if let Some((ref label, _)) = active_passthrough {
+            let is_layer_boundary = comment_upper
+                .as_deref()
+                .is_some_and(is_layer_change_comment);
+            let is_wipe_extrude = label == "wipe"
+                && matches!(cmd_upper.as_str(), "G1" | "G2" | "G3")
+                && parse_word_f64(params, b'E').is_some_and(|ev| {
+                    let de = if abs_e { ev - cur_e } else { ev };
+                    de > 1e-6
+                })
+                && (parse_word_f64(params, b'X').is_some()
+                    || parse_word_f64(params, b'Y').is_some());
+            if is_layer_boundary || is_wipe_extrude {
+                flush_passthrough(&mut active_passthrough, &mut nodes);
+            }
+        }
+
+        // Detect start of Bambu AMS / toolchange / wipe passthrough blocks (only in print body).
+        if !in_preamble && active_passthrough.is_none() {
+            let starts_ams = comment_upper.as_deref().is_some_and(|cu| {
+                cu == "CHANGE_FILAMENT"
+                    || cu.starts_with("CHANGE_FILAMENT ")
+                    || cu == "CHANGE_FILAMENT_START"
+                    || cu == "CP TOOLCHANGE START"
+            }) || (cmd_upper == "M620" && has_extruded);
+
+            let starts_wipe = has_extruded
+                && comment_upper
+                    .as_deref()
+                    .is_some_and(|cu| cu == "WIPE_START");
+
+            if starts_ams {
+                flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
+                flush_travel(&mut active_travel, &mut nodes, &mut stats);
+                active_passthrough = Some(("ams_toolchange".to_string(), Vec::new()));
+            } else if starts_wipe {
+                flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
+                flush_travel(&mut active_travel, &mut nodes, &mut stats);
+                active_passthrough = Some(("wipe".to_string(), Vec::new()));
+            }
+        }
+
+        // If inside a passthrough block, capture raw line verbatim while keeping modal state in sync.
+        if active_passthrough.is_some() {
+            let mut ends_block = false;
+            if let Some((ref label, ref mut lines)) = active_passthrough {
+                lines.push(raw_line.to_string());
+
+                // Keep modal state synchronized across passthrough commands.
+                match cmd_upper.as_str() {
+                    "G90" => abs_pos = true,
+                    "G91" => abs_pos = false,
+                    "M82" => abs_e = true,
+                    "M83" => abs_e = false,
+                    "G92" => {
+                        if let Some(e) = parse_word_f64(params, b'E') {
+                            cur_e = e;
+                        }
+                        if let Some(x) = parse_word_f64(params, b'X') {
+                            cur_xyz[0] = x;
+                        }
+                        if let Some(y) = parse_word_f64(params, b'Y') {
+                            cur_xyz[1] = y;
+                        }
+                        if let Some(z) = parse_word_f64(params, b'Z') {
+                            cur_xyz[2] = z;
+                        }
+                    }
+                    "G0" | "G1" | "G2" | "G3" => {
+                        if let Some(f_mm_min) = parse_word_f64(params, b'F') {
+                            if f_mm_min > 0.0 {
+                                cur_f = (f_mm_min / 60.0).max(0.1);
+                            }
+                        }
+                        if abs_pos {
+                            if let Some(x) = parse_word_f64(params, b'X') {
+                                cur_xyz[0] = x;
+                            }
+                            if let Some(y) = parse_word_f64(params, b'Y') {
+                                cur_xyz[1] = y;
+                            }
+                            if let Some(z) = parse_word_f64(params, b'Z') {
+                                cur_xyz[2] = z;
+                            }
+                        } else {
+                            if let Some(dx) = parse_word_f64(params, b'X') {
+                                cur_xyz[0] += dx;
+                            }
+                            if let Some(dy) = parse_word_f64(params, b'Y') {
+                                cur_xyz[1] += dy;
+                            }
+                            if let Some(dz) = parse_word_f64(params, b'Z') {
+                                cur_xyz[2] += dz;
+                            }
+                        }
+                        if let Some(ev) = parse_word_f64(params, b'E') {
+                            if abs_e {
+                                cur_e = ev;
+                            } else {
+                                cur_e += ev;
+                            }
+                        }
+                    }
+                    "M104" | "M109" => {
+                        if let Some(s) = parse_word_f64(params, b'S') {
+                            cur_temp = s;
+                        }
+                    }
+                    "M140" | "M190" => {
+                        if let Some(s) = parse_word_f64(params, b'S') {
+                            cur_bed = s;
+                        }
+                    }
+                    "M106" => {
+                        let p_idx = parse_word_f64(params, b'P').map(|v| v.round() as i32);
+                        if matches!(p_idx, None | Some(0) | Some(1)) {
+                            if let Some(s) = parse_word_f64(params, b'S') {
+                                cur_fan = (s / 255.0 * 100.0).clamp(0.0, 100.0);
+                            }
+                        }
+                    }
+                    "M107" => cur_fan = 0.0,
+                    "M204" => {
+                        if let Some(s) =
+                            parse_word_f64(params, b'S').or_else(|| parse_word_f64(params, b'P'))
+                        {
+                            if s > 0.0 {
+                                cur_accel = Some(s);
+                            }
+                        }
+                    }
+                    "M900" => {
+                        if let Some(k) = parse_word_f64(params, b'K') {
+                            if k >= 0.0 {
+                                cur_pa = Some(k);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                ends_block = if label == "ams_toolchange" {
+                    cmd_upper == "M621"
+                        || comment_upper.as_deref().is_some_and(|cu| {
+                            cu == "CHANGE_FILAMENT_END"
+                                || cu == "CP TOOLCHANGE END"
+                                || cu == "CHANGE_FILAMENT_DONE"
+                        })
+                } else {
+                    comment_upper
+                        .as_deref()
+                        .is_some_and(|cu| cu == "WIPE_END")
+                };
+            }
+
+            if ends_block {
+                flush_passthrough(&mut active_passthrough, &mut nodes);
+            }
+            continue;
+        }
+
         // 1. Parse slicer semantic comments.
         if let Some(comment_raw) = comment_opt {
             let c = comment_raw.trim();
-            let c_upper = c.to_ascii_uppercase();
+            let c_upper = comment_upper.as_deref().unwrap_or("");
 
             if c_upper.starts_with("TYPE:") {
                 let val = c[5..].trim();
@@ -571,18 +936,9 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
         }
 
         // 2. Parse G-code command & parameters.
-        let code = strip_line_number_and_checksum(code_raw);
-        if code.is_empty() {
-            continue;
-        }
-
-        let tokens: Vec<&str> = code.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
         }
-
-        let cmd_upper = tokens[0].to_ascii_uppercase();
-        let params = &tokens[1..];
 
         // Clear `just_toolchanged` if this command is not M109/M104/G1-purge.
         let is_toolchange_followup = matches!(cmd_upper.as_str(), "M109" | "M104" | "G1");
@@ -644,6 +1000,12 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 let next_obj = to_obj(next_xyz, machine.origin);
                 let move_dist = dist3(prev_obj, next_obj);
                 cur_xyz = next_xyz;
+
+                // Lines before the print body (e.g. prime line in start G-code) are preserved verbatim
+                // in `program.preamble_raw` and only update modal state here.
+                if in_preamble {
+                    continue;
+                }
 
                 let is_extrude_cmd = matches!(cmd_upper.as_str(), "G1" | "G2" | "G3");
 
@@ -839,11 +1201,17 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 }
             }
             "G10" => {
+                if in_preamble {
+                    continue;
+                }
                 // Firmware retract
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 pending_retract = Some((0.8, 35.0));
             }
             "G11" => {
+                if in_preamble {
+                    continue;
+                }
                 // Firmware unretract
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 if let Some(mut tr) = active_travel.take() {
@@ -992,6 +1360,42 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     }
                 }
             }
+            "PRINT_START" | "START_PRINT" => {
+                let (nozzle_t, bed_t) = parse_print_start_temps(params);
+                if let Some(t) = nozzle_t {
+                    cur_temp = t;
+                }
+                if let Some(b) = bed_t {
+                    cur_bed = b;
+                }
+            }
+            "SET_HEATER_TEMPERATURE" => {
+                let mut heater = "";
+                let mut target: Option<f64> = None;
+                for &tok in params {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        if k.eq_ignore_ascii_case("HEATER") {
+                            heater = v;
+                        } else if k.eq_ignore_ascii_case("TARGET") {
+                            if let Ok(val) = v.parse::<f64>() {
+                                if val.is_finite() {
+                                    target = Some(val);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = target {
+                    let h_lower = heater.to_ascii_lowercase();
+                    if h_lower.contains("extruder") || h_lower.contains("hotend") {
+                        if t > 0.0 {
+                            cur_temp = t;
+                        }
+                    } else if h_lower.contains("bed") && t >= 0.0 {
+                        cur_bed = t;
+                    }
+                }
+            }
             "SET_VELOCITY_LIMIT" => {
                 if let Some(a) = parse_kv_f64(params, "ACCEL") {
                     if a > 0.0 {
@@ -1007,6 +1411,9 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 }
             }
             "M0" | "M600" | "PAUSE" => {
+                if in_preamble {
+                    continue;
+                }
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
                 let obj = to_obj(cur_xyz, machine.origin);
@@ -1030,6 +1437,9 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 stats.pause_events += 1;
             }
             "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6" | "T7" => {
+                if in_preamble {
+                    continue;
+                }
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
                 let idx = (cmd_upper.as_bytes()[1] - b'0') as u8;
@@ -1051,6 +1461,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     }
 
     // Flush any trailing open builders.
+    flush_passthrough(&mut active_passthrough, &mut nodes);
     flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
     flush_travel(&mut active_travel, &mut nodes, &mut stats);
 
@@ -1075,10 +1486,418 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     }
 
     let mut program = Program::new(nodes, machine);
+    if let Some(pe) = preamble_end {
+        if pe > 0 {
+            program.preamble_raw = Some(raw_lines[..pe].join("\n"));
+        }
+    }
+    if let Some(le) = last_extrude_idx {
+        if le + 1 < raw_lines.len() {
+            program.epilogue_raw = Some(raw_lines[le + 1..].join("\n"));
+        }
+    }
     program
         .metadata
         .insert("source".into(), "lifted_gcode".into());
     (program, stats)
+}
+
+fn parse_first_f64_csv(raw: &str) -> Option<f64> {
+    let first = raw.split([',', ';']).next()?.trim();
+    let cleaned = first.trim_matches(|c: char| c == '"' || c == '\'' || c == '%');
+    let v = cleaned.parse::<f64>().ok()?;
+    if v.is_finite() { Some(v) } else { None }
+}
+
+fn parse_bed_shape(raw: &str) -> Option<([f64; 2], [f64; 2])> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut count = 0usize;
+
+    for pair in raw.split(',') {
+        let pair = pair.trim();
+        let Some((xs, ys)) = pair.split_once('x').or_else(|| pair.split_once('X')) else {
+            continue;
+        };
+        let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) else {
+            continue;
+        };
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            count += 1;
+        }
+    }
+
+    if count >= 2 && max_x > min_x + 1.0 && max_y > min_y + 1.0 {
+        let w = max_x - min_x;
+        let d = max_y - min_y;
+        Some(([w, d], [0.5 * w, 0.5 * d]))
+    } else {
+        None
+    }
+}
+
+/// Auto-infers a [`MachineProfile`] from `SLIC3R_*` environment variables and G-code `; config`
+/// header/EOF comments. Returns `(profile, notes)` listing what was inferred (or a warning if
+/// no metadata was found).
+pub fn infer_machine_from_gcode(
+    gcode: &str,
+    env_vars: Option<&HashMap<String, String>>,
+) -> (MachineProfile, Vec<String>) {
+    let mut notes: Vec<String> = Vec::new();
+    let mut comment_kv: HashMap<String, String> = HashMap::new();
+    let mut slicer_generator: Option<String> = None;
+
+    for raw_line in gcode.lines() {
+        let trimmed = raw_line.trim_start();
+        let Some(rest) = trimmed.strip_prefix(';') else {
+            continue;
+        };
+        let body = rest.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if slicer_generator.is_none() {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("generated by") {
+                for name in [
+                    "OrcaSlicer",
+                    "PrusaSlicer",
+                    "BambuStudio",
+                    "Bambu Studio",
+                    "SuperSlicer",
+                    "Cura",
+                ] {
+                    if lower.contains(&name.to_ascii_lowercase()) {
+                        slicer_generator = Some(name.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((k, v)) = body.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                // Keep the first non-empty value if already seen, or overwrite if empty.
+                comment_kv.entry(key).or_insert_with(|| val.to_string());
+            }
+        }
+    }
+
+    let get_val = |env_key: &str, comment_keys: &[&str]| -> Option<(String, &'static str)> {
+        if let Some(env) = env_vars {
+            if let Some(v) = env.get(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some((t.to_string(), "env"));
+                }
+            }
+        }
+        for &ck in comment_keys {
+            if let Some(v) = comment_kv.get(ck) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some((t.to_string(), "gcode"));
+                }
+            }
+        }
+        None
+    };
+
+    let model_opt = get_val(
+        "SLIC3R_PRINTER_MODEL",
+        &["printer_model", "printer_settings_id"],
+    );
+    let settings_id_opt = get_val("SLIC3R_PRINTER_SETTINGS_ID", &["printer_settings_id"]);
+    let bed_shape_opt = get_val("SLIC3R_BED_SHAPE", &["bed_shape", "printable_area"])
+        .or_else(|| get_val("SLIC3R_PRINTABLE_AREA", &["printable_area"]));
+    let nozzle_opt = get_val("SLIC3R_NOZZLE_DIAMETER", &["nozzle_diameter"]);
+    let filament_opt = get_val("SLIC3R_FILAMENT_TYPE", &["filament_type"]);
+    let max_vol_opt = get_val(
+        "SLIC3R_FILAMENT_MAX_VOLUMETRIC_SPEED",
+        &["filament_max_volumetric_speed"],
+    );
+    let retract_len_opt = get_val(
+        "SLIC3R_RETRACT_LENGTH",
+        &["retract_length", "retraction_length"],
+    );
+    let retract_spd_opt = get_val(
+        "SLIC3R_RETRACT_SPEED",
+        &["retract_speed", "retraction_speed"],
+    );
+    let max_accel_opt = get_val(
+        "SLIC3R_MACHINE_MAX_ACCELERATION_X",
+        &["machine_max_acceleration_x", "default_acceleration"],
+    );
+    let flavor_opt = get_val("SLIC3R_GCODE_FLAVOR", &["gcode_flavor"]);
+
+    if let Some(ref slicer_name) = slicer_generator {
+        notes.push(format!("slicer: {slicer_name}"));
+    }
+
+    // 1. Match known base preset.
+    let mut hint_parts: Vec<&str> = Vec::new();
+    if let Some((ref m, _)) = model_opt {
+        hint_parts.push(m.as_str());
+    }
+    if let Some((ref s, _)) = settings_id_opt {
+        hint_parts.push(s.as_str());
+    }
+    let combined_lower = hint_parts.join(" ").to_ascii_lowercase();
+
+    let (mut profile, matched_preset) = if combined_lower.contains("a1 mini")
+        || combined_lower.contains("a1_mini")
+        || combined_lower.contains("a1mini")
+    {
+        (MachineProfile::bambu_a1_mini(), true)
+    } else if combined_lower.contains("p1s")
+        || combined_lower.contains("p1p")
+        || combined_lower.contains("x1c")
+        || combined_lower.contains("x1e")
+        || combined_lower.contains("x1")
+        || combined_lower.contains("bambu")
+    {
+        (MachineProfile::bambu_p1s(), true)
+    } else if combined_lower.contains("voron") {
+        (MachineProfile::voron_24_klipper(), true)
+    } else if combined_lower.contains("mk4") || combined_lower.contains("prusa") {
+        (MachineProfile::prusa_mk4(), true)
+    } else {
+        (MachineProfile::bambu_p1s(), false)
+    };
+
+    if matched_preset {
+        if let Some((ref m, src)) = model_opt {
+            notes.push(format!("preset: {} (from {src} '{m}')", profile.name));
+        } else {
+            notes.push(format!("preset: {}", profile.name));
+        }
+    } else if let Some((ref m, src)) = model_opt {
+        profile.name = m.clone();
+        notes.push(format!(
+            "printer_model: '{m}' (from {src}, using generic base profile)"
+        ));
+    }
+
+    // 2. Apply parsed overrides.
+    let mut any_override = matched_preset || model_opt.is_some() || slicer_generator.is_some();
+
+    if let Some((ref raw, src)) = bed_shape_opt {
+        if let Some((bed_size, origin)) = parse_bed_shape(raw) {
+            profile.bed_size = bed_size;
+            profile.origin = origin;
+            any_override = true;
+            notes.push(format!(
+                "bed_size: {:.0}x{:.0} mm (from {src})",
+                bed_size[0], bed_size[1]
+            ));
+        }
+    }
+
+    if let Some((ref raw, src)) = nozzle_opt {
+        if let Some(nd) = parse_first_f64_csv(raw) {
+            if (0.05..=2.5).contains(&nd) {
+                profile.nozzle_diameter = nd;
+                any_override = true;
+                notes.push(format!("nozzle_diameter: {nd:.2} mm (from {src})"));
+            }
+        }
+    }
+
+    if let Some((ref raw, src)) = filament_opt {
+        let first = raw.split([';', ',']).next().unwrap_or(raw).trim();
+        let upper = first.to_ascii_uppercase();
+        let mat = if upper.contains("PETG") {
+            Some(MaterialProfile::petg())
+        } else if upper.contains("ABS") || upper.contains("ASA") {
+            Some(MaterialProfile::abs())
+        } else if upper.contains("TPU") || upper.contains("TPE") || upper.contains("FLEX") {
+            Some(MaterialProfile::tpu())
+        } else if upper.contains("PLA") {
+            Some(MaterialProfile::pla())
+        } else {
+            None
+        };
+        if let Some(m) = mat {
+            let mname = m.name.clone();
+            profile.material = m;
+            any_override = true;
+            notes.push(format!("material: {mname} (from {src} '{first}')"));
+        }
+    }
+
+    if let Some((ref raw, src)) = max_vol_opt {
+        if let Some(mv) = parse_first_f64_csv(raw) {
+            if mv > 0.0 {
+                profile.max_volumetric_flow = mv;
+                any_override = true;
+                notes.push(format!(
+                    "max_volumetric_flow: {mv:.1} mm^3/s (from {src})"
+                ));
+            }
+        }
+    }
+
+    if let Some((ref raw, src)) = retract_len_opt {
+        if let Some(rl) = parse_first_f64_csv(raw) {
+            if rl > 0.0 {
+                if rl > profile.extruder.max_retract_distance {
+                    profile.extruder.max_retract_distance = (rl * 1.25).max(rl + 0.5);
+                }
+                any_override = true;
+                notes.push(format!("retract_length: {rl:.2} mm (from {src})"));
+            }
+        }
+    }
+
+    if let Some((ref raw, src)) = retract_spd_opt {
+        if let Some(rs) = parse_first_f64_csv(raw) {
+            if rs > 0.0 {
+                profile.max_retract_speed = rs.max(10.0);
+                any_override = true;
+                notes.push(format!("max_retract_speed: {rs:.1} mm/s (from {src})"));
+            }
+        }
+    }
+
+    if let Some((ref raw, src)) = max_accel_opt {
+        if let Some(acc) = parse_first_f64_csv(raw) {
+            if acc > 0.0 {
+                profile.max_accel = acc;
+                any_override = true;
+                notes.push(format!("max_accel: {acc:.0} mm/s^2 (from {src})"));
+            }
+        }
+    }
+
+    if let Some((ref raw, src)) = flavor_opt {
+        let lower = raw.to_ascii_lowercase();
+        let fw = if lower.contains("klipper") {
+            Some(FirmwareType::Klipper)
+        } else if lower.contains("bambu") {
+            Some(FirmwareType::Bambu)
+        } else if lower.contains("marlin")
+            || lower.contains("reprap")
+            || lower.contains("sprinter")
+            || lower.contains("smoothie")
+        {
+            Some(FirmwareType::Marlin)
+        } else {
+            None
+        };
+        if let Some(f) = fw {
+            profile.firmware = f;
+            any_override = true;
+            notes.push(format!("firmware: {f:?} (from {src} '{raw}')"));
+        }
+    }
+
+    if !any_override {
+        notes.push(
+            "warning: no slicer metadata or SLIC3R_* environment variables found; using default Bambu P1S profile"
+                .to_string(),
+        );
+    }
+
+    (profile, notes)
+}
+
+fn node_z_range(node: &IRNode) -> Option<(f64, f64)> {
+    match node {
+        IRNode::Extrude(p) => {
+            if p.points.is_empty() {
+                return None;
+            }
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for pt in &p.points {
+                lo = lo.min(pt[2]);
+                hi = hi.max(pt[2]);
+            }
+            Some((lo, hi))
+        }
+        IRNode::Travel(t) => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut any = false;
+            for pt in &t.points {
+                lo = lo.min(pt[2]);
+                hi = hi.max(pt[2]);
+                any = true;
+            }
+            if let Some(ref wp) = t.wipe_points {
+                for pt in wp {
+                    lo = lo.min(pt[2]);
+                    hi = hi.max(pt[2]);
+                    any = true;
+                }
+            }
+            if any { Some((lo, hi)) } else { None }
+        }
+        IRNode::Pause(_)
+        | IRNode::ToolChange(_)
+        | IRNode::Macro(_)
+        | IRNode::RawPassthrough { .. } => None,
+    }
+}
+
+/// Surgically replaces the contiguous Z-band `[z_min, z_max]` in `base` with `replacement` at the
+/// exact insertion point, preserving `preamble_raw`, `epilogue_raw`, `machine`, `keepout_zones`,
+/// `metadata`, and all `IRNode`s whose Z lies outside `[z_min, z_max]`.
+pub fn splice_region(
+    base: &Program,
+    z_min: f64,
+    z_max: f64,
+    mut replacement: Vec<IRNode>,
+) -> Program {
+    let lo = z_min.min(z_max);
+    let hi = z_min.max(z_max);
+
+    let mut new_nodes: Vec<IRNode> = Vec::with_capacity(base.nodes.len() + replacement.len());
+    let mut inserted = false;
+    let mut last_z: Option<f64> = None;
+
+    for node in &base.nodes {
+        let z_range = node_z_range(node);
+        let in_band = match z_range {
+            Some((nz_min, nz_max)) => {
+                last_z = Some(0.5 * (nz_min + nz_max));
+                nz_max >= lo - 1e-6 && nz_min <= hi + 1e-6
+            }
+            None => last_z.is_some_and(|z| z >= lo - 1e-6 && z <= hi + 1e-6),
+        };
+
+        if in_band {
+            if !inserted {
+                new_nodes.extend(replacement.drain(..));
+                inserted = true;
+            }
+        } else {
+            if !inserted {
+                if let Some((nz_min, _)) = z_range {
+                    if nz_min > hi + 1e-6 {
+                        new_nodes.extend(replacement.drain(..));
+                        inserted = true;
+                    }
+                }
+            }
+            new_nodes.push(node.clone());
+        }
+    }
+
+    if !inserted {
+        new_nodes.extend(replacement);
+    }
+
+    let mut out = base.clone();
+    out.nodes = new_nodes;
+    out
 }
 
 #[cfg(test)]

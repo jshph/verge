@@ -366,15 +366,36 @@ fn bbox_iou_3d(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> f64 {
     }
 }
 
+/// Parsed G-code words for a single line (before `;` comment).
+struct ParsedGcodeWords {
+    g_val: Option<i32>,
+    m_val: Option<i32>,
+    x_val: Option<f64>,
+    y_val: Option<f64>,
+    f_val: Option<f64>,
+    e_val: Option<f64>,
+    s_val: Option<f64>,
+    has_xy: bool,
+}
+
 /// Fast zero-regex G-code word parser for a single line (before `;` comment).
-fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Option<f64>, bool) {
+fn parse_gcode_words(line: &str) -> ParsedGcodeWords {
     let code = match line.find(';') {
         Some(pos) => &line[..pos],
         None => line,
     }
     .trim();
     if code.is_empty() {
-        return (None, None, None, None, false);
+        return ParsedGcodeWords {
+            g_val: None,
+            m_val: None,
+            x_val: None,
+            y_val: None,
+            f_val: None,
+            e_val: None,
+            s_val: None,
+            has_xy: false,
+        };
     }
 
     let bytes = code.as_bytes();
@@ -382,8 +403,11 @@ fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Opti
     let mut i = 0;
     let mut g_val: Option<i32> = None;
     let mut m_val: Option<i32> = None;
+    let mut x_val: Option<f64> = None;
+    let mut y_val: Option<f64> = None;
     let mut f_val: Option<f64> = None;
     let mut e_val: Option<f64> = None;
+    let mut s_val: Option<f64> = None;
     let mut has_xy = false;
 
     while i < n {
@@ -401,13 +425,23 @@ fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Opti
             }
             if end > start {
                 if let Ok(val) = code[start..end].parse::<f64>() {
-                    match ch {
-                        b'G' => g_val = Some(val as i32),
-                        b'M' => m_val = Some(val as i32),
-                        b'F' => f_val = Some(val),
-                        b'E' => e_val = Some(val),
-                        b'X' | b'Y' => has_xy = true,
-                        _ => {}
+                    if val.is_finite() {
+                        match ch {
+                            b'G' => g_val = Some(val as i32),
+                            b'M' => m_val = Some(val as i32),
+                            b'X' => {
+                                x_val = Some(val);
+                                has_xy = true;
+                            }
+                            b'Y' => {
+                                y_val = Some(val);
+                                has_xy = true;
+                            }
+                            b'F' => f_val = Some(val),
+                            b'E' => e_val = Some(val),
+                            b'S' => s_val = Some(val),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -417,7 +451,25 @@ fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Opti
         }
     }
 
-    (g_val, m_val, f_val, e_val, has_xy)
+    ParsedGcodeWords {
+        g_val,
+        m_val,
+        x_val,
+        y_val,
+        f_val,
+        e_val,
+        s_val,
+        has_xy,
+    }
+}
+
+fn is_audit_layer_marker(comment_upper: &str) -> bool {
+    comment_upper == "CHANGE_LAYER"
+        || comment_upper.starts_with("CHANGE_LAYER ")
+        || comment_upper == "LAYER_CHANGE"
+        || comment_upper.starts_with("LAYER_CHANGE ")
+        || (comment_upper.starts_with("LAYER:")
+            && comment_upper[6..].trim().parse::<usize>().is_ok())
 }
 
 /// Audit raw G-code lines for G90 and M82/M83 modes and retraction feedrate bugs.
@@ -425,43 +477,220 @@ fn audit_gcode_lines<'a>(
     lines: impl Iterator<Item = &'a str>,
     machine: &MachineProfile,
 ) -> (Vec<Issue>, Vec<Issue>) {
+    let all_lines: Vec<&'a str> = lines.collect();
+
+    // Lightweight pre-scan to locate print-body boundaries (first layer/extrusion and last extrusion)
+    // so start-gcode / AMS / filament-cutter / epilogue moves aren't flagged as print-body violations.
+    let mut layer_markers: Vec<usize> = Vec::new();
+    let mut extrude_lines: Vec<usize> = Vec::new();
+    {
+        let mut is_abs_pos = true;
+        let mut is_abs_e = true;
+        let mut cx = 0.0_f64;
+        let mut cy = 0.0_f64;
+        let mut cur_e = 0.0_f64;
+
+        for (idx, &raw) in all_lines.iter().enumerate() {
+            if let Some(pos) = raw.find(';') {
+                let c_upper = raw[pos + 1..].trim().to_ascii_uppercase();
+                if is_audit_layer_marker(&c_upper) {
+                    layer_markers.push(idx);
+                }
+            }
+            let w = parse_gcode_words(raw);
+            if w.g_val == Some(90) {
+                is_abs_pos = true;
+            } else if w.g_val == Some(91) {
+                is_abs_pos = false;
+            }
+            if w.m_val == Some(82) {
+                is_abs_e = true;
+            } else if w.m_val == Some(83) {
+                is_abs_e = false;
+            }
+            if w.g_val == Some(92) {
+                if let Some(ev) = w.e_val {
+                    cur_e = ev;
+                }
+                if let Some(xv) = w.x_val {
+                    cx = xv;
+                }
+                if let Some(yv) = w.y_val {
+                    cy = yv;
+                }
+                continue;
+            }
+            if matches!(w.g_val, Some(0) | Some(1) | Some(2) | Some(3)) {
+                let nx = match w.x_val {
+                    Some(x) if is_abs_pos => x,
+                    Some(dx) => cx + dx,
+                    None => cx,
+                };
+                let ny = match w.y_val {
+                    Some(y) if is_abs_pos => y,
+                    Some(dy) => cy + dy,
+                    None => cy,
+                };
+                let xy_dist = (nx - cx).hypot(ny - cy);
+                cx = nx;
+                cy = ny;
+                if let Some(ev) = w.e_val {
+                    let de = if is_abs_e {
+                        let d = ev - cur_e;
+                        cur_e = ev;
+                        d
+                    } else {
+                        cur_e += ev;
+                        ev
+                    };
+                    if matches!(w.g_val, Some(1) | Some(2) | Some(3))
+                        && de > 1e-6
+                        && xy_dist > 1e-6
+                    {
+                        extrude_lines.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let first_body_line: usize = if extrude_lines.is_empty() {
+        usize::MAX
+    } else {
+        let mut first_extruding_layer: Option<usize> = None;
+        for (i, &lm) in layer_markers.iter().enumerate() {
+            let next_lm = layer_markers.get(i + 1).copied().unwrap_or(usize::MAX);
+            if extrude_lines.iter().any(|&ex| ex > lm && ex < next_lm) {
+                first_extruding_layer = Some(lm);
+                break;
+            }
+        }
+        first_extruding_layer.unwrap_or(extrude_lines[0])
+    };
+    let last_extrude_line: usize = extrude_lines.last().copied().unwrap_or(0);
+
     let mut errors: Vec<Issue> = Vec::new();
-    let warnings: Vec<Issue> = Vec::new();
+    let mut warnings: Vec<Issue> = Vec::new();
     let mut has_g90 = false;
     let mut has_e_mode = false;
+    let mut has_start_macro = false;
+    let mut is_abs_pos = true;
     let mut is_abs_e = true;
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
     let mut cur_e = 0.0_f64;
     let mut modal_f: Option<f64> = None;
+    let mut in_toolchange_block = false;
+    let mut in_epilogue = false;
     let max_retract_f = machine.max_retract_speed * 60.0 * 1.05;
     let mut retract_bug_count = 0usize;
 
-    for (idx, raw) in lines.enumerate() {
+    for (idx, &raw) in all_lines.iter().enumerate() {
         let line_no = idx + 1;
-        let (g_val, m_val, f_val, e_val, has_xy) = parse_gcode_words(raw);
+        let (code_raw, comment_opt) = match raw.find(';') {
+            Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
+            None => (raw, None),
+        };
+        let comment_upper = comment_opt.map(|c| c.trim().to_ascii_uppercase());
+        let first_tok_upper = code_raw
+            .split_whitespace()
+            .next()
+            .map(|t| t.to_ascii_uppercase())
+            .unwrap_or_default();
 
-        if g_val == Some(90) {
-            has_g90 = true;
+        if matches!(first_tok_upper.as_str(), "PRINT_START" | "START_PRINT") {
+            has_start_macro = true;
         }
-        if m_val == Some(82) {
+
+        // Detect end-gcode / epilogue boundary after the last extrusion move.
+        if !extrude_lines.is_empty() && idx > last_extrude_line {
+            let is_end_comment = comment_upper.as_deref().is_some_and(|cu| {
+                cu.contains("MACHINE_END_GCODE")
+                    || cu.contains("END_GCODE")
+                    || cu.contains("EXECUTABLE_BLOCK_END")
+                    || cu.contains("END_OF_PRINT")
+                    || cu.contains("END GCODE")
+            });
+            let is_end_cmd = matches!(
+                first_tok_upper.as_str(),
+                "PRINT_END" | "END_PRINT" | "M84" | "M18"
+            );
+            if is_end_comment || is_end_cmd {
+                in_epilogue = true;
+            }
+        }
+
+        // Track AMS / toolchange blocks so filament-cutter & unload moves aren't flagged.
+        if comment_upper.as_deref().is_some_and(is_audit_layer_marker) {
+            in_toolchange_block = false;
+        }
+        if first_tok_upper == "M620"
+            || comment_upper.as_deref().is_some_and(|cu| {
+                cu == "CHANGE_FILAMENT"
+                    || cu.starts_with("CHANGE_FILAMENT ")
+                    || cu == "CHANGE_FILAMENT_START"
+                    || cu == "CP TOOLCHANGE START"
+            })
+        {
+            in_toolchange_block = true;
+        }
+
+        let w = parse_gcode_words(raw);
+
+        if !extrude_lines.is_empty()
+            && idx > last_extrude_line
+            && matches!(w.m_val, Some(104) | Some(140))
+            && w.s_val.is_some_and(|s| s <= 0.0)
+        {
+            in_epilogue = true;
+        }
+
+        if w.g_val == Some(90) {
+            has_g90 = true;
+            is_abs_pos = true;
+        } else if w.g_val == Some(91) {
+            is_abs_pos = false;
+        }
+        if w.m_val == Some(82) {
             has_e_mode = true;
             is_abs_e = true;
-        } else if m_val == Some(83) {
+        } else if w.m_val == Some(83) {
             has_e_mode = true;
             is_abs_e = false;
         }
 
-        if g_val == Some(92) {
-            if let Some(ev) = e_val {
+        if w.g_val == Some(92) {
+            if let Some(ev) = w.e_val {
                 cur_e = ev;
+            }
+            if let Some(xv) = w.x_val {
+                cx = xv;
+            }
+            if let Some(yv) = w.y_val {
+                cy = yv;
             }
             continue;
         }
 
-        if matches!(g_val, Some(0) | Some(1)) {
-            if let Some(f) = f_val {
+        if matches!(w.g_val, Some(0) | Some(1) | Some(2) | Some(3)) {
+            if let Some(f) = w.f_val {
                 modal_f = Some(f);
             }
-            if let Some(ev) = e_val {
+            let nx = match w.x_val {
+                Some(x) if is_abs_pos => x,
+                Some(dx) => cx + dx,
+                None => cx,
+            };
+            let ny = match w.y_val {
+                Some(y) if is_abs_pos => y,
+                Some(dy) => cy + dy,
+                None => cy,
+            };
+            let xy_dist = (nx - cx).hypot(ny - cy);
+            cx = nx;
+            cy = ny;
+
+            if let Some(ev) = w.e_val {
                 let de = if is_abs_e {
                     let d = ev - cur_e;
                     cur_e = ev;
@@ -470,39 +699,79 @@ fn audit_gcode_lines<'a>(
                     cur_e += ev;
                     ev
                 };
-                let is_pure_retract_or_unretract = !has_xy && de.abs() > 1e-6;
-                let is_wipe_retract = has_xy && de < -1e-6;
-                if is_pure_retract_or_unretract || is_wipe_retract {
-                    let bad_f = match modal_f {
-                        None => true,
-                        Some(f) => f > max_retract_f,
-                    };
-                    if bad_f {
-                        retract_bug_count += 1;
-                        if retract_bug_count <= 5 {
-                            let f_desc = match modal_f {
-                                Some(f) => format!("F{:.1}", f),
-                                None => "no feedrate".to_string(),
-                            };
-                            errors.push(Issue {
-                                severity: Severity::Error,
-                                code: "retraction_feedrate_bug".into(),
-                                message: format!(
-                                    "Line {}: retraction/unretraction move `{}` uses {} exceeding max retract feedrate {:.1} mm/min",
-                                    line_no,
-                                    raw.trim(),
-                                    f_desc,
-                                    max_retract_f
-                                ),
-                                node_index: None,
-                                feature_id: None,
-                                location_xyz: None,
-                                metric: modal_f.map(|f| f / 60.0),
-                            });
+
+                let in_print_body =
+                    idx >= first_body_line && !in_epilogue && !in_toolchange_block;
+                let is_epilogue_unload =
+                    !extrude_lines.is_empty() && idx > last_extrude_line && de <= -5.0;
+
+                if in_print_body
+                    && !is_epilogue_unload
+                    && matches!(w.g_val, Some(0) | Some(1))
+                {
+                    let is_pure_retract_or_unretract = !w.has_xy && de.abs() > 1e-6;
+                    let is_wipe_retract = w.has_xy && de < -1e-6;
+
+                    if is_pure_retract_or_unretract || is_wipe_retract {
+                        let (bad_f, reported_speed_mm_s) = if is_wipe_retract && xy_dist > 1e-4 {
+                            // Wipe-while-retracting: modal F is XY wipe speed, not pure E speed.
+                            match modal_f {
+                                None => (true, None),
+                                Some(f) if f <= 1e-6 => (true, Some(0.0)),
+                                Some(f) => {
+                                    let dt = xy_dist / (f / 60.0);
+                                    let eff_e_speed = de.abs() / dt;
+                                    (
+                                        eff_e_speed > machine.max_retract_speed * 1.15,
+                                        Some(eff_e_speed),
+                                    )
+                                }
+                            }
+                        } else {
+                            // Pure E-only retract/unretract (or zero-XY move).
+                            match modal_f {
+                                None => (true, None),
+                                Some(f) => (f > max_retract_f, Some(f / 60.0)),
+                            }
+                        };
+
+                        if bad_f {
+                            retract_bug_count += 1;
+                            if retract_bug_count <= 5 {
+                                let f_desc = match modal_f {
+                                    Some(f) => format!("F{:.1}", f),
+                                    None => "no feedrate".to_string(),
+                                };
+                                errors.push(Issue {
+                                    severity: Severity::Error,
+                                    code: "retraction_feedrate_bug".into(),
+                                    message: format!(
+                                        "Line {}: retraction/unretraction move `{}` uses {} exceeding max retract feedrate {:.1} mm/min",
+                                        line_no,
+                                        raw.trim(),
+                                        f_desc,
+                                        max_retract_f
+                                    ),
+                                    node_index: None,
+                                    feature_id: None,
+                                    location_xyz: None,
+                                    metric: reported_speed_mm_s,
+                                });
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if first_tok_upper == "M621"
+            || comment_upper.as_deref().is_some_and(|cu| {
+                cu == "CHANGE_FILAMENT_END"
+                    || cu == "CP TOOLCHANGE END"
+                    || cu == "CHANGE_FILAMENT_DONE"
+            })
+        {
+            in_toolchange_block = false;
         }
     }
 
@@ -514,18 +783,33 @@ fn audit_gcode_lines<'a>(
         if !has_e_mode {
             missing.push("M82/M83");
         }
-        errors.push(Issue {
-            severity: Severity::Error,
-            code: "missing_gcode_mode".into(),
-            message: format!(
-                "G-code missing required positioning/extrusion mode(s): {}",
-                missing.join(", ")
-            ),
-            node_index: None,
-            feature_id: None,
-            location_xyz: None,
-            metric: None,
-        });
+        if has_start_macro {
+            warnings.push(Issue {
+                severity: Severity::Warning,
+                code: "missing_gcode_mode".into(),
+                message: format!(
+                    "G-code relies on PRINT_START/START_PRINT macro without explicit top-level positioning/extrusion mode(s): {}",
+                    missing.join(", ")
+                ),
+                node_index: None,
+                feature_id: None,
+                location_xyz: None,
+                metric: None,
+            });
+        } else {
+            errors.push(Issue {
+                severity: Severity::Error,
+                code: "missing_gcode_mode".into(),
+                message: format!(
+                    "G-code missing required positioning/extrusion mode(s): {}",
+                    missing.join(", ")
+                ),
+                node_index: None,
+                feature_id: None,
+                location_xyz: None,
+                metric: None,
+            });
+        }
     }
 
     (errors, warnings)
@@ -707,7 +991,7 @@ pub fn verify_program_with_stress(
             IRNode::ToolChange(_) => {
                 tool_change_count += 1;
             }
-            IRNode::Macro(_) => {}
+            IRNode::Macro(_) | IRNode::RawPassthrough { .. } => {}
             IRNode::Extrude(path) => {
                 extrude_length += path.length();
                 let mut flagged = false;
@@ -1483,7 +1767,10 @@ pub fn verify_program_with_stress(
                         });
                     }
                 }
-                IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {
+                IRNode::Pause(_)
+                | IRNode::ToolChange(_)
+                | IRNode::Macro(_)
+                | IRNode::RawPassthrough { .. } => {
                     if let (Some(&t_start), Some(&dur)) = (
                         kin.node_start_times_s.get(&idx),
                         kin.node_durations_s.get(&idx),

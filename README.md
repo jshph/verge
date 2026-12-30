@@ -16,20 +16,47 @@
 
 ---
 
+## Drop-in OrcaSlicer / PrusaSlicer Post-Processor
+
+Use `pathcraft postprocess` directly inside **OrcaSlicer**, **PrusaSlicer**, or **Bambu Studio** with zero configuration files—it auto-infers your printer profile from slicer headers/environment variables, preserves firmware start/end G-code verbatim, handles both `.gcode` and `.gcode.3mf` archives transparently, and never corrupts your file if `--verify` catches a hard error:
+
+1. Build & install the binary: `cargo install --path .` (or point to `target/release/pathcraft`).
+2. Open **Print Settings → Output options → Post-processing scripts** and paste:
+
+```text
+pathcraft postprocess --verify --scarf
+```
+
+Optional flags you can add to the same line:
+- `--fan-lookahead` — inject backward time-integrated `M106` pre-ramps to compensate blower spin-up inertia
+- `--cooling` — dynamic layer-time cooling throttle & fan boost (with layer-0 fan protection)
+- `--travel-opt` — island reordering and keep-out visibility-graph combing
+- `--machine <a1-mini|p1s|voron|prusa-mk4|path.json>` — override auto-inferred machine profile
+- `--material <pla|petg|abs|tpu>` — override thermal material profile
+- `--report <report.json>` / `--preview <preview.html>` — emit JSON diagnostics and/or a 3D HTML5 preview
+- `-o <out.gcode>` — write to a separate file instead of modifying the slicer's output in-place
+
+---
+
 ## Three On-Ramps
 
-### 1. Millisecond G-Code Sanitizer & Linter (`pathcraft check`)
+### 1. Millisecond G-Code Sanitizer, Linter & 3D Previewer (`check` & `preview`)
 
-Lift raw `M83` (OrcaSlicer / Bambu / PrusaSlicer) or `M82` (Cura / Marlin) G-code into Semantic IR and run the full physical verifier + static G-code hazard auditor in milliseconds:
+Lift raw `M83` (OrcaSlicer / Bambu / PrusaSlicer) or `M82` (Cura / Marlin) G-code—including `.gcode.3mf` archives—into Semantic IR and run the full physical verifier + static G-code hazard auditor in milliseconds:
 
 ```bash
-# Lint slicer G-code against a built-in machine preset (a1-mini, p1s, voron)
-pathcraft check part.gcode --machine p1s
+# Lint slicer G-code or .gcode.3mf (auto-infers printer profile when --machine is omitted)
+pathcraft check part.gcode
+pathcraft check plate.gcode.3mf
 
-# Machine-readable JSON output for CI pipelines or print-farm gates
-pathcraft check part.gcode --machine voron --json
+# Override with a built-in preset (a1-mini, p1s, voron, prusa-mk4) and emit JSON for CI
+pathcraft check part.gcode --machine prusa-mk4 --json
 
-# Export a preset to declarative JSON, customize it, and check against it
+# Generate a zero-dependency, offline 3D HTML5 toolpath & verification viewer
+pathcraft preview part.gcode -o preview.html
+pathcraft preview plate.gcode.3mf -o preview.html
+
+# Export a preset with a material profile to declarative JSON, customize it, and check against it
 pathcraft machine dump p1s --material petg > my_p1s_petg.json
 pathcraft check part.gcode --machine my_p1s_petg.json
 
@@ -37,7 +64,7 @@ pathcraft check part.gcode --machine my_p1s_petg.json
 pathcraft benchmark
 ```
 
-`pathcraft check` exits `0` on pass and `1` on physical/safety errors—catching out-of-bounds moves, bed-exclusion violations (e.g., Bambu filament-cutter corner), cold extrusion, `G28` bed-mesh wipes, modal `G91`/`M82` leaks, retraction feedrate bugs, volumetric flow overruns, and printhead collisions before filament ever hits the build plate.
+`pathcraft check` exits `0` on pass and `1` on physical/safety errors—catching out-of-bounds moves, bed-exclusion violations (e.g., Bambu filament-cutter corner), cold extrusion, `G28` bed-mesh wipes, modal `G91`/`M82` leaks, retraction feedrate bugs, volumetric flow overruns, and printhead collisions before filament ever hits the build plate. `pathcraft preview` renders an interactive dark-mode Z-up Canvas viewer (orbit, pan, zoom, layer/progress scrubber, play/pause, role coloring, and clickable verification error/warning markers) with zero CDN dependencies.
 
 ---
 
@@ -102,10 +129,10 @@ fn main() {
 
     let wall = ExtrudePath::new(
         vec![
-            [100.0, 100.0, 0.2],
-            [140.0, 100.0, 0.2],
-            [140.0, 140.0, 0.2],
-            [100.0, 140.0, 0.2],
+            [-20.0, -20.0, 0.2],
+            [20.0, -20.0, 0.2],
+            [20.0, 20.0, 0.2],
+            [-20.0, 20.0, 0.2],
         ],
         Role::OuterWall,
         recipe,
@@ -161,11 +188,12 @@ fn main() {
 ### Module Map
 
 - `src/ir.rs` — Semantic Toolpath IR, `SegmentValue`, `ProcessRecipe`, `FunctionalContract`, `StressField`, `TargetGeometry`.
-- `src/machine.rs` — `MachineProfile` presets (`a1-mini`, `p1s`, `voron`), `MaterialProfile` (`PLA`, `PETG`, `ABS`, `TPU`), declarative JSON round-trip, 5-axis tilt limits.
+- `src/machine.rs` — `MachineProfile` presets (`a1-mini`, `p1s`, `voron`, `prusa-mk4`), `MaterialProfile` (`PLA`, `PETG`, `ABS`, `TPU`), declarative JSON round-trip, 5-axis tilt limits.
 - `src/compiler.rs` — Deterministic 6-pass IR → G-code compiler with provenance tracking.
 - `src/kinematics.rs` — 7-phase jerk-limited S-curve motion planner & volumetric flow estimator.
 - `src/verifier.rs` — 13-check physical verifier + static raw/compiled G-code hazard auditor.
-- `src/lifter.rs` — Raw `M82`/`M83` G-code → Semantic IR lifter.
+- `src/lifter.rs` — Raw `M82`/`M83` G-code → Semantic IR lifter & automatic machine inference.
+- `src/preview.rs` — Zero-dependency self-contained HTML5 3D Canvas toolpath & verification viewer.
 - `src/geometry.rs` & `src/optimizers.rs` — Split-aware concave polygon offsetting, Nophead polyholes, visibility-graph keep-out routing, Connected Fermat Spiral fill.
 - `src/env.rs` & `src/demos.rs` — Gym environment, defect attribution, and 5 flagship benchmark demos.
 

@@ -84,6 +84,22 @@ impl Default for ExtruderLimits {
     }
 }
 
+fn default_nozzle_temp_c() -> f64 {
+    215.0
+}
+
+fn default_bed_temp_c() -> f64 {
+    60.0
+}
+
+fn default_max_fan_speed_pct() -> f64 {
+    100.0
+}
+
+fn default_layer0_fan_speed_pct() -> f64 {
+    0.0
+}
+
 /// Thermal and polymer-specific material parameters for weld-strength and cooling physics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialProfile {
@@ -92,6 +108,14 @@ pub struct MaterialProfile {
     pub t_slump_c: f64,
     pub tau_cool_s: f64,
     pub t_ambient_c: f64,
+    #[serde(default = "default_nozzle_temp_c")]
+    pub default_nozzle_temp_c: f64,
+    #[serde(default = "default_bed_temp_c")]
+    pub default_bed_temp_c: f64,
+    #[serde(default = "default_max_fan_speed_pct")]
+    pub max_fan_speed_pct: f64,
+    #[serde(default = "default_layer0_fan_speed_pct")]
+    pub layer0_fan_speed_pct: f64,
 }
 
 impl MaterialProfile {
@@ -102,6 +126,10 @@ impl MaterialProfile {
             t_slump_c: 165.0,
             tau_cool_s: 12.0,
             t_ambient_c: 40.0,
+            default_nozzle_temp_c: 215.0,
+            default_bed_temp_c: 60.0,
+            max_fan_speed_pct: 100.0,
+            layer0_fan_speed_pct: 0.0,
         }
     }
 
@@ -112,6 +140,10 @@ impl MaterialProfile {
             t_slump_c: 185.0,
             tau_cool_s: 14.0,
             t_ambient_c: 45.0,
+            default_nozzle_temp_c: 245.0,
+            default_bed_temp_c: 80.0,
+            max_fan_speed_pct: 50.0,
+            layer0_fan_speed_pct: 0.0,
         }
     }
 
@@ -122,6 +154,10 @@ impl MaterialProfile {
             t_slump_c: 200.0,
             tau_cool_s: 18.0,
             t_ambient_c: 60.0,
+            default_nozzle_temp_c: 260.0,
+            default_bed_temp_c: 105.0,
+            max_fan_speed_pct: 30.0,
+            layer0_fan_speed_pct: 0.0,
         }
     }
 
@@ -132,6 +168,10 @@ impl MaterialProfile {
             t_slump_c: 155.0,
             tau_cool_s: 13.0,
             t_ambient_c: 38.0,
+            default_nozzle_temp_c: 225.0,
+            default_bed_temp_c: 50.0,
+            max_fan_speed_pct: 80.0,
+            layer0_fan_speed_pct: 0.0,
         }
     }
 }
@@ -195,6 +235,12 @@ pub struct MachineProfile {
     pub purge_position: [f64; 2],
     #[serde(default)]
     pub extruder: ExtruderLimits,
+
+    // Optional start/end G-code templates (supporting `{nozzle_temp}` and `{bed_temp}` placeholders)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_gcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_gcode: Option<String>,
 }
 
 impl MachineProfile {
@@ -266,6 +312,28 @@ impl MachineProfile {
             park_position: [-75.0, 75.0],
             purge_position: [75.0, 75.0],
             extruder: ExtruderLimits::default(),
+            start_gcode: Some(
+                "; Bambu Lab A1 mini start G-code\n\
+                 M140 S{bed_temp} ; start bed heating\n\
+                 M104 S{nozzle_temp} ; start nozzle heating\n\
+                 G28 ; home all axes\n\
+                 M190 S{bed_temp} ; wait for bed temp\n\
+                 M109 S{nozzle_temp} ; wait for nozzle temp"
+                    .into(),
+            ),
+            end_gcode: Some(
+                "; Bambu Lab A1 mini end G-code\n\
+                 G1 E-2.0 F1800 ; retract filament\n\
+                 G91 ; relative positioning\n\
+                 G1 Z10 F600 ; lift nozzle\n\
+                 G90 ; absolute positioning\n\
+                 G0 X15 Y165 F6000 ; park head and present bed\n\
+                 M106 P1 S0 ; part cooling fan off\n\
+                 M104 S0 ; nozzle heater off\n\
+                 M140 S0 ; bed heater off\n\
+                 M84 ; disable steppers"
+                    .into(),
+            ),
         }
     }
 
@@ -311,6 +379,28 @@ impl MachineProfile {
             park_position: [-110.0, 110.0],
             purge_position: [110.0, 110.0],
             extruder: ExtruderLimits::default(),
+            start_gcode: Some(
+                "; Bambu Lab P1S start G-code\n\
+                 M140 S{bed_temp} ; start bed heating\n\
+                 M104 S{nozzle_temp} ; start nozzle heating\n\
+                 G28 ; home all axes\n\
+                 M190 S{bed_temp} ; wait for bed temp\n\
+                 M109 S{nozzle_temp} ; wait for nozzle temp"
+                    .into(),
+            ),
+            end_gcode: Some(
+                "; Bambu Lab P1S end G-code\n\
+                 G1 E-2.0 F1800 ; retract filament\n\
+                 G91 ; relative positioning\n\
+                 G1 Z10 F600 ; lift nozzle\n\
+                 G90 ; absolute positioning\n\
+                 G0 X18 Y238 F6000 ; park head safely\n\
+                 M106 P1 S0 ; part cooling fan off\n\
+                 M104 S0 ; nozzle heater off\n\
+                 M140 S0 ; bed heater off\n\
+                 M84 ; disable steppers"
+                    .into(),
+            ),
         }
     }
 
@@ -348,6 +438,77 @@ impl MachineProfile {
             park_position: [-130.0, 130.0],
             purge_position: [130.0, 130.0],
             extruder: ExtruderLimits::default(),
+            start_gcode: Some(
+                "; Voron 2.4 Klipper start G-code\n\
+                 PRINT_START EXTRUDER={nozzle_temp} BED={bed_temp}"
+                    .into(),
+            ),
+            end_gcode: Some(
+                "; Voron 2.4 Klipper end G-code\n\
+                 G1 E-2.0 F1800 ; retract filament\n\
+                 G91 ; relative positioning\n\
+                 G1 Z10 F600 ; lift nozzle\n\
+                 G90 ; absolute positioning\n\
+                 G0 X20 Y280 F6000 ; park rear-left\n\
+                 M107 ; part cooling fan off\n\
+                 M104 S0 ; nozzle heater off\n\
+                 M140 S0 ; bed heater off\n\
+                 PRINT_END ; Klipper end macro (preserves flying gantry)"
+                    .into(),
+            ),
+        }
+    }
+
+    pub fn prusa_mk4() -> Self {
+        Self {
+            name: "Prusa MK4 0.4 nozzle".into(),
+            firmware: FirmwareType::Marlin,
+            bed_size: [250.0, 210.0],
+            printable_height: 220.0,
+            origin: [125.0, 105.0],
+            bed_slinger_y: true,
+            nozzle_diameter: 0.4,
+            filament_diameter: 1.75,
+            max_velocity: 400.0,
+            max_z_velocity: 12.0,
+            max_accel: 12000.0,
+            max_jerk: 50_000.0,
+            max_z_accel: 400.0,
+            square_corner_velocity: 8.0,
+            max_volumetric_flow: 24.0,
+            max_retract_speed: 50.0,
+            max_tilt_deg: 0.0,
+            min_layer_time: 6.0,
+            min_print_speed: 10.0,
+            fan_spinup_time: 1.2,
+            material: MaterialProfile::pla(),
+            printhead: PrintheadEnvelope::default(),
+            exclusion_zones: Vec::new(),
+            park_position: [-115.0, 95.0],
+            purge_position: [115.0, 95.0],
+            extruder: ExtruderLimits::default(),
+            start_gcode: Some(
+                "; Prusa MK4 start G-code\n\
+                 M140 S{bed_temp} ; start bed heating\n\
+                 M104 S{nozzle_temp} ; start nozzle heating\n\
+                 G28 ; home all axes\n\
+                 M190 S{bed_temp} ; wait for bed temp\n\
+                 M109 S{nozzle_temp} ; wait for nozzle temp"
+                    .into(),
+            ),
+            end_gcode: Some(
+                "; Prusa MK4 end G-code\n\
+                 G1 E-2.0 F1800 ; retract filament\n\
+                 G91 ; relative positioning\n\
+                 G1 Z10 F600 ; lift nozzle\n\
+                 G90 ; absolute positioning\n\
+                 G0 X10 Y200 F6000 ; present print\n\
+                 M107 ; part cooling fan off\n\
+                 M104 S0 ; nozzle heater off\n\
+                 M140 S0 ; bed heater off\n\
+                 M84 ; disable steppers"
+                    .into(),
+            ),
         }
     }
 }

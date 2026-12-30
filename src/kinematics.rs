@@ -357,7 +357,10 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                     force_break = true;
                 }
             }
-            IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {
+            IRNode::Pause(_)
+            | IRNode::ToolChange(_)
+            | IRNode::Macro(_)
+            | IRNode::RawPassthrough { .. } => {
                 force_break = true;
             }
         }

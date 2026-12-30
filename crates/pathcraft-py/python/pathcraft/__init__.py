@@ -46,6 +46,10 @@ _MATERIALS: dict[str, dict[str, Any]] = {
         "t_slump_c": 165.0,
         "tau_cool_s": 12.0,
         "t_ambient_c": 40.0,
+        "default_nozzle_temp_c": 215.0,
+        "default_bed_temp_c": 60.0,
+        "max_fan_speed_pct": 100.0,
+        "layer0_fan_speed_pct": 0.0,
     },
     "petg": {
         "name": "PETG",
@@ -53,6 +57,10 @@ _MATERIALS: dict[str, dict[str, Any]] = {
         "t_slump_c": 185.0,
         "tau_cool_s": 14.0,
         "t_ambient_c": 45.0,
+        "default_nozzle_temp_c": 245.0,
+        "default_bed_temp_c": 80.0,
+        "max_fan_speed_pct": 50.0,
+        "layer0_fan_speed_pct": 0.0,
     },
     "abs": {
         "name": "ABS",
@@ -60,6 +68,10 @@ _MATERIALS: dict[str, dict[str, Any]] = {
         "t_slump_c": 200.0,
         "tau_cool_s": 18.0,
         "t_ambient_c": 60.0,
+        "default_nozzle_temp_c": 260.0,
+        "default_bed_temp_c": 105.0,
+        "max_fan_speed_pct": 30.0,
+        "layer0_fan_speed_pct": 0.0,
     },
     "tpu": {
         "name": "TPU",
@@ -67,7 +79,18 @@ _MATERIALS: dict[str, dict[str, Any]] = {
         "t_slump_c": 155.0,
         "tau_cool_s": 13.0,
         "t_ambient_c": 38.0,
+        "default_nozzle_temp_c": 225.0,
+        "default_bed_temp_c": 50.0,
+        "max_fan_speed_pct": 80.0,
+        "layer0_fan_speed_pct": 0.0,
     },
+}
+
+_MATERIAL_RECIPE_DEFAULTS: dict[str, dict[str, float]] = {
+    "pla": {"nozzle_temp": 215.0, "bed_temp": 60.0, "fan_speed": 100.0},
+    "petg": {"nozzle_temp": 245.0, "bed_temp": 80.0, "fan_speed": 50.0},
+    "abs": {"nozzle_temp": 260.0, "bed_temp": 105.0, "fan_speed": 30.0},
+    "tpu": {"nozzle_temp": 225.0, "bed_temp": 50.0, "fan_speed": 80.0},
 }
 
 _CONTRACT_ALIASES: dict[str, Any] = {
@@ -227,6 +250,23 @@ class Machine:
         return cls(json.loads(_native.machine_preset_json("voron")))
 
     @classmethod
+    def prusa_mk4(cls) -> Machine:
+        return cls(json.loads(_native.machine_preset_json("prusa-mk4")))
+
+    def default_recipe(self, **overrides: Any) -> Recipe:
+        """Return a ``Recipe`` populated with this machine material's real temps and fan speed."""
+        mat = self._data.get("material", {})
+        mat_key = str(mat.get("name", "pla")).strip().lower()
+        base = _MATERIAL_RECIPE_DEFAULTS.get(mat_key, _MATERIAL_RECIPE_DEFAULTS["pla"])
+        kwargs: dict[str, Any] = {
+            "nozzle_temp": float(mat.get("default_nozzle_temp_c", base["nozzle_temp"])),
+            "bed_temp": float(mat.get("default_bed_temp_c", base["bed_temp"])),
+            "fan_speed": float(mat.get("max_fan_speed_pct", base["fan_speed"])),
+        }
+        kwargs.update(overrides)
+        return Recipe(**kwargs)
+
+    @classmethod
     def from_json(cls, path: str | _FsPath) -> Machine:
         text = _FsPath(path).read_text(encoding="utf-8")
         return cls(json.loads(text))
@@ -335,6 +375,59 @@ class Recipe:
     accel: float | None = None
     pressure_advance: float | None = None
     scarf_seam_length: float = 0.0
+
+    @classmethod
+    def for_material(cls, material: str, **overrides: Any) -> Recipe:
+        """Return a ``Recipe`` with realistic defaults for ``material`` (pla, petg, abs, tpu)."""
+        key = material.strip().lower()
+        if key not in _MATERIAL_RECIPE_DEFAULTS:
+            raise ValueError(
+                f"Unknown material {material!r}; expected one of {sorted(_MATERIAL_RECIPE_DEFAULTS)}"
+            )
+        kwargs: dict[str, Any] = dict(_MATERIAL_RECIPE_DEFAULTS[key])
+        kwargs.update(overrides)
+        return cls(**kwargs)
+
+    @classmethod
+    def _from_dict(cls, data: dict[str, Any]) -> Recipe:
+        def _unpack_seg(val: Any, default: float) -> float | list[float]:
+            if isinstance(val, dict):
+                if "Scalar" in val:
+                    return float(val["Scalar"])
+                if "PerSegment" in val:
+                    return [float(x) for x in val["PerSegment"]]
+            if isinstance(val, (int, float)):
+                return float(val)
+            if isinstance(val, (list, tuple)):
+                return [float(x) for x in val]
+            return default
+
+        return cls(
+            line_width=_unpack_seg(data.get("line_width"), 0.42),
+            layer_height=_unpack_seg(data.get("layer_height"), 0.20),
+            print_speed=_unpack_seg(data.get("print_speed"), 60.0),
+            travel_speed=float(data.get("travel_speed", 180.0)),
+            retract_distance=float(data.get("retract_distance", 0.8)),
+            retract_speed=float(data.get("retract_speed", 35.0)),
+            unretract_speed=float(data.get("unretract_speed", 30.0)),
+            unretract_extra=float(data.get("unretract_extra", 0.0)),
+            min_travel_for_retract=float(data.get("min_travel_for_retract", 1.5)),
+            wipe_distance=float(data.get("wipe_distance", 0.0)),
+            wipe_while_retracting=bool(data.get("wipe_while_retracting", True)),
+            z_hop=float(data.get("z_hop", 0.0)),
+            fan_speed=float(data.get("fan_speed", 100.0)),
+            fan_lead_time=float(data.get("fan_lead_time", 0.0)),
+            nozzle_temp=float(data.get("nozzle_temp", 215.0)),
+            bed_temp=float(data.get("bed_temp", 60.0)),
+            flow_ratio=float(data.get("flow_ratio", 1.0)),
+            accel=None if data.get("accel") is None else float(data["accel"]),
+            pressure_advance=(
+                None
+                if data.get("pressure_advance") is None
+                else float(data["pressure_advance"])
+            ),
+            scarf_seam_length=float(data.get("scarf_seam_length", 0.0)),
+        )
 
     def replace(self, **kwargs: Any) -> Recipe:
         return _dc_replace(self, **kwargs)
@@ -451,6 +544,105 @@ class Path:
             for i in range(max(0, len(self.points) - 1))
         ]
 
+    def subdivide(self, max_seg_len: float) -> Path:
+        """Return a new ``Path`` with any segment longer than ``max_seg_len`` mm subdivided."""
+        if max_seg_len <= 0.0 or len(self.points) < 2:
+            return self._clone()
+
+        n_segs = len(self.points) - 1
+        counts: list[int] = []
+        needs_split = False
+        for i in range(n_segs):
+            d = _dist3(self.points[i], self.points[i + 1])
+            if d > max_seg_len + 1e-9:
+                k = max(2, math.ceil(d / max_seg_len))
+                counts.append(k)
+                needs_split = True
+            else:
+                counts.append(1)
+
+        if not needs_split:
+            return self._clone()
+
+        new_pts: list[list[float]] = [list(self.points[0])]
+        new_normals: list[list[float]] | None = (
+            [list(self.normals[0])] if (self.normals is not None and len(self.normals) == len(self.points)) else None
+        )
+        new_stress: list[list[float]] | None = None
+        if self.stress_direction is not None:
+            if len(self.stress_direction) == len(self.points):
+                new_stress = [list(self.stress_direction[0])]
+            elif len(self.stress_direction) == n_segs:
+                new_stress = []
+
+        for i, k in enumerate(counts):
+            p0 = self.points[i]
+            p1 = self.points[i + 1]
+            for j in range(1, k + 1):
+                t = j / k
+                new_pts.append(
+                    [
+                        p0[0] + t * (p1[0] - p0[0]),
+                        p0[1] + t * (p1[1] - p0[1]),
+                        p0[2] + t * (p1[2] - p0[2]),
+                    ]
+                )
+                if new_normals is not None and self.normals is not None:
+                    n0 = self.normals[i]
+                    n1 = self.normals[i + 1]
+                    nx = n0[0] + t * (n1[0] - n0[0])
+                    ny = n0[1] + t * (n1[1] - n0[1])
+                    nz = n0[2] + t * (n1[2] - n0[2])
+                    nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if nl > 1e-12:
+                        new_normals.append([nx / nl, ny / nl, nz / nl])
+                    else:
+                        new_normals.append(list(n0))
+                if new_stress is not None and self.stress_direction is not None:
+                    if len(self.stress_direction) == len(self.points):
+                        s0 = self.stress_direction[i]
+                        s1 = self.stress_direction[i + 1]
+                        new_stress.append(
+                            [
+                                s0[0] + t * (s1[0] - s0[0]),
+                                s0[1] + t * (s1[1] - s0[1]),
+                                s0[2] + t * (s1[2] - s0[2]),
+                            ]
+                        )
+                    else:
+                        new_stress.append(list(self.stress_direction[i]))
+
+        def _expand_per_seg(val: Any) -> Any:
+            if isinstance(val, (int, float)):
+                return val
+            if hasattr(val, "tolist"):
+                val = val.tolist()
+            if isinstance(val, (list, tuple)):
+                out: list[float] = []
+                for i, k in enumerate(counts):
+                    v = _segment_value_at(val, i)
+                    out.extend([v] * k)
+                return out
+            return val
+
+        new_recipe = self.recipe.replace(
+            line_width=_expand_per_seg(self.recipe.line_width),
+            layer_height=_expand_per_seg(self.recipe.layer_height),
+            print_speed=_expand_per_seg(self.recipe.print_speed),
+        )
+        new_flow_scale = (
+            _expand_per_seg(self.segment_flow_scale)
+            if self.segment_flow_scale is not None
+            else None
+        )
+        return self._clone(
+            points=new_pts,
+            recipe=new_recipe,
+            normals=new_normals if new_normals is not None else self.normals,
+            stress_direction=new_stress if new_stress is not None else self.stress_direction,
+            segment_flow_scale=new_flow_scale,
+        )
+
     def deform_z(self, fn: Callable[[float, float, float], float]) -> Path:
         """Return a new ``Path`` with each vertex Z replaced by ``fn(x, y, z)``."""
         new_pts = [[p[0], p[1], float(fn(p[0], p[1], p[2]))] for p in self.points]
@@ -470,6 +662,24 @@ class Path:
         """Return a new ``Path`` with per-segment ``print_speed`` set via ``fn(x, y, z)``."""
         speeds = [float(fn(x, y, z)) for (x, y, z) in self._segment_midpoints()]
         return self._clone(recipe=self.recipe.replace(print_speed=speeds))
+
+    @classmethod
+    def _from_ir_dict(cls, data: dict[str, Any]) -> Path:
+        prov = data.get("provenance") or {}
+        return cls(
+            points=data.get("points", []),
+            role=str(data.get("role", "outer_wall")),
+            recipe=Recipe._from_dict(data.get("recipe") or {}),
+            feature_id=str(prov.get("feature_id", "default")),
+            layer=prov.get("layer_index"),
+            closed=bool(data.get("closed", False)),
+            contracts=data.get("contracts") or [],
+            normals=data.get("tool_normals"),
+            stress_direction=data.get("stress_direction"),
+            segment_flow_scale=data.get("segment_flow_scale"),
+            source_tag=str(prov.get("source_tag", "")),
+            notes=str(prov.get("notes", "")),
+        )
 
     def to_ir_node(self) -> dict[str, Any]:
         return {
@@ -791,9 +1001,18 @@ def _stress_to_json(stress_field: dict[str, Any] | None) -> str | None:
 class Compiled:
     """Result of compiling a ``Program`` into modal-safe G-code."""
 
-    def __init__(self, data: dict[str, Any], raw_json: str) -> None:
+    def __init__(
+        self,
+        data: dict[str, Any],
+        raw_json: str,
+        *,
+        program: Program | None = None,
+        report: Report | None = None,
+    ) -> None:
         self._data = data
         self._raw_json = raw_json
+        self._program = program
+        self._report = report
 
     @property
     def gcode(self) -> str:
@@ -825,6 +1044,38 @@ class Compiled:
         p = _FsPath(path)
         p.write_text(self.gcode, encoding="utf-8")
         return p
+
+    def preview(
+        self,
+        path: str | _FsPath | None = None,
+        title: str | None = None,
+        report: Report | None = None,
+    ) -> str:
+        """Render a self-contained HTML5 3D preview and optionally write it to ``path``."""
+        if self._program is not None:
+            prog_dict = self._program.to_dict()
+            if self.resolved_nodes:
+                prog_dict["nodes"] = self.resolved_nodes
+            default_title = f"PathCraft Preview — {self._program.machine.name}"
+        else:
+            prog_dict = {
+                "nodes": self.resolved_nodes,
+                "machine": Machine.a1_mini().to_dict(),
+                "keepout_zones": [],
+                "metadata": {},
+            }
+            default_title = "PathCraft 3D Preview"
+
+        rep = report if report is not None else self._report
+        report_json = None if rep is None else json.dumps(rep.to_dict())
+        html = _native.render_preview_html(
+            json.dumps(prog_dict),
+            report_json,
+            title if title is not None else default_title,
+        )
+        if path is not None:
+            _FsPath(path).write_text(html, encoding="utf-8")
+        return html
 
     def __repr__(self) -> str:
         return (
@@ -933,6 +1184,8 @@ class Program:
         machine: Machine | None = None,
         keepouts: Iterable[KeepOut | dict[str, Any]] | None = None,
         metadata: dict[str, str] | None = None,
+        preamble_raw: str | None = None,
+        epilogue_raw: str | None = None,
     ) -> None:
         self.nodes: list[Any] = list(nodes)
         self.machine: Machine = machine if machine is not None else Machine.a1_mini()
@@ -940,13 +1193,145 @@ class Program:
             list(keepouts) if keepouts is not None else []
         )
         self.metadata: dict[str, str] = dict(metadata) if metadata is not None else {}
+        self.preamble_raw: str | None = preamble_raw
+        self.epilogue_raw: str | None = epilogue_raw
+        self.inferred_notes: list[str] = []
+
+    @classmethod
+    def _from_dict(cls, data: dict[str, Any]) -> Program:
+        nodes: list[Any] = []
+        for raw in data.get("nodes", []):
+            if not isinstance(raw, dict):
+                nodes.append(raw)
+                continue
+            if "Extrude" in raw:
+                nodes.append(Path._from_ir_dict(raw["Extrude"]))
+            elif "Pause" in raw:
+                p = raw["Pause"]
+                prov = p.get("provenance") or {}
+                xy = p.get("park_xy", [-75.0, 75.0])
+                nodes.append(
+                    Pause(
+                        reason=str(p.get("reason", "")),
+                        park_xy=(float(xy[0]), float(xy[1])),
+                        park_z_lift=float(p.get("park_z_lift", 15.0)),
+                        message=str(p.get("message", "Resume")),
+                        feature_id=str(prov.get("feature_id", "pause")),
+                        layer=prov.get("layer_index"),
+                    )
+                )
+            elif "ToolChange" in raw:
+                tc = raw["ToolChange"]
+                prov = tc.get("provenance") or {}
+                nodes.append(
+                    ToolChange(
+                        tool_index=int(tc.get("tool_index", 0)),
+                        purge_length_mm=float(tc.get("purge_length_mm", 15.0)),
+                        new_nozzle_temp=(
+                            None
+                            if tc.get("new_nozzle_temp") is None
+                            else float(tc["new_nozzle_temp"])
+                        ),
+                        feature_id=str(prov.get("feature_id", "tool_change")),
+                        layer=prov.get("layer_index"),
+                    )
+                )
+            elif "Macro" in raw:
+                m = raw["Macro"]
+                prov = m.get("provenance") or {}
+                nodes.append(
+                    Macro(
+                        gcode=str(m.get("gcode", "")),
+                        comment=str(m.get("comment", "")),
+                        feature_id=str(prov.get("feature_id", "macro")),
+                        layer=prov.get("layer_index"),
+                    )
+                )
+            else:
+                # Travel and RawPassthrough nodes round-trip cleanly as raw IR dicts
+                nodes.append(copy.deepcopy(raw))
+
+        keepouts = [
+            KeepOut(
+                name=str(k.get("name", "")),
+                polygon_xy=k.get("polygon_xy", []),
+                z_min=float(k.get("z_min", 0.0)),
+                z_max=float(k.get("z_max", 100.0)),
+            )
+            for k in data.get("keepout_zones", [])
+        ]
+        machine = (
+            Machine(data["machine"])
+            if isinstance(data.get("machine"), dict)
+            else Machine.a1_mini()
+        )
+        return cls(
+            nodes=nodes,
+            machine=machine,
+            keepouts=keepouts,
+            metadata={str(k): str(v) for k, v in (data.get("metadata") or {}).items()},
+            preamble_raw=data.get("preamble_raw"),
+            epilogue_raw=data.get("epilogue_raw"),
+        )
+
+    @classmethod
+    def from_gcode(
+        cls, gcode: str, machine: Machine | None = None
+    ) -> Program:
+        """Lift OrcaSlicer/Bambu/Prusa/Klipper G-code into a semantic ``Program``.
+
+        When ``machine`` is omitted, the machine profile is auto-inferred from G-code
+        comments/metadata. Preserves ``preamble_raw``, ``epilogue_raw``, and any
+        ``RawPassthrough`` nodes.
+        """
+        machine_json = None if machine is None else machine.to_json()
+        prog_json, _inferred_machine_json, notes = _native.lift_gcode_json(
+            str(gcode), machine_json
+        )
+        prog = cls._from_dict(json.loads(prog_json))
+        prog.inferred_notes = list(notes)
+        return prog
+
+    def splice_z(
+        self, z_min: float, z_max: float, replacement: Program
+    ) -> Program:
+        """Surgically replace the Z band ``[z_min, z_max]`` with ``replacement``'s nodes.
+
+        Preserves ``preamble_raw``, ``epilogue_raw``, machine profile, and all layers
+        outside ``[z_min, z_max]``.
+        """
+        spliced_json = _native.splice_region_json(
+            self.to_json(), float(z_min), float(z_max), replacement.to_json()
+        )
+        return Program._from_dict(json.loads(spliced_json))
+
+    def preview(
+        self,
+        path: str | _FsPath | None = None,
+        report: Report | None = None,
+        title: str | None = None,
+    ) -> str:
+        """Render a self-contained HTML5 3D preview and optionally write it to ``path``."""
+        report_json = None if report is None else json.dumps(report.to_dict())
+        preview_title = (
+            title if title is not None else f"PathCraft Preview — {self.machine.name}"
+        )
+        html = _native.render_preview_html(self.to_json(), report_json, preview_title)
+        if path is not None:
+            _FsPath(path).write_text(html, encoding="utf-8")
+        return html
 
     def deform_z(
         self,
         fn: Callable[[float, float, float], float],
         auto_layer_height: bool = True,
+        max_seg_len: float | None = 1.0,
     ) -> Program:
         """Deform Z across all ``Path``s via ``fn(x, y, z) -> new_z``.
+
+        Before evaluating ``fn``, if ``max_seg_len`` is set (> 0), any segment longer
+        than ``max_seg_len`` mm is subdivided so straight edges smoothly follow
+        non-planar surfaces instead of remaining straight chords.
 
         When ``auto_layer_height=True`` (the default), per-segment ``layer_height`` is
         automatically recomputed from the vertical spacing to the previous layer
@@ -963,17 +1348,22 @@ class Program:
                 new_nodes.append(copy.deepcopy(node))
                 continue
 
-            deformed = node.deform_z(fn)
-            if auto_layer_height and len(node.points) >= 2:
-                n_segs = len(node.points) - 1
+            work_node = (
+                node.subdivide(float(max_seg_len))
+                if (max_seg_len is not None and max_seg_len > 0.0)
+                else node
+            )
+            deformed = work_node.deform_z(fn)
+            if auto_layer_height and len(work_node.points) >= 2:
+                n_segs = len(work_node.points) - 1
                 new_lhs: list[float] = []
                 for i in range(n_segs):
-                    p0 = node.points[i]
-                    p1 = node.points[i + 1]
+                    p0 = work_node.points[i]
+                    p1 = work_node.points[i + 1]
                     mx = 0.5 * (p0[0] + p1[0])
                     my = 0.5 * (p0[1] + p1[1])
                     mz_orig = 0.5 * (p0[2] + p1[2])
-                    orig_lh = _segment_value_at(node.recipe.layer_height, i)
+                    orig_lh = _segment_value_at(work_node.recipe.layer_height, i)
                     z_top = float(fn(mx, my, mz_orig))
                     z_prev_orig = mz_orig - orig_lh
                     z_bot = 0.0 if z_prev_orig <= 1e-9 else float(fn(mx, my, z_prev_orig))
@@ -989,6 +1379,8 @@ class Program:
             machine=Machine(self.machine.to_dict()),
             keepouts=copy.deepcopy(self.keepouts),
             metadata=dict(self.metadata),
+            preamble_raw=self.preamble_raw,
+            epilogue_raw=self.epilogue_raw,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1005,12 +1397,17 @@ class Program:
             k.to_dict() if isinstance(k, KeepOut) else copy.deepcopy(k)
             for k in self.keepouts
         ]
-        return {
+        out: dict[str, Any] = {
             "nodes": ir_nodes,
             "machine": self.machine.to_dict(),
             "keepout_zones": keepout_dicts,
             "metadata": dict(self.metadata),
         }
+        if self.preamble_raw is not None:
+            out["preamble_raw"] = self.preamble_raw
+        if self.epilogue_raw is not None:
+            out["epilogue_raw"] = self.epilogue_raw
+        return out
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.to_dict(), indent=indent)
@@ -1018,7 +1415,7 @@ class Program:
     def compile(self, **options: Any) -> Compiled:
         opts_json = _build_compile_options_json(options)
         raw = _native.compile_program_json(self.to_json(), opts_json)
-        return Compiled(json.loads(raw), raw)
+        return Compiled(json.loads(raw), raw, program=self)
 
     def verify(
         self,
@@ -1118,11 +1515,17 @@ class Env:
         )
         data = json.loads(raw)
         compiled_dict = data["compiled"]
+        rep = Report(data["report"])
         return StepResult(
             reward=float(data["reward"]),
             breakdown={str(k): float(v) for k, v in data["breakdown"].items()},
-            report=Report(data["report"]),
-            compiled=Compiled(compiled_dict, json.dumps(compiled_dict)),
+            report=rep,
+            compiled=Compiled(
+                compiled_dict,
+                json.dumps(compiled_dict),
+                program=program,
+                report=rep,
+            ),
         )
 
     def attribute_defect(

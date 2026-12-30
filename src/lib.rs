@@ -9,4 +9,5 @@ pub mod kinematics;
 pub mod lifter;
 pub mod machine;
 pub mod optimizers;
+pub mod preview;
 pub mod verifier;
