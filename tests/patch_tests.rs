@@ -452,3 +452,182 @@ fn test_cli_verge_patch_end_to_end() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_zero_match_selector_empty_actions_and_no_inplace_overwrite() {
+    let machine = MachineProfile::bambu_a1_mini();
+    let prog = build_two_tower_program(machine);
+
+    let selector = RegionSelector::AtPoint {
+        xyz: [500.0, 500.0, 500.0],
+        radius_mm: 5.0,
+    };
+    let spec = PatchSpec::for_defect(DefectKind::Overhang);
+    let (_patched, report) = patch_program(&prog, &selector, &spec);
+    assert_eq!(report.matched_nodes, 0);
+    assert!(
+        report.actions_applied.is_empty(),
+        "0-match patch must not report actions_applied: {:?}",
+        report.actions_applied
+    );
+
+    // CLI in-place 0-match must leave input bytes completely untouched.
+    let bin = env!("CARGO_BIN_EXE_verge");
+    let compiled = compile_program(&prog, &recommended_compile_options(&PatchSpec::default()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "verge_patch_zero_match_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let in_gcode = tmp_dir.join("untouched.gcode");
+    let original_bytes = format!("{}\n; sentinel-original-file\n", compiled.gcode);
+    fs::write(&in_gcode, &original_bytes).expect("write temp input");
+
+    let out = Command::new(bin)
+        .args([
+            "patch",
+            in_gcode.to_str().unwrap(),
+            "--machine",
+            "a1-mini",
+            "--z-band",
+            "90.0..100.0",
+            "--fix",
+            "overhang",
+            "--json",
+        ])
+        .output()
+        .expect("run verge patch 0-match in-place");
+    assert!(
+        out.status.success(),
+        "0-match in-place should exit 0: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("matched 0 nodes; input left unmodified"),
+        "expected 0-match warning on stderr, got: {stderr}"
+    );
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must still be valid JSON");
+    assert_eq!(json_val["plates"][0]["patch_report"]["matched_nodes"], 0);
+    assert_eq!(
+        fs::read_to_string(&in_gcode).expect("read back input"),
+        original_bytes,
+        "input file must not be overwritten in-place when 0 nodes matched"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_nan_and_negative_radius_selectors_match_nothing() {
+    let machine = MachineProfile::bambu_a1_mini();
+    let prog = build_two_tower_program(machine);
+    let spec = PatchSpec::for_defect(DefectKind::Overhang);
+
+    let bad_selectors = vec![
+        RegionSelector::AtPoint {
+            xyz: [-30.0, 0.0, 0.6],
+            radius_mm: -5.0,
+        },
+        RegionSelector::AtPoint {
+            xyz: [f64::NAN, 0.0, 0.6],
+            radius_mm: 20.0,
+        },
+        RegionSelector::AtPoint {
+            xyz: [-30.0, 0.0, 0.6],
+            radius_mm: f64::NAN,
+        },
+        RegionSelector::ZBand {
+            z_min: f64::NAN,
+            z_max: 2.0,
+        },
+        RegionSelector::Box3D {
+            min: [-50.0, -50.0, f64::NAN],
+            max: [50.0, 50.0, 50.0],
+        },
+    ];
+
+    for sel in &bad_selectors {
+        let (_patched, report) = patch_program(&prog, sel, &spec);
+        assert_eq!(report.matched_nodes, 0, "selector {:?} must match 0 nodes", sel);
+        assert!(report.actions_applied.is_empty());
+    }
+}
+
+#[test]
+fn test_layer_zero_fan_always_clamped_even_with_explicit_fan_override() {
+    let machine = MachineProfile::bambu_a1_mini();
+    assert_eq!(machine.material.layer0_fan_speed_pct, 0.0);
+    let prog = build_two_tower_program(machine);
+
+    let selector = RegionSelector::ZBand {
+        z_min: 0.0,
+        z_max: 1.5,
+    };
+    let spec = PatchSpec::default().with_fan_speed(100.0);
+
+    let (patched, report) = patch_program(&prog, &selector, &spec);
+    assert!(report.matched_extrude_nodes > 0);
+
+    let mut checked_l0 = false;
+    let mut checked_upper = false;
+    for node in &patched.nodes {
+        if let IRNode::Extrude(p) = node {
+            if p.provenance.layer_index == Some(0) {
+                checked_l0 = true;
+                assert_eq!(
+                    p.recipe.fan_speed, 0.0,
+                    "layer 0 fan must stay clamped to layer0_fan_speed_pct even with explicit --fan 100"
+                );
+            } else {
+                checked_upper = true;
+                assert!((p.recipe.fan_speed - 100.0).abs() < 1e-6);
+            }
+        }
+    }
+    assert!(checked_l0 && checked_upper);
+}
+
+#[test]
+fn test_box3d_matches_traversing_segment_with_endpoints_outside() {
+    let machine = MachineProfile::bambu_a1_mini();
+    let mut recipe = ProcessRecipe::for_material(&machine.material);
+    recipe.print_speed = SegmentValue::Scalar(100.0);
+
+    // Single straight segment from x=-20 to x=+20 at y=0, z=0.6.
+    // Both endpoints are outside the box [-5..5, -5..5, 0.4..0.8], but the segment traverses it.
+    let seg_node = IRNode::Extrude(ExtrudePath::new(
+        vec![[-20.0, 0.0, 0.6], [20.0, 0.0, 0.6]],
+        Role::OuterWall,
+        recipe.clone(),
+        Provenance::new("traversing_seg", Some(2)),
+        false,
+    ));
+    // Parallel segment at y=30 that misses the box completely.
+    let miss_node = IRNode::Extrude(ExtrudePath::new(
+        vec![[-20.0, 30.0, 0.6], [20.0, 30.0, 0.6]],
+        Role::OuterWall,
+        recipe,
+        Provenance::new("missed_seg", Some(2)),
+        false,
+    ));
+
+    let prog = Program::new(vec![seg_node, miss_node], machine);
+    let selector = RegionSelector::Box3D {
+        min: [-5.0, -5.0, 0.4],
+        max: [5.0, 5.0, 0.8],
+    };
+    let spec = PatchSpec::default().with_speed_scale(0.5);
+
+    let (patched, report) = patch_program(&prog, &selector, &spec);
+    assert_eq!(report.matched_extrude_nodes, 1);
+    assert_eq!(report.matched_features, vec!["traversing_seg".to_string()]);
+
+    if let IRNode::Extrude(p) = &patched.nodes[0] {
+        assert!((p.recipe.print_speed.mean() - 50.0).abs() < 1e-6);
+    }
+    if let IRNode::Extrude(p) = &patched.nodes[1] {
+        assert!((p.recipe.print_speed.mean() - 100.0).abs() < 1e-6);
+    }
+}

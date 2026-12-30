@@ -212,13 +212,42 @@ pub fn point_to_segment_dist3(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     dist3(p, proj)
 }
 
+fn segment_intersects_aabb(a: Vec3, b: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let mut t_min = 0.0_f64;
+    let mut t_max = 1.0_f64;
+    for axis in 0..3 {
+        let d = b[axis] - a[axis];
+        if d.abs() <= 1e-12 {
+            if a[axis] < lo[axis] || a[axis] > hi[axis] {
+                return false;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t0 = (lo[axis] - a[axis]) * inv_d;
+            let mut t1 = (hi[axis] - a[axis]) * inv_d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_min > t_max {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn polyline_matches_selector(points: &[Vec3], selector: &RegionSelector) -> bool {
     if points.is_empty() {
         return false;
     }
     match selector {
         RegionSelector::AtPoint { xyz, radius_mm } => {
-            let r = radius_mm.max(0.0);
+            if !xyz.iter().all(|v| v.is_finite()) || !radius_mm.is_finite() || *radius_mm < 0.0 {
+                return false;
+            }
+            let r = *radius_mm;
             if points.len() == 1 {
                 return dist3(*xyz, points[0]) <= r + 1e-9;
             }
@@ -227,6 +256,9 @@ fn polyline_matches_selector(points: &[Vec3], selector: &RegionSelector) -> bool
                 .any(|w| point_to_segment_dist3(*xyz, w[0], w[1]) <= r + 1e-9)
         }
         RegionSelector::ZBand { z_min, z_max } => {
+            if !z_min.is_finite() || !z_max.is_finite() {
+                return false;
+            }
             let lo = z_min.min(*z_max) - 1e-6;
             let hi = z_min.max(*z_max) + 1e-6;
             if points.iter().any(|p| p[2] >= lo && p[2] <= hi) {
@@ -239,6 +271,9 @@ fn polyline_matches_selector(points: &[Vec3], selector: &RegionSelector) -> bool
             })
         }
         RegionSelector::Box3D { min, max } => {
+            if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+                return false;
+            }
             let lo = [
                 min[0].min(max[0]) - 1e-6,
                 min[1].min(max[1]) - 1e-6,
@@ -249,14 +284,19 @@ fn polyline_matches_selector(points: &[Vec3], selector: &RegionSelector) -> bool
                 min[1].max(max[1]) + 1e-6,
                 min[2].max(max[2]) + 1e-6,
             ];
-            points.iter().any(|p| {
+            if points.iter().any(|p| {
                 p[0] >= lo[0]
                     && p[0] <= hi[0]
                     && p[1] >= lo[1]
                     && p[1] <= hi[1]
                     && p[2] >= lo[2]
                     && p[2] <= hi[2]
-            })
+            }) {
+                return true;
+            }
+            points
+                .windows(2)
+                .any(|w| segment_intersects_aabb(w[0], w[1], lo, hi))
         }
         RegionSelector::FeatureId(_) | RegionSelector::Role(_) => false,
     }
@@ -286,7 +326,6 @@ fn node_matches_selector(node: &IRNode, selector: &RegionSelector) -> bool {
 struct ResolvedPatch {
     speed_scale: Option<f64>,
     fan_speed: Option<f64>,
-    fan_explicit: bool,
     fan_lead_time: Option<f64>,
     flow_scale: Option<f64>,
     wipe_distance: Option<f64>,
@@ -301,6 +340,9 @@ struct ResolvedPatch {
 fn resolve_patch(spec: &PatchSpec, machine: &MachineProfile) -> ResolvedPatch {
     let mut r = ResolvedPatch::default();
     let max_fan = machine.material.max_fan_speed_pct.clamp(0.0, 100.0);
+    let max_accel = machine.max_accel.max(1.0);
+    let min_accel = 100.0_f64.min(max_accel);
+    let max_retract = machine.extruder.max_retract_distance.max(0.0);
 
     if let Some(fix) = spec.fix {
         match fix {
@@ -313,7 +355,7 @@ fn resolve_patch(spec: &PatchSpec, machine: &MachineProfile) -> ResolvedPatch {
                 r.wipe_distance = Some(2.0);
                 r.z_hop = Some(0.4);
                 r.nozzle_temp_delta = Some(-5.0);
-                r.min_retract_distance = Some(0.8_f64.min(machine.extruder.max_retract_distance));
+                r.min_retract_distance = Some(0.8_f64.min(max_retract));
                 r.patch_adjacent_travels = true;
             }
             DefectKind::Seam => {
@@ -329,9 +371,9 @@ fn resolve_patch(spec: &PatchSpec, machine: &MachineProfile) -> ResolvedPatch {
             }
             DefectKind::Ringing => {
                 r.speed_scale = Some(0.6);
-                let target_accel = (machine.max_accel * 0.3)
-                    .clamp(500.0, 2500.0)
-                    .min(machine.max_accel);
+                let target_accel = (max_accel * 0.3)
+                    .clamp(min_accel, 2500.0_f64.max(min_accel))
+                    .min(max_accel);
                 r.accel = Some(target_accel);
             }
             DefectKind::WeakLayer => {
@@ -358,7 +400,6 @@ fn resolve_patch(spec: &PatchSpec, machine: &MachineProfile) -> ResolvedPatch {
     if let Some(v) = spec.fan_speed {
         if v.is_finite() {
             r.fan_speed = Some(v.clamp(0.0, max_fan));
-            r.fan_explicit = true;
         }
     }
     if let Some(v) = spec.fan_lead_time {
@@ -396,7 +437,7 @@ fn resolve_patch(spec: &PatchSpec, machine: &MachineProfile) -> ResolvedPatch {
     }
     if let Some(v) = spec.accel {
         if v.is_finite() && v > 0.0 {
-            r.accel = Some(v.clamp(100.0, machine.max_accel));
+            r.accel = Some(v.clamp(min_accel, max_accel));
         }
     }
     if let Some(v) = spec.nozzle_temp_delta {
@@ -622,10 +663,12 @@ pub fn patch_program(
                     }
 
                     if let Some(fan) = resolved.fan_speed {
-                        let target_fan = if !resolved.fan_explicit && is_layer_zero(path) {
-                            fan.min(machine.material.layer0_fan_speed_pct)
+                        let max_fan = machine.material.max_fan_speed_pct.clamp(0.0, 100.0);
+                        let target_fan = if is_layer_zero(path) {
+                            let l0_max = machine.material.layer0_fan_speed_pct.clamp(0.0, max_fan);
+                            fan.clamp(0.0, l0_max)
                         } else {
-                            fan.clamp(0.0, machine.material.max_fan_speed_pct.clamp(0.0, 100.0))
+                            fan.clamp(0.0, max_fan)
                         };
                         path.recipe.fan_speed = target_fan;
                         did_fan = true;
@@ -663,15 +706,23 @@ pub fn patch_program(
                     }
 
                     if let Some(accel) = resolved.accel {
-                        path.recipe.accel = Some(accel.clamp(100.0, machine.max_accel));
+                        let max_a = machine.max_accel.max(1.0);
+                        let min_a = 100.0_f64.min(max_a);
+                        path.recipe.accel = Some(accel.clamp(min_a, max_a));
                         did_accel = true;
                     }
 
                     if let Some(delta_c) = resolved.nozzle_temp_delta {
-                        path.recipe.nozzle_temp = (path.recipe.nozzle_temp + delta_c).clamp(
-                            machine.extruder.min_nozzle_temp,
-                            machine.extruder.max_nozzle_temp,
-                        );
+                        let t_lo = machine
+                            .extruder
+                            .min_nozzle_temp
+                            .min(machine.extruder.max_nozzle_temp);
+                        let t_hi = machine
+                            .extruder
+                            .min_nozzle_temp
+                            .max(machine.extruder.max_nozzle_temp);
+                        path.recipe.nozzle_temp =
+                            (path.recipe.nozzle_temp + delta_c).clamp(t_lo, t_hi);
                         did_temp = true;
                     }
 
@@ -723,9 +774,12 @@ pub fn patch_program(
         }
     }
 
+    let matched_nodes = matched_extrude_nodes + matched_travel_nodes;
     let mut actions_applied = Vec::new();
-    if let Some(fix) = spec.fix {
-        actions_applied.push(format!("fix={}", fix));
+    if matched_nodes > 0 {
+        if let Some(fix) = spec.fix {
+            actions_applied.push(format!("fix={}", fix));
+        }
     }
     if did_speed {
         if let Some(scale) = resolved.speed_scale {
@@ -779,7 +833,7 @@ pub fn patch_program(
     }
 
     let report = PatchReport {
-        matched_nodes: matched_extrude_nodes + matched_travel_nodes,
+        matched_nodes,
         matched_extrude_nodes,
         matched_travel_nodes,
         matched_features: matched_features_set.into_iter().collect(),
@@ -801,6 +855,7 @@ pub fn recommended_compile_options(spec: &PatchSpec) -> CompileOptions {
     let enable_wipe = matches!(spec.fix, Some(DefectKind::Stringing | DefectKind::Seam))
         || spec.wipe_distance.map_or(false, |v| v > 0.0);
 
+    #[allow(clippy::needless_update)]
     CompileOptions {
         enable_island_ordering: false,
         enable_cooling_pass: false,
@@ -809,5 +864,6 @@ pub fn recommended_compile_options(spec: &PatchSpec) -> CompileOptions {
         enable_wipe,
         enable_scarf_seam,
         enable_safc: false,
+        ..CompileOptions::default()
     }
 }

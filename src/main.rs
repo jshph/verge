@@ -857,6 +857,7 @@ fn cmd_patch(args: &[String]) -> ExitCode {
         RegionSelector::FeatureId(feature_id.unwrap())
     };
 
+    let is_in_place = output_path.is_none();
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
 
     let (is_3mf, plates) = match read_input_plates(&in_path) {
@@ -1010,6 +1011,16 @@ fn cmd_patch(args: &[String]) -> ExitCode {
     if opt_verify && !all_ok {
         eprintln!("Error: verification failed; '{out_path}' was NOT modified.");
         return ExitCode::from(1);
+    }
+
+    let total_matched: usize = json_report
+        .plates
+        .iter()
+        .map(|p| p.patch_report.matched_nodes)
+        .sum();
+    if total_matched == 0 && is_in_place {
+        eprintln!("[verge] Warning: selector matched 0 nodes; input left unmodified");
+        return ExitCode::SUCCESS;
     }
 
     if is_3mf {
