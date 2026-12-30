@@ -98,7 +98,7 @@ Runnable examples:
 ### Cargo Features
 
 - `preview` *(default)* — Offline self-contained HTML5 3D Canvas viewer (`verge::preview`).
-- `gym` — Optional RL / hillclimbing `ToolpathEnv` with 3D defect attribution (`verge::env`, `verge::demos`).
+- `gym` — Optional RL / hillclimbing `ToolpathEnv` with 3D defect attribution (`verge::env`).
 - `full` — Enables both `preview` and `gym`.
 
 ```toml
@@ -106,6 +106,15 @@ Runnable examples:
 verge = { path = "." }                                # default = ["preview"]
 # verge = { path = ".", default-features = false }    # core 7 modules only
 # verge = { path = ".", features = ["full"] }         # core + preview + gym
+```
+
+### Coding Agent Skill
+
+`verge` ships a lightweight [Agent Skill](skills/verge/SKILL.md) (plus a lazy-loaded [Python API & error-fix reference](skills/verge/references/python-api.md)) so coding agents (bb, Claude Code, Codex, Cursor, Antigravity) can lint, post-process, hybrid-splice, and self-repair toolpaths in a closed verification loop:
+
+```bash
+# Install into bb (or copy skills/verge/ into your agent's skills directory)
+cp -r skills/verge ~/.bb/skills/verge
 ```
 
 ### Further Reading
