@@ -1,4 +1,4 @@
-"""PathCraft — Semantic Toolpath IR, Compiler, Physical Verifier, and RL Env for 3D Printing.
+"""PathCraft — Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer.
 
 Dead-simple, zero-ceremony Python API backed by the native Rust ``pathcraft`` engine.
 Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
@@ -7,8 +7,10 @@ Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
 from __future__ import annotations
 
 import copy
+import html as _html
 import json
 import math
+import zipfile
 from dataclasses import dataclass, replace as _dc_replace
 from pathlib import Path as _FsPath
 from typing import Any, Callable, Iterable, Sequence
@@ -211,6 +213,15 @@ def _normalize_contract(c: Any) -> Any:
             return copy.deepcopy(_CONTRACT_ALIASES[key])
         return c
     raise TypeError(f"Unsupported FunctionalContract value: {c!r}")
+
+
+def _iframe_preview_html(html_doc: str, height: int = 560) -> str:
+    escaped = _html.escape(html_doc, quote=True)
+    return (
+        f'<iframe srcdoc="{escaped}" '
+        f'style="width:100%;height:{height}px;border:1px solid #2b2f3a;border-radius:8px;" '
+        f'sandbox="allow-scripts"></iframe>'
+    )
 
 
 def _build_compile_options_json(options: dict[str, Any]) -> str | None:
@@ -1077,6 +1088,10 @@ class Compiled:
             _FsPath(path).write_text(html, encoding="utf-8")
         return html
 
+    def _repr_html_(self) -> str:
+        """Render an embedded 3D preview iframe in Jupyter / Colab notebooks."""
+        return _iframe_preview_html(self.preview())
+
     def __repr__(self) -> str:
         return (
             f"Compiled(lines={len(self.lines)}, "
@@ -1292,16 +1307,107 @@ class Program:
         prog.inferred_notes = list(notes)
         return prog
 
-    def splice_z(
-        self, z_min: float, z_max: float, replacement: Program
+    @classmethod
+    def load(
+        cls, path: str | _FsPath, machine: Machine | None = None
     ) -> Program:
-        """Surgically replace the Z band ``[z_min, z_max]`` with ``replacement``'s nodes.
+        """Load a ``.gcode`` or ``.gcode.3mf`` file into a semantic ``Program``.
 
+        For ``.gcode.3mf`` archives, extracts ``Metadata/plate_1.gcode`` (or the first
+        ``Metadata/plate_*.gcode`` entry) using Python's stdlib ``zipfile`` module.
+        """
+        p = _FsPath(path)
+        if p.suffix.lower() == ".3mf":
+            with zipfile.ZipFile(p, "r") as zf:
+                names = zf.namelist()
+                if "Metadata/plate_1.gcode" in names:
+                    member = "Metadata/plate_1.gcode"
+                else:
+                    plate_candidates = sorted(
+                        n
+                        for n in names
+                        if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                    )
+                    if not plate_candidates:
+                        raise ValueError(
+                            f"No Metadata/plate_*.gcode entry found in 3MF archive: {p}"
+                        )
+                    member = plate_candidates[0]
+                gcode = zf.read(member).decode("utf-8", errors="replace")
+        else:
+            gcode = p.read_text(encoding="utf-8")
+        return cls.from_gcode(gcode, machine=machine)
+
+    @property
+    def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """Axis-aligned 3D bounding box ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""
+        min_x = math.inf
+        min_y = math.inf
+        min_z = math.inf
+        max_x = -math.inf
+        max_y = -math.inf
+        max_z = -math.inf
+        found = False
+
+        for node in self.nodes:
+            pts: list[Any] | None = None
+            if isinstance(node, Path):
+                pts = node.points
+            elif isinstance(node, dict) and "Extrude" in node:
+                pts = node["Extrude"].get("points", [])
+            if not pts:
+                continue
+            for pt in pts:
+                x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+                if x < min_x:
+                    min_x = x
+                if y < min_y:
+                    min_y = y
+                if z < min_z:
+                    min_z = z
+                if x > max_x:
+                    max_x = x
+                if y > max_y:
+                    max_y = y
+                if z > max_z:
+                    max_z = z
+                found = True
+
+        if not found:
+            return ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        return ((min_x, min_y, min_z), (max_x, max_y, max_z))
+
+    @property
+    def center_xy(self) -> tuple[float, float]:
+        """XY center ``(cx, cy)`` of this program's bounding box."""
+        (min_x, min_y, _), (max_x, max_y, _) = self.bounds
+        return (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+
+    @property
+    def z_range(self) -> tuple[float, float]:
+        """Minimum and maximum Z coordinates ``(min_z, max_z)`` of this program."""
+        (_, _, min_z), (_, _, max_z) = self.bounds
+        return (min_z, max_z)
+
+    def splice_z(
+        self,
+        z_min: float,
+        z_max: float,
+        replacement: Program | Iterable[Path],
+    ) -> Program:
+        """Surgically replace the Z band ``[z_min, z_max]`` with ``replacement``.
+
+        ``replacement`` may be a ``Program`` or any iterable of ``Path`` (or IR) nodes.
         Preserves ``preamble_raw``, ``epilogue_raw``, machine profile, and all layers
         outside ``[z_min, z_max]``.
         """
+        rep_prog = (
+            replacement
+            if isinstance(replacement, Program)
+            else Program(list(replacement), machine=self.machine)
+        )
         spliced_json = _native.splice_region_json(
-            self.to_json(), float(z_min), float(z_max), replacement.to_json()
+            self.to_json(), float(z_min), float(z_max), rep_prog.to_json()
         )
         return Program._from_dict(json.loads(spliced_json))
 
@@ -1320,6 +1426,10 @@ class Program:
         if path is not None:
             _FsPath(path).write_text(html, encoding="utf-8")
         return html
+
+    def _repr_html_(self) -> str:
+        """Render an embedded 3D preview iframe in Jupyter / Colab notebooks."""
+        return _iframe_preview_html(self.preview())
 
     def deform_z(
         self,

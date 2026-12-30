@@ -1,10 +1,12 @@
+mod common;
+
 use std::time::Instant;
 
-use pathcraft::compiler::{CompileOptions, compile_program, stadium_extrusion_e};
-use pathcraft::demos::{
+use common::{
     apply_self_healing_patch, demo_1_nonplanar_bracket, demo_2_zero_travel_auxetic,
     demo_3_support_free_overhang, demo_4_multiprocess_enclosure, demo_5_self_healing_loop,
 };
+use pathcraft::compiler::{CompileOptions, compile_program, stadium_extrusion_e};
 use pathcraft::env::ToolpathEnv;
 use pathcraft::geometry::{circle_xy, fill_polygon, offset_polygon, rect_xy, route_around_keepouts, segment_intersects_polygon};
 use pathcraft::ir::{

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import zipfile
 from pathlib import Path as FsPath
 
 import pytest
@@ -206,3 +207,104 @@ def test_deform_z_subdivides_long_edge() -> None:
     for i in range(len(pts) - 1):
         xy_len = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
         assert xy_len <= 1.0 + 1e-6
+
+
+def test_program_load_gcode_and_3mf(tmp_path: FsPath) -> None:
+    gcode = _sample_slicer_gcode()
+
+    # 1. Load plain .gcode file
+    gcode_path = tmp_path / "part.gcode"
+    gcode_path.write_text(gcode, encoding="utf-8")
+    prog_gcode = pc.Program.load(gcode_path)
+    assert len(prog_gcode.nodes) > 0
+    assert prog_gcode.machine.bed_size == (256.0, 256.0)
+    assert prog_gcode.preamble_raw is not None
+    assert "CUSTOM_PREAMBLE_MARKER" in prog_gcode.preamble_raw
+
+    # 2. Load .gcode.3mf with Metadata/plate_1.gcode
+    threemf_path = tmp_path / "plate.gcode.3mf"
+    with zipfile.ZipFile(threemf_path, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", gcode)
+    prog_3mf = pc.Program.load(threemf_path)
+    assert len(prog_3mf.nodes) == len(prog_gcode.nodes)
+    assert prog_3mf.machine.bed_size == (256.0, 256.0)
+    assert prog_3mf.epilogue_raw is not None
+    assert "CUSTOM_EPILOGUE_MARKER" in prog_3mf.epilogue_raw
+
+    # 3. Fallback to first Metadata/plate_*.gcode when plate_1.gcode is absent
+    threemf_plate2 = tmp_path / "plate2.gcode.3mf"
+    with zipfile.ZipFile(threemf_plate2, "w") as zf:
+        zf.writestr("Metadata/plate_2.gcode", gcode)
+    prog_p2 = pc.Program.load(threemf_plate2)
+    assert len(prog_p2.nodes) == len(prog_gcode.nodes)
+
+
+def test_program_spatial_properties() -> None:
+    box = pc.Region.rect(20.0, 10.0, cx=5.0, cy=-3.0)
+    prog = pc.Program(
+        [
+            box.to_path(z=0.20, layer=0, closed=True),
+            box.to_path(z=1.40, layer=6, closed=True),
+        ],
+        machine=pc.Machine.a1_mini(),
+    )
+
+    (min_x, min_y, min_z), (max_x, max_y, max_z) = prog.bounds
+    assert (min_x, min_y, min_z) == pytest.approx((-5.0, -8.0, 0.20))
+    assert (max_x, max_y, max_z) == pytest.approx((15.0, 2.0, 1.40))
+    assert prog.center_xy == pytest.approx((5.0, -3.0))
+    assert prog.z_range == pytest.approx((0.20, 1.40))
+
+
+def test_program_splice_z_accepts_path_list() -> None:
+    box = pc.Region.rect(20.0, 20.0)
+    base = pc.Program(
+        [
+            box.to_path(
+                z=(layer + 1) * 0.20,
+                role="outer_wall",
+                feature_id=f"base_layer_{layer}",
+                layer=layer,
+                closed=True,
+            )
+            for layer in range(5)
+        ],
+        machine=pc.Machine.a1_mini(),
+        preamble_raw="; START_MARKER\nG28",
+        epilogue_raw="; END_MARKER\nM84",
+    )
+
+    replacement_paths = [
+        pc.Region.circle(8.0, n=24).to_path(
+            z=0.60,
+            role="outer_wall",
+            feature_id="list_spliced_band",
+            layer=2,
+            closed=True,
+        )
+    ]
+
+    spliced = base.splice_z(0.50, 0.70, replacement_paths)
+    feature_ids = [n.feature_id for n in spliced.nodes if isinstance(n, pc.Path)]
+    assert "base_layer_1" in feature_ids
+    assert "base_layer_2" not in feature_ids
+    assert "list_spliced_band" in feature_ids
+    assert "base_layer_3" in feature_ids
+    assert spliced.preamble_raw == base.preamble_raw
+    assert spliced.epilogue_raw == base.epilogue_raw
+
+
+def test_repr_html_on_program_and_compiled() -> None:
+    box = pc.Region.rect(16.0, 16.0)
+    prog = pc.Program(
+        [box.to_path(z=0.20, layer=0, closed=True)],
+        machine=pc.Machine.a1_mini(),
+    )
+    compiled = prog.compile()
+
+    prog_iframe = prog._repr_html_()
+    comp_iframe = compiled._repr_html_()
+    assert prog_iframe.startswith("<iframe ")
+    assert "srcdoc=" in prog_iframe
+    assert comp_iframe.startswith("<iframe ")
+    assert "srcdoc=" in comp_iframe

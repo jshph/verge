@@ -1,7 +1,10 @@
+mod common;
+
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
+use common::generate_nonplanar_stress_bracket;
 use pathcraft::compiler::{CompileOptions, compile_program};
 use pathcraft::env::{TaskSpec, ToolpathEnv, suggested_knobs_for_defect};
 use pathcraft::geometry::{fill_polygon, offset_polygon, polyhole_xy, rect_xy};
@@ -10,7 +13,6 @@ use pathcraft::ir::{
     Vec3, dist2,
 };
 use pathcraft::machine::MachineProfile;
-use pathcraft::optimizers::generate_nonplanar_stress_bracket;
 
 fn make_weights(entries: &[(&str, f64)]) -> HashMap<String, f64> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()

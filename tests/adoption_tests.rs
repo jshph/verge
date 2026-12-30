@@ -511,6 +511,28 @@ fn test_cli_postprocess_preview_and_machine_dump() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp test dir");
 
+    // 0. `pathcraft --version` and `pathcraft machine list`
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run pathcraft --version");
+    assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8(ver_out.stdout).expect("utf8 --version stdout");
+    assert!(ver_stdout.trim().starts_with("pathcraft "));
+
+    let list_out = Command::new(bin)
+        .args(["machine", "list"])
+        .output()
+        .expect("run pathcraft machine list");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8(list_out.stdout).expect("utf8 machine list stdout");
+    for preset in ["a1-mini", "p1s", "voron", "prusa-mk4"] {
+        assert!(
+            list_stdout.contains(preset),
+            "expected preset '{preset}' in machine list output:\n{list_stdout}"
+        );
+    }
+
     // 1. `pathcraft machine dump p1s --material petg`
     let dump_out = Command::new(bin)
         .args(["machine", "dump", "p1s", "--material", "petg"])
@@ -527,23 +549,34 @@ fn test_cli_postprocess_preview_and_machine_dump() {
     assert!(dumped_profile.name.contains("P1S"));
     assert_eq!(dumped_profile.material.name, "PETG");
 
-    // 2. `pathcraft postprocess --verify --scarf <temp.gcode>` (in-place)
+    // 2a. `pathcraft postprocess <temp.gcode>` with no transform flags verifies without rewriting
     let gcode_path = tmp_dir.join("sample_p1s.gcode");
     let original_gcode = realistic_orcaslicer_bambu_p1s_gcode();
     fs::write(&gcode_path, original_gcode).expect("write temp gcode");
 
+    let pp_verify_only = Command::new(bin)
+        .args(["postprocess", gcode_path.to_str().unwrap()])
+        .output()
+        .expect("run pathcraft postprocess verify-only");
+    assert!(
+        pp_verify_only.status.success(),
+        "postprocess verify-only failed: {}",
+        String::from_utf8_lossy(&pp_verify_only.stderr)
+    );
+    let untouched_gcode = fs::read_to_string(&gcode_path).expect("read untouched gcode");
+    assert_eq!(
+        untouched_gcode, original_gcode,
+        "postprocess with no transform flags and no -o must NOT rewrite file in-place"
+    );
+
+    // 2b. `pathcraft postprocess --scarf <temp.gcode>` (verifies by default, rewrites in-place)
     let pp_out = Command::new(bin)
-        .args([
-            "postprocess",
-            "--verify",
-            "--scarf",
-            gcode_path.to_str().unwrap(),
-        ])
+        .args(["postprocess", "--scarf", gcode_path.to_str().unwrap()])
         .output()
         .expect("run pathcraft postprocess");
     assert!(
         pp_out.status.success(),
-        "postprocess --verify --scarf failed: {}",
+        "postprocess --scarf failed: {}",
         String::from_utf8_lossy(&pp_out.stderr)
     );
     let modified_gcode = fs::read_to_string(&gcode_path).expect("read postprocessed gcode");
@@ -578,7 +611,7 @@ fn test_cli_postprocess_preview_and_machine_dump() {
         "preview HTML must contain a <canvas element"
     );
 
-    // 4. `.gcode.3mf` round-trip with `pathcraft postprocess --verify <temp.gcode.3mf>`
+    // 4. `.gcode.3mf` round-trip with `pathcraft postprocess --scarf <temp.gcode.3mf>`
     let threemf_path = tmp_dir.join("sample_plate.gcode.3mf");
     let py_create = "\
 import sys, zipfile, hashlib
@@ -608,12 +641,12 @@ with zipfile.ZipFile(out_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
     );
 
     let pp_3mf = Command::new(bin)
-        .args(["postprocess", "--verify", threemf_path.to_str().unwrap()])
+        .args(["postprocess", "--scarf", threemf_path.to_str().unwrap()])
         .output()
         .expect("run pathcraft postprocess on .gcode.3mf");
     assert!(
         pp_3mf.status.success(),
-        "postprocess --verify on .gcode.3mf failed: {}",
+        "postprocess --scarf on .gcode.3mf failed: {}",
         String::from_utf8_lossy(&pp_3mf.stderr)
     );
 

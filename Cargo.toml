@@ -2,11 +2,39 @@
 name = "pathcraft"
 version = "0.2.0"
 edition = "2024"
-description = "High-performance Semantic Toolpath IR, deterministic compiler, physical verifier, and RL/hillclimbing environment for 3D printing"
+description = "Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and semantic toolpath compiler for 3D printing"
 license = "MIT"
 readme = "README.md"
 keywords = ["3d-printing", "gcode", "additive-manufacturing", "toolpath", "robotics"]
-categories = ["science::robotics", "simulation", "command-line-utilities"]
+categories = ["command-line-utilities", "science::robotics", "simulation"]
+exclude = ["crates/", "docs/", "examples/"]
+
+[features]
+default = ["preview"]
+gym = []
+preview = []
+full = ["gym", "preview"]
+
+[[bin]]
+name = "pathcraft"
+path = "src/main.rs"
+required-features = ["preview"]
+
+[[test]]
+name = "hillclimb_benchmarks"
+required-features = ["gym"]
+
+[[test]]
+name = "ood_generalization_tests"
+required-features = ["gym"]
+
+[[test]]
+name = "literature_benchmarks"
+required-features = ["gym"]
+
+[[test]]
+name = "integration_tests"
+required-features = ["gym"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

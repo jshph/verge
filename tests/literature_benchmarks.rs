@@ -8,13 +8,14 @@ use std::time::Instant;
 
 use pathcraft::compiler::{CompileOptions, compile_program};
 use pathcraft::env::{TaskSpec, ToolpathEnv};
-use pathcraft::geometry::{circle_xy, offset_polygon, polygon_signed_area};
+use pathcraft::geometry::{
+    circle_xy, generate_fermat_spiral_fill, offset_polygon, polygon_signed_area,
+};
 use pathcraft::ir::{
     ExtrudePath, FunctionalContract, IRNode, ProcessRecipe, Program, Provenance, Role,
     SegmentValue, TargetGeometry, Vec2, Vec3,
 };
 use pathcraft::machine::{MachineProfile, MaterialProfile};
-use pathcraft::optimizers::generate_fermat_spiral_fill;
 use pathcraft::verifier::verify_program;
 
 #[test]

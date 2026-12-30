@@ -944,3 +944,297 @@ pub fn route_around_keepouts(
         })
         .collect()
 }
+
+#[derive(Copy, Clone, PartialEq)]
+struct DijkstraState {
+    cost: f64,
+    node: usize,
+}
+
+impl Eq for DijkstraState {}
+
+impl Ord for DijkstraState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| self.node.cmp(&other.node))
+    }
+}
+
+impl PartialOrd for DijkstraState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn dijkstra_shortest_paths(
+    n: usize,
+    adj: &[Vec<(usize, f64)>],
+    src: usize,
+) -> (Vec<f64>, Vec<Option<usize>>) {
+    let mut dist = vec![f64::INFINITY; n];
+    let mut prev = vec![None; n];
+    let mut heap = BinaryHeap::new();
+
+    dist[src] = 0.0;
+    heap.push(DijkstraState {
+        cost: 0.0,
+        node: src,
+    });
+
+    while let Some(DijkstraState { cost, node }) = heap.pop() {
+        if cost > dist[node] {
+            continue;
+        }
+        for &(next, w) in &adj[node] {
+            let next_cost = cost + w;
+            if next_cost < dist[next] {
+                dist[next] = next_cost;
+                prev[next] = Some(node);
+                heap.push(DijkstraState {
+                    cost: next_cost,
+                    node: next,
+                });
+            }
+        }
+    }
+
+    (dist, prev)
+}
+
+/// Pure-Rust Chinese-postman odd-degree greedy shortest-path pairing + minimum-turn-angle
+/// Hierholzer Eulerian tour returning ONE continuous sequence of node indices covering every edge.
+pub fn optimize_continuous_graph_stroke(nodes_xy: &[Vec2], edges: &[(usize, usize)]) -> Vec<usize> {
+    if nodes_xy.is_empty() || edges.is_empty() {
+        return Vec::new();
+    }
+
+    let n = nodes_xy.len();
+    let mut base_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut degree = vec![0usize; n];
+    let mut multi_edges: Vec<(usize, usize)> = Vec::with_capacity(edges.len() * 2);
+
+    for &(u, v) in edges {
+        if u < n && v < n && u != v {
+            let w = dist2(nodes_xy[u], nodes_xy[v]).max(1e-6);
+            base_adj[u].push((v, w));
+            base_adj[v].push((u, w));
+            degree[u] += 1;
+            degree[v] += 1;
+            multi_edges.push((u, v));
+        }
+    }
+
+    if multi_edges.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Find all odd-degree vertices
+    let odd_verts: Vec<usize> = (0..n).filter(|&i| degree[i] % 2 == 1).collect();
+
+    // 2. Run Dijkstra from each odd vertex for shortest-path pairing
+    if odd_verts.len() >= 2 {
+        let sp_tables: Vec<(Vec<f64>, Vec<Option<usize>>)> = odd_verts
+            .iter()
+            .map(|&u| dijkstra_shortest_paths(n, &base_adj, u))
+            .collect();
+
+        // Greedy minimum-distance pairing of odd vertices
+        let mut matched = vec![false; odd_verts.len()];
+        let mut remaining = odd_verts.len();
+
+        while remaining >= 2 {
+            let mut best_pair: Option<(usize, usize, f64)> = None;
+            for i in 0..odd_verts.len() {
+                if matched[i] {
+                    continue;
+                }
+                for j in (i + 1)..odd_verts.len() {
+                    if matched[j] {
+                        continue;
+                    }
+                    let d = sp_tables[i].0[odd_verts[j]];
+                    if d.is_finite() {
+                        match best_pair {
+                            None => best_pair = Some((i, j, d)),
+                            Some((_, _, best_d)) if d < best_d => best_pair = Some((i, j, d)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let Some((i, j, _)) = best_pair else {
+                break;
+            };
+            matched[i] = true;
+            matched[j] = true;
+            remaining -= 2;
+
+            // Reconstruct shortest path from odd_verts[i] to odd_verts[j] and duplicate its edges
+            let mut curr = odd_verts[j];
+            let prev = &sp_tables[i].1;
+            while let Some(p) = prev[curr] {
+                multi_edges.push((p, curr));
+                if p == odd_verts[i] {
+                    break;
+                }
+                curr = p;
+            }
+        }
+    }
+
+    // 3. Build Eulerian multigraph adjacency list
+    let mut euler_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (eid, &(u, v)) in multi_edges.iter().enumerate() {
+        euler_adj[u].push((v, eid));
+        euler_adj[v].push((u, eid));
+    }
+
+    // Choose a deterministic starting vertex (lowest Y, then lowest X among active vertices)
+    let start = (0..n)
+        .filter(|&i| !euler_adj[i].is_empty())
+        .min_by(|&a, &b| {
+            nodes_xy[a][1]
+                .total_cmp(&nodes_xy[b][1])
+                .then_with(|| nodes_xy[a][0].total_cmp(&nodes_xy[b][0]))
+        })
+        .unwrap_or(0);
+
+    // 4. Minimum-turn-angle Hierholzer's algorithm
+    let mut used = vec![false; multi_edges.len()];
+    let mut stack = vec![start];
+    let mut circuit = Vec::with_capacity(multi_edges.len() + 1);
+
+    while let Some(&curr) = stack.last() {
+        let in_dir = if stack.len() >= 2 {
+            let prev_node = stack[stack.len() - 2];
+            let dx = nodes_xy[curr][0] - nodes_xy[prev_node][0];
+            let dy = nodes_xy[curr][1] - nodes_xy[prev_node][1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-12 {
+                Some([dx / len, dy / len])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut best_choice: Option<(usize, usize, f64)> = None;
+        for &(next, eid) in &euler_adj[curr] {
+            if used[eid] {
+                continue;
+            }
+            let score = if let Some(d_in) = in_dir {
+                let dx = nodes_xy[next][0] - nodes_xy[curr][0];
+                let dy = nodes_xy[next][1] - nodes_xy[curr][1];
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1e-12 {
+                    (dx / len) * d_in[0] + (dy / len) * d_in[1]
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            match best_choice {
+                None => best_choice = Some((next, eid, score)),
+                Some((_, _, best_score)) if score > best_score => {
+                    best_choice = Some((next, eid, score))
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((next, eid, _)) = best_choice {
+            used[eid] = true;
+            stack.push(next);
+        } else {
+            circuit.push(stack.pop().unwrap());
+        }
+    }
+
+    circuit.reverse();
+    circuit
+}
+
+/// Generate a continuous, low-curvature **Connected Fermat Spiral (CFS)** fill
+/// (Zhao et al., SIGGRAPH 2016) for a disk centered at `(cx, cy)` of radius `radius`
+/// at uniform track spacing `spacing` on plane `z`.
+///
+/// The inward branch spirals from the outer boundary (`r = radius`) smoothly to the
+/// center `(cx, cy)` and connects with $C^2$-continuous tangent directly into the
+/// interleaved outward return branch (`angle + PI`), exiting right on the outer boundary
+/// (`r = radius`) with zero travel moves and uniform radial spacing `spacing`.
+pub fn generate_fermat_spiral_fill(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    spacing: f64,
+    z: f64,
+) -> Vec<Vec3> {
+    if !radius.is_finite()
+        || !spacing.is_finite()
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !z.is_finite()
+        || radius <= 0.0
+        || spacing <= 0.0
+    {
+        return Vec::new();
+    }
+
+    // Interleaved two-branch Fermat-topology spiral:
+    //   Inward:  r(t) = k * t, phi(t) = t          (t: t_max -> 0)
+    //   Outward: r(t) = k * t, phi(t) = t + PI     (t: 0 -> t_max)
+    // Along any ray, consecutive interleaved passes are spaced by k * PI == spacing.
+    let k = spacing / PI;
+    let t_max = radius / k;
+    let r_min = (0.5 * spacing).max(0.25).min(0.5 * radius);
+    let t_min = r_min / k;
+
+    if t_max <= t_min + 1e-9 {
+        return vec![[cx + radius, cy, z], [cx, cy, z], [cx - radius, cy, z]];
+    }
+
+    let target_ds = (spacing * 2.0).clamp(0.6, 1.4);
+    let max_dt = PI / 12.0;
+
+    let mut t_samples: Vec<f64> = Vec::with_capacity(((t_max / 0.1).ceil() as usize).max(16));
+    let mut t = t_max;
+    t_samples.push(t);
+    while t > t_min + 1e-9 {
+        let r = k * t;
+        let ds_dt = r.hypot(k);
+        let dt = (target_ds / ds_dt).clamp(1e-3, max_dt);
+        let next_t = (t - dt).max(t_min);
+        if next_t > t_min && (next_t - t_min) * (k * next_t).hypot(k) < 0.25 {
+            t = t_min;
+        } else {
+            t = next_t;
+        }
+        t_samples.push(t);
+    }
+
+    let mut pts: Vec<Vec3> = Vec::with_capacity(t_samples.len() * 2 + 1);
+
+    // 1. Inward spiral branch from outer boundary to inner turn
+    for &ts in &t_samples {
+        let r = k * ts;
+        pts.push([cx + r * ts.cos(), cy + r * ts.sin(), z]);
+    }
+
+    // 2. Smooth tangent-continuous pass through the disk center
+    pts.push([cx, cy, z]);
+
+    // 3. Outward return spiral branch (angle + PI) back to outer boundary
+    for &ts in t_samples.iter().rev() {
+        let r = k * ts;
+        pts.push([cx - r * ts.cos(), cy - r * ts.sin(), z]);
+    }
+
+    pts
+}

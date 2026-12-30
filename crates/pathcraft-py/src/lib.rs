@@ -9,11 +9,12 @@ use serde::Serialize;
 
 use pathcraft::compiler::{CompileOptions, CompileStats, CompiledProgram, compile_program};
 use pathcraft::env::{DefectReport, TaskSpec, ToolpathEnv};
-use pathcraft::geometry::{fill_polygon, offset_polygon, polyhole_xy};
+use pathcraft::geometry::{
+    fill_polygon, generate_fermat_spiral_fill, offset_polygon, polyhole_xy,
+};
 use pathcraft::ir::{Program, StressField, TargetGeometry};
 use pathcraft::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
 use pathcraft::machine::MachineProfile;
-use pathcraft::optimizers::generate_fermat_spiral_fill;
 use pathcraft::preview::render_preview_html as render_preview_html_rs;
 use pathcraft::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,

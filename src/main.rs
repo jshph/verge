@@ -1,4 +1,4 @@
-//! `pathcraft` CLI binary: post-processor, G-code verifier, IR compiler, 3D previewer, and benchmark CLI.
+//! `pathcraft` CLI binary: G-code safety linter, slicer post-processor, 3D previewer, and IR compiler.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -7,14 +7,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
 
 use pathcraft::compiler::{CompileOptions, CompileStats, compile_program};
-use pathcraft::demos::{
-    apply_self_healing_patch, demo_1_nonplanar_bracket, demo_2_zero_travel_auxetic,
-    demo_3_support_free_overhang, demo_4_multiprocess_enclosure, demo_5_self_healing_loop,
-};
-use pathcraft::env::ToolpathEnv;
 use pathcraft::ir::{IRNode, Program, Role};
 use pathcraft::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode};
 use pathcraft::machine::{MachineProfile, MaterialProfile};
@@ -50,30 +44,35 @@ struct PostprocessJsonReport {
 fn print_usage() {
     println!(
         "\
-pathcraft - Semantic Toolpath IR compiler, post-processor, verifier, 3D previewer, and benchmark CLI
+pathcraft - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D previewer
 
 USAGE:
-    pathcraft postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
     pathcraft check <file.gcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
+    pathcraft postprocess [OPTIONS] <file.gcode|file.gcode.3mf>
     pathcraft preview <file.gcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
-    pathcraft compile <program.json> [-o <out.gcode>] [--no-verify]
+    pathcraft machine list
     pathcraft machine dump <a1-mini|p1s|voron|prusa-mk4> [--material <pla|petg|abs|tpu>]
-    pathcraft benchmark
+    pathcraft --version | -V
     pathcraft --help | -h
 
 SUBCOMMANDS:
-    postprocess   Drop-in OrcaSlicer / PrusaSlicer post-processing binary.
-                  Modifies <file> in-place by default (or writes to -o <out>).
-                  Supports .gcode and .gcode.3mf transparently.
-    check         Lift raw G-code (.gcode or .gcode.3mf) into PathCraft IR and run physical verification.
+    check         Audit raw G-code (.gcode or .gcode.3mf) for safety, thermal, and kinematic issues.
                   Auto-infers machine profile when --machine is omitted. Exits 0 on pass, 1 on fail.
+    postprocess   Drop-in OrcaSlicer / PrusaSlicer post-processing binary.
+                  Verifies by default (--no-verify to skip). If no transform flags and no -o are set,
+                  verifies and reports PASS/FAIL without modifying <file> in-place.
+                  Supports .gcode and .gcode.3mf transparently.
     preview       Generate a zero-dependency self-contained 3D HTML5 viewer for G-code or IR JSON.
-    compile       Compile a PathCraft IR JSON program to G-code, verifying by default.
+    machine list  List built-in printer presets with bed dimensions and firmware.
     machine dump  Print a preset machine profile as pretty JSON to stdout.
-    benchmark     Run all 5 flagship demos through ToolpathEnv and print a summary table.
+
+ADVANCED:
+    compile       Compile a PathCraft IR JSON program to G-code, verifying by default.
+                  Usage: pathcraft compile <program.json> [-o <out.gcode>] [--no-verify]
 
 OPTIONS (postprocess):
-    --verify                Verify compiled output; exit 1 without modifying file on hard errors
+    --no-verify             Skip verification before writing output (verified by default)
+    --verify                Verify output (default; accepted for compatibility)
     --scarf                 Enable volume-conserving scarf seams on closed outer walls
     --fan-lookahead         Enable backward time-integrated fan spin-up look-ahead
     --cooling               Enable dynamic layer-time cooling throttle & fan boost
@@ -305,7 +304,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut material_opt: Option<String> = None;
     let mut report_path: Option<String> = None;
     let mut preview_path: Option<String> = None;
-    let mut opt_verify = false;
+    let mut opt_verify = true;
     let mut opt_scarf = false;
     let mut opt_fan_lookahead = false;
     let mut opt_cooling = false;
@@ -319,6 +318,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--verify" => opt_verify = true,
+            "--no-verify" => opt_verify = false,
             "--scarf" => opt_scarf = true,
             "--fan-lookahead" => opt_fan_lookahead = true,
             "--cooling" => opt_cooling = true,
@@ -399,6 +399,8 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    let has_transforms = opt_scarf || opt_fan_lookahead || opt_cooling || opt_travel;
+    let should_write = has_transforms || output_path.is_some();
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
 
     let (is_3mf, plates) = match read_input_plates(&in_path) {
@@ -529,6 +531,18 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     if opt_verify && !all_ok {
         eprintln!("Error: verification failed; '{out_path}' was NOT modified.");
         return ExitCode::from(1);
+    }
+
+    if !should_write {
+        let status = if all_ok { "PASS" } else { "FAIL" };
+        eprintln!(
+            "[pathcraft] Verification {status} for '{in_path}' (no transform flags or -o set; file not modified)."
+        );
+        return if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
 
     if is_3mf {
@@ -816,14 +830,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
             println!("PathCraft Check: {label}");
             println!("Machine: {}", prog.machine.name);
             println!(
-                "Lifted: {} lines | {} extrude paths | {} travels | {} pauses | {} tool changes | {} macros | {} unknown",
+                "Parsed: {} G-code lines | {} extrusion paths | {} travels | {} pauses | {} tool changes",
                 stats.lines_parsed,
                 stats.extrude_paths,
                 stats.travel_moves,
                 stats.pause_events,
                 stats.tool_changes,
-                stats.macro_events,
-                stats.unknown_commands
             );
             println!("{}", report.summary());
         }
@@ -851,210 +863,10 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-struct BenchRow {
-    demo: &'static str,
-    variant: &'static str,
-    elapsed_ms: f64,
-    reward: f64,
-    ok: bool,
-    errors: usize,
-    warnings: usize,
-}
-
-fn cmd_benchmark() -> ExitCode {
-    let opts = CompileOptions::default();
-    let mut no_comb = CompileOptions::default();
-    no_comb.enable_combing = false;
-    no_comb.enable_island_ordering = false;
-
-    let mut rows: Vec<BenchRow> = Vec::new();
-    let total_start = Instant::now();
-
-    // Demo 1: Non-planar stress-aligned cantilever bracket
-    {
-        let d = demo_1_nonplanar_bracket();
-        let env = ToolpathEnv::new(d.spec.clone());
-
-        let t0 = Instant::now();
-        let imp = env.evaluate(&d.improved, &opts);
-        rows.push(BenchRow {
-            demo: "1. Non-Planar Bracket",
-            variant: "improved",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: imp.reward,
-            ok: imp.report.ok,
-            errors: imp.report.errors.len(),
-            warnings: imp.report.warnings.len(),
-        });
-
-        let t0 = Instant::now();
-        let base = env.evaluate(&d.baseline, &opts);
-        rows.push(BenchRow {
-            demo: "1. Non-Planar Bracket",
-            variant: "baseline",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: base.reward,
-            ok: base.report.ok,
-            errors: base.report.errors.len(),
-            warnings: base.report.warnings.len(),
-        });
-    }
-
-    // Demo 2: Zero-travel auxetic lattice
-    {
-        let d = demo_2_zero_travel_auxetic();
-        let env = ToolpathEnv::new(d.spec.clone());
-
-        let t0 = Instant::now();
-        let imp = env.evaluate(&d.improved, &opts);
-        rows.push(BenchRow {
-            demo: "2. Zero-Travel Auxetic",
-            variant: "improved",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: imp.reward,
-            ok: imp.report.ok,
-            errors: imp.report.errors.len(),
-            warnings: imp.report.warnings.len(),
-        });
-
-        let t0 = Instant::now();
-        let base = env.evaluate(&d.baseline, &opts);
-        rows.push(BenchRow {
-            demo: "2. Zero-Travel Auxetic",
-            variant: "baseline",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: base.reward,
-            ok: base.report.ok,
-            errors: base.report.errors.len(),
-            warnings: base.report.warnings.len(),
-        });
-    }
-
-    // Demo 3: Support-free overhang
-    {
-        let d = demo_3_support_free_overhang();
-        let env = ToolpathEnv::new(d.spec.clone());
-
-        let t0 = Instant::now();
-        let imp = env.evaluate(&d.improved, &opts);
-        rows.push(BenchRow {
-            demo: "3. Support-Free Overhang",
-            variant: "improved",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: imp.reward,
-            ok: imp.report.ok,
-            errors: imp.report.errors.len(),
-            warnings: imp.report.warnings.len(),
-        });
-
-        let t0 = Instant::now();
-        let base = env.evaluate(&d.baseline, &opts);
-        rows.push(BenchRow {
-            demo: "3. Support-Free Overhang",
-            variant: "baseline",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: base.reward,
-            ok: base.report.ok,
-            errors: base.report.errors.len(),
-            warnings: base.report.warnings.len(),
-        });
-    }
-
-    // Demo 4: Multi-process enclosure
-    {
-        let d = demo_4_multiprocess_enclosure();
-        let env = ToolpathEnv::new(d.spec.clone());
-
-        let t0 = Instant::now();
-        let imp = env.evaluate(&d.improved, &opts);
-        rows.push(BenchRow {
-            demo: "4. Multi-Proc Enclosure",
-            variant: "improved",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: imp.reward,
-            ok: imp.report.ok,
-            errors: imp.report.errors.len(),
-            warnings: imp.report.warnings.len(),
-        });
-
-        let t0 = Instant::now();
-        let base = env.evaluate(&d.baseline, &no_comb);
-        rows.push(BenchRow {
-            demo: "4. Multi-Proc Enclosure",
-            variant: "baseline",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: base.reward,
-            ok: base.report.ok,
-            errors: base.report.errors.len(),
-            warnings: base.report.warnings.len(),
-        });
-    }
-
-    // Demo 5: Self-healing defect loop
-    {
-        let d = demo_5_self_healing_loop();
-        let env = ToolpathEnv::new(d.spec.clone());
-
-        let t0 = Instant::now();
-        let def = env.evaluate(&d.defective, &opts);
-        rows.push(BenchRow {
-            demo: "5. Self-Healing Loop",
-            variant: "defective",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: def.reward,
-            ok: def.report.ok,
-            errors: def.report.errors.len(),
-            warnings: def.report.warnings.len(),
-        });
-
-        let t0 = Instant::now();
-        let attrs: Vec<_> = d
-            .defects
-            .iter()
-            .map(|df| env.attribute_defect(&d.defective, df, Some(&def.compiled)))
-            .collect();
-        let healed = apply_self_healing_patch(&d.defective, &attrs);
-        let heal = env.evaluate(&healed, &opts);
-        rows.push(BenchRow {
-            demo: "5. Self-Healing Loop",
-            variant: "healed",
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            reward: heal.reward,
-            ok: heal.report.ok,
-            errors: heal.report.errors.len(),
-            warnings: heal.report.warnings.len(),
-        });
-    }
-
-    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
-
-    println!(
-        "{:<26} {:<10} {:>10} {:>10} {:>6} {:>7} {:>9}",
-        "Demo", "Variant", "Time (ms)", "Reward", "OK", "Errors", "Warnings"
-    );
-    println!("{}", "-".repeat(84));
-    for r in &rows {
-        println!(
-            "{:<26} {:<10} {:>10.2} {:>10.2} {:>6} {:>7} {:>9}",
-            r.demo,
-            r.variant,
-            r.elapsed_ms,
-            r.reward,
-            if r.ok { "PASS" } else { "FAIL" },
-            r.errors,
-            r.warnings
-        );
-    }
-    println!("{}", "-".repeat(84));
-    println!("Total benchmark wall-clock time: {:.2} ms", total_ms);
-
-    ExitCode::SUCCESS
-}
-
 fn cmd_machine(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "Error: missing machine subcommand. Expected 'dump <a1-mini|p1s|voron|prusa-mk4> [--material <mat>]'.\n"
+            "Error: missing machine subcommand. Expected 'list' or 'dump <a1-mini|p1s|voron|prusa-mk4> [--material <mat>]'.\n"
         );
         print_usage();
         return ExitCode::from(2);
@@ -1063,6 +875,26 @@ fn cmd_machine(args: &[String]) -> ExitCode {
     match args[0].as_str() {
         "--help" | "-h" | "help" => {
             print_usage();
+            ExitCode::SUCCESS
+        }
+        "list" => {
+            let presets: [(&str, MachineProfile); 4] = [
+                ("a1-mini", MachineProfile::bambu_a1_mini()),
+                ("p1s", MachineProfile::bambu_p1s()),
+                ("voron", MachineProfile::voron_24_klipper()),
+                ("prusa-mk4", MachineProfile::prusa_mk4()),
+            ];
+            println!(
+                "{:<12} {:<32} {:<16} {}",
+                "PRESET", "PRINTER", "BED (mm)", "FIRMWARE"
+            );
+            for (slug, m) in &presets {
+                let bed = format!(
+                    "{:.0}x{:.0}x{:.0}",
+                    m.bed_size[0], m.bed_size[1], m.printable_height
+                );
+                println!("{:<12} {:<32} {:<16} {:?}", slug, m.name, bed, m.firmware);
+            }
             ExitCode::SUCCESS
         }
         "dump" => {
@@ -1139,7 +971,7 @@ fn cmd_machine(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("Error: unknown machine subcommand '{other}'. Expected 'dump'.\n");
+            eprintln!("Error: unknown machine subcommand '{other}'. Expected 'list' or 'dump'.\n");
             print_usage();
             ExitCode::from(2)
         }
@@ -1254,7 +1086,10 @@ fn main() -> ExitCode {
         "compile" => cmd_compile(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "machine" => cmd_machine(&args[1..]),
-        "benchmark" => cmd_benchmark(),
+        "--version" | "-V" => {
+            println!("pathcraft {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "--help" | "-h" | "help" => {
             print_usage();
             ExitCode::SUCCESS
