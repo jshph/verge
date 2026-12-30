@@ -1262,6 +1262,13 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
         let (mut prog, lift_stats) = lift_gcode(&gcode_text, machine);
 
+        if lift_stats.extrude_paths == 0 {
+            eprintln!(
+                "Error: no extrusion paths found in '{plate_name}'; refusing to overwrite with empty boilerplate."
+            );
+            return ExitCode::from(1);
+        }
+
         if opt_scarf {
             for node in &mut prog.nodes {
                 if let IRNode::Extrude(p) = node {

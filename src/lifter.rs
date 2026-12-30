@@ -384,40 +384,102 @@ fn is_known_harmless_command(cmd_upper: &str) -> bool {
             | "G20"
             | "G21"
             | "G29"
+            | "G29.1"
+            | "G29.2"
             | "G32"
+            | "G39.4"
+            | "G80"
+            | "G180"
+            | "G380"
+            | "G392"
             | "M1"
             | "M17"
             | "M18"
             | "M73"
+            | "M73.2"
+            | "M74"
+            | "M75"
+            | "M76"
+            | "M77"
             | "M84"
+            | "M98"
+            | "M105"
             | "M107"
+            | "M115"
             | "M117"
             | "M118"
             | "M141"
+            | "M142"
             | "M191"
             | "M201"
+            | "M201.2"
             | "M203"
             | "M205"
             | "M207"
             | "M208"
+            | "M211"
             | "M220"
             | "M221"
+            | "M290"
+            | "M302"
             | "M400"
+            | "M403"
             | "M412"
             | "M420"
             | "M486"
             | "M500"
             | "M501"
+            | "M555"
+            | "M567"
+            | "M569"
+            | "M572"
+            | "M593"
             | "M620"
+            | "M620.1"
+            | "M620.3"
+            | "M620.11"
             | "M621"
             | "M622"
+            | "M622.1"
             | "M623"
-            | "M6211"
+            | "M624"
+            | "M625"
+            | "M628"
+            | "M629"
+            | "M630"
+            | "M702"
+            | "M710"
+            | "M729"
+            | "M862.1"
+            | "M862.3"
+            | "M862.5"
+            | "M862.6"
+            | "M907"
+            | "M960"
+            | "M970.3"
+            | "M971"
+            | "M974"
+            | "M975"
+            | "M976"
             | "M981"
+            | "M982.2"
             | "M983"
+            | "M984"
+            | "M991"
+            | "M1001"
             | "M1002"
+            | "M1003"
             | "M1004"
-            | "G180"
+            | "M1006"
+            | "M1007"
+            | "M2100"
+            | "M4010"
+            | "M6211"
+            | "M8213"
+            | "M9833.2"
+            | "T255"
+            | "T1000"
+            | "T1100"
             | "BED_MESH_PROFILE"
             | "BED_MESH_CALIBRATE"
             | "EXCLUDE_OBJECT_DEFINE"
@@ -438,6 +500,15 @@ fn is_known_harmless_command(cmd_upper: &str) -> bool {
             | "Z_TILT_ADJUST"
             | "CLEAN_NOZZLE"
             | "RESPOND"
+            | "IF"
+            | "ELIF"
+            | "ELSE"
+            | "WHILE"
+            | "ECHO"
+            | "ABORT"
+            | "VAR"
+            | "SET"
+            | "GLOBAL"
     )
 }
 
@@ -446,7 +517,7 @@ fn is_layer_change_comment(c_upper: &str) -> bool {
         || c_upper.starts_with("CHANGE_LAYER ")
         || c_upper == "LAYER_CHANGE"
         || c_upper.starts_with("LAYER_CHANGE ")
-        || (c_upper.starts_with("LAYER:") && c_upper[6..].trim().parse::<usize>().is_ok())
+        || (c_upper.starts_with("LAYER:") && c_upper[6..].trim().parse::<isize>().is_ok())
 }
 
 fn parse_print_start_temps(params: &[&str]) -> (Option<f64>, Option<f64>) {
@@ -633,6 +704,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
     let mut cur_e: f64 = 0.0;
     let mut cur_f: f64 = 60.0; // mm/s
     let mut cur_temp: f64 = 215.0;
+    let mut cur_tool: u8 = 0;
+    let mut tool_temps: HashMap<u8, f64> = HashMap::new();
     let mut cur_bed: f64 = 60.0;
     let mut cur_fan: f64 = 0.0; // 0..100 %
     let mut cur_accel: Option<f64> = None;
@@ -801,10 +874,16 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     .as_deref()
                     .is_some_and(|cu| cu == "WIPE_START");
 
+            let starts_conditional_timelapse = has_extruded && cmd_upper == "M622";
+
             if starts_ams {
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
                 active_passthrough = Some(("ams_toolchange".to_string(), Vec::new()));
+            } else if starts_conditional_timelapse {
+                flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
+                flush_travel(&mut active_travel, &mut nodes, &mut stats);
+                active_passthrough = Some(("conditional_timelapse".to_string(), Vec::new()));
             } else if starts_wipe {
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
@@ -849,25 +928,27 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 cur_f = (f_mm_min / 60.0).max(0.1);
                             }
                         }
-                        if abs_pos {
-                            if let Some(x) = parse_word_f64(params, b'X') {
-                                cur_xyz[0] = x;
-                            }
-                            if let Some(y) = parse_word_f64(params, b'Y') {
-                                cur_xyz[1] = y;
-                            }
-                            if let Some(z) = parse_word_f64(params, b'Z') {
-                                cur_xyz[2] = z;
-                            }
-                        } else {
-                            if let Some(dx) = parse_word_f64(params, b'X') {
-                                cur_xyz[0] += dx;
-                            }
-                            if let Some(dy) = parse_word_f64(params, b'Y') {
-                                cur_xyz[1] += dy;
-                            }
-                            if let Some(dz) = parse_word_f64(params, b'Z') {
-                                cur_xyz[2] += dz;
+                        if label != "conditional_timelapse" {
+                            if abs_pos {
+                                if let Some(x) = parse_word_f64(params, b'X') {
+                                    cur_xyz[0] = x;
+                                }
+                                if let Some(y) = parse_word_f64(params, b'Y') {
+                                    cur_xyz[1] = y;
+                                }
+                                if let Some(z) = parse_word_f64(params, b'Z') {
+                                    cur_xyz[2] = z;
+                                }
+                            } else {
+                                if let Some(dx) = parse_word_f64(params, b'X') {
+                                    cur_xyz[0] += dx;
+                                }
+                                if let Some(dy) = parse_word_f64(params, b'Y') {
+                                    cur_xyz[1] += dy;
+                                }
+                                if let Some(dz) = parse_word_f64(params, b'Z') {
+                                    cur_xyz[2] += dz;
+                                }
                             }
                         }
                         if let Some(ev) = parse_word_f64(params, b'E') {
@@ -913,6 +994,12 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             }
                         }
                     }
+                    "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6" | "T7" => {
+                        if label == "ams_toolchange" {
+                            stats.tool_changes += 1;
+                            cur_tool = cmd_upper.as_bytes()[1] - b'0';
+                        }
+                    }
                     _ => {}
                 }
 
@@ -923,6 +1010,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 || cu == "CP TOOLCHANGE END"
                                 || cu == "CHANGE_FILAMENT_DONE"
                         })
+                } else if label == "conditional_timelapse" {
+                    cmd_upper == "M623"
                 } else {
                     comment_upper
                         .as_deref()
@@ -961,7 +1050,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 }
             } else if c_upper.starts_with("LAYER:") {
                 let val = c[6..].trim();
-                if let Ok(idx) = val.parse::<usize>() {
+                if let Ok(raw_idx) = val.parse::<isize>() {
+                    let idx = if raw_idx < 0 { 0usize } else { raw_idx as usize };
                     if cur_layer_idx != Some(idx) {
                         flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                         cur_layer_idx = Some(idx);
@@ -981,8 +1071,13 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         explicit_layer_height = true;
                     }
                 }
-            } else if c_upper.starts_with("LAYER_HEIGHT:") {
-                if let Ok(h) = c[13..].trim().parse::<f64>() {
+            } else if c_upper.starts_with("LAYER_HEIGHT:") || c_upper.starts_with("LAYER HEIGHT:") {
+                let rest = if c_upper.starts_with("LAYER_HEIGHT:") {
+                    &c[13..]
+                } else {
+                    &c[13..]
+                };
+                if let Ok(h) = rest.trim().parse::<f64>() {
                     if h.is_finite() && (0.02..=1.5).contains(&h) {
                         cur_layer_height = h;
                         explicit_layer_height = true;
@@ -1201,8 +1296,14 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 nodes.push(node);
                                 stats.travel_moves += 1;
                             }
+                            let unretract_line = if parse_word_f64(params, b'F').is_some() {
+                                raw_line.to_string()
+                            } else {
+                                let safe_f = (cur_f.min(machine.max_retract_speed) * 60.0).max(60.0);
+                                format!("{} F{:.0}", raw_line.trim_end(), safe_f)
+                            };
                             nodes.push(IRNode::RawPassthrough {
-                                lines: vec![raw_line.to_string()],
+                                lines: vec![unretract_line],
                                 label: "unretract".to_string(),
                             });
                             pending_wipe_unretract = false;
@@ -1212,8 +1313,14 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         }
                         just_toolchanged = false;
                     } else if pending_wipe_unretract {
+                        let unretract_line = if parse_word_f64(params, b'F').is_some() {
+                            raw_line.to_string()
+                        } else {
+                            let safe_f = (cur_f.min(machine.max_retract_speed) * 60.0).max(60.0);
+                            format!("{} F{:.0}", raw_line.trim_end(), safe_f)
+                        };
                         nodes.push(IRNode::RawPassthrough {
-                            lines: vec![raw_line.to_string()],
+                            lines: vec![unretract_line],
                             label: "unretract".to_string(),
                         });
                         pending_wipe_unretract = false;
@@ -1371,17 +1478,32 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
             }
             "M104" => {
                 if let Some(s) = parse_word_f64(params, b'S') {
-                    cur_temp = s;
+                    if let Some(t_val) = parse_word_f64(params, b'T') {
+                        let ti = t_val.round().max(0.0) as u8;
+                        tool_temps.insert(ti, s);
+                        if ti == cur_tool {
+                            cur_temp = s;
+                        }
+                    } else {
+                        tool_temps.insert(cur_tool, s);
+                        cur_temp = s;
+                    }
                 }
             }
             "M109" => {
                 if let Some(s) = parse_word_f64(params, b'S') {
-                    cur_temp = s;
+                    let target_tool = parse_word_f64(params, b'T')
+                        .map(|t| t.round().max(0.0) as u8)
+                        .unwrap_or(cur_tool);
+                    tool_temps.insert(target_tool, s);
+                    if target_tool == cur_tool {
+                        cur_temp = s;
+                    }
                     if just_toolchanged {
                         if let Some(IRNode::ToolChange(tc)) = nodes.last_mut() {
                             tc.new_nozzle_temp = Some(s);
                         }
-                    } else if has_extruded {
+                    } else if has_extruded && target_tool == cur_tool {
                         flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                         flush_travel(&mut active_travel, &mut nodes, &mut stats);
                         nodes.push(IRNode::Macro(MacroEvent {
@@ -1495,6 +1617,30 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     }
                 }
             }
+            "M572" => {
+                if let Some(s) = parse_word_f64(params, b'S') {
+                    if s >= 0.0 {
+                        cur_pa = Some(s);
+                    }
+                }
+            }
+            "M400" => {
+                // BambuStudio emits `M400 U1` for user-scheduled print pauses.
+                if !in_preamble && parse_word_f64(params, b'U').is_some_and(|u| (u - 1.0).abs() < 1e-6) {
+                    flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
+                    flush_travel(&mut active_travel, &mut nodes, &mut stats);
+                    let obj = to_obj(cur_xyz, machine.origin);
+                    let msg = last_pause_comment.take().unwrap_or_else(|| "M400 U1".to_string());
+                    nodes.push(IRNode::Pause(PauseEvent {
+                        reason: "pause".to_string(),
+                        park_xy: [obj[0], obj[1]],
+                        park_z_lift: 0.0,
+                        message: msg,
+                        provenance: make_prov(&cur_feature_id, cur_layer_idx),
+                    }));
+                    stats.pause_events += 1;
+                }
+            }
             "M0" | "M600" | "PAUSE" => {
                 if in_preamble {
                     continue;
@@ -1522,12 +1668,16 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 stats.pause_events += 1;
             }
             "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6" | "T7" => {
+                let idx = (cmd_upper.as_bytes()[1] - b'0') as u8;
+                cur_tool = idx;
+                if let Some(&t) = tool_temps.get(&idx) {
+                    cur_temp = t;
+                }
                 if in_preamble {
                     continue;
                 }
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 flush_travel(&mut active_travel, &mut nodes, &mut stats);
-                let idx = (cmd_upper.as_bytes()[1] - b'0') as u8;
                 nodes.push(IRNode::ToolChange(ToolChangeEvent {
                     tool_index: idx,
                     purge_length_mm: 0.0,
@@ -1638,6 +1788,10 @@ pub fn infer_machine_from_gcode(
     let mut comment_kv: HashMap<String, String> = HashMap::new();
     let mut slicer_generator: Option<String> = None;
     let mut banner_model: Option<String> = None;
+    let mut cura_setting3_buf = String::new();
+    let mut explicit_bed_w: Option<f64> = None;
+    let mut explicit_bed_d: Option<f64> = None;
+    let mut cura_layer_height: Option<f64> = None;
 
     for raw_line in gcode.lines() {
         let trimmed = raw_line.trim_start();
@@ -1648,19 +1802,33 @@ pub fn infer_machine_from_gcode(
         if body.is_empty() {
             continue;
         }
+        if let Some(s3) = body.strip_prefix("SETTING_3 ") {
+            cura_setting3_buf.push_str(s3);
+            continue;
+        }
         let lower = body.to_ascii_lowercase();
-        if slicer_generator.is_none() && lower.contains("generated by") {
-            for name in [
-                "OrcaSlicer",
-                "PrusaSlicer",
-                "BambuStudio",
-                "Bambu Studio",
-                "SuperSlicer",
-                "Cura",
-            ] {
-                if lower.contains(&name.to_ascii_lowercase()) {
-                    slicer_generator = Some(name.to_string());
-                    break;
+        if slicer_generator.is_none() {
+            if lower.contains("generated by")
+                || lower.contains("generated with")
+                || lower.contains("sliced by")
+            {
+                for (needle, label) in [
+                    ("orcaslicer", "OrcaSlicer"),
+                    ("prusaslicer", "PrusaSlicer"),
+                    ("bambustudio", "BambuStudio"),
+                    ("bambu studio", "Bambu Studio"),
+                    ("superslicer", "SuperSlicer"),
+                    ("cura_steamengine", "Cura"),
+                    ("cura", "Cura"),
+                    ("creality print", "Creality Print"),
+                    ("cxengine", "Creality Print"),
+                    ("ideamaker", "ideaMaker"),
+                    ("simplify3d", "Simplify3D"),
+                ] {
+                    if lower.contains(needle) {
+                        slicer_generator = Some(label.to_string());
+                        break;
+                    }
                 }
             }
         }
@@ -1676,12 +1844,153 @@ pub fn infer_machine_from_gcode(
                 banner_model = Some("Elegoo Centauri Carbon 2".to_string());
             }
         }
+        // Parse `key = val`, `key: val` (Cura/Creality/ideaMaker), and `key,val` (Simplify3D).
         if let Some((k, v)) = body.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if !key.is_empty() && !val.is_empty() {
-                // Keep the first non-empty value if already seen, or overwrite if empty.
                 comment_kv.entry(key).or_insert_with(|| val.to_string());
+            }
+        } else if let Some((k, v)) = body.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !val.is_empty() {
+                match key.as_str() {
+                    "flavor" => {
+                        comment_kv
+                            .entry("gcode_flavor".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "layer height" => {
+                        if let Ok(h) = val.parse::<f64>() {
+                            if h.is_finite() && (0.02..=2.0).contains(&h) {
+                                cura_layer_height = Some(h);
+                            }
+                        }
+                    }
+                    "machine name" | "printer type" => {
+                        comment_kv
+                            .entry("printer_model".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "machine width" => {
+                        if let Ok(w) = val.parse::<f64>() {
+                            if w.is_finite() && w > 20.0 {
+                                explicit_bed_w = Some(w);
+                            }
+                        }
+                    }
+                    "machine depth" => {
+                        if let Ok(d) = val.parse::<f64>() {
+                            if d.is_finite() && d > 20.0 {
+                                explicit_bed_d = Some(d);
+                            }
+                        }
+                    }
+                    "dimension" => {
+                        // ideaMaker: `;Dimension: 250.000 250.000 250.000 0.400`
+                        let parts: Vec<f64> = val
+                            .split_whitespace()
+                            .filter_map(|p| p.parse::<f64>().ok())
+                            .collect();
+                        if parts.len() >= 2 && parts[0] > 20.0 && parts[1] > 20.0 {
+                            explicit_bed_w = Some(parts[0]);
+                            explicit_bed_d = Some(parts[1]);
+                        }
+                        if parts.len() >= 4 && (0.05..=2.5).contains(&parts[3]) {
+                            comment_kv
+                                .entry("nozzle_diameter".to_string())
+                                .or_insert_with(|| format!("{}", parts[3]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some((k, v)) = body.split_once(',') {
+            // Simplify3D header comments: `; printMaterial,PLA`, `; extruderDiameter,0.4`, etc.
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !val.is_empty() {
+                match key.as_str() {
+                    "printmaterial" => {
+                        comment_kv
+                            .entry("filament_type".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "extruderdiameter" => {
+                        comment_kv
+                            .entry("nozzle_diameter".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "strokexoverride" => {
+                        if let Ok(w) = val.parse::<f64>() {
+                            if w.is_finite() && w > 20.0 {
+                                explicit_bed_w = Some(w);
+                            }
+                        }
+                    }
+                    "strokeyoverride" => {
+                        if let Ok(d) = val.parse::<f64>() {
+                            if d.is_finite() && d > 20.0 {
+                                explicit_bed_d = Some(d);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Parse Cura `;SETTING_3` JSON-escaped INI block (definition, retraction_amount, bed size, nozzle).
+    if !cura_setting3_buf.is_empty() {
+        let unescaped = cura_setting3_buf.replace("\\\\n", "\n").replace("\\n", "\n");
+        for line in unescaped.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim().trim_matches('"').to_ascii_lowercase();
+                let val = v.trim().trim_matches(|c: char| c == '"' || c == ',' || c == '}');
+                if val.is_empty() {
+                    continue;
+                }
+                match key.as_str() {
+                    "definition" => {
+                        if val != "fdmprinter" && val != "fdmextruder" {
+                            comment_kv
+                                .entry("printer_model".to_string())
+                                .or_insert_with(|| val.to_string());
+                        }
+                    }
+                    "retraction_amount" => {
+                        comment_kv
+                            .entry("retraction_length".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "retraction_speed" => {
+                        comment_kv
+                            .entry("retraction_speed".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    "machine_width" => {
+                        if let Ok(w) = val.parse::<f64>() {
+                            if w.is_finite() && w > 20.0 {
+                                explicit_bed_w = Some(w);
+                            }
+                        }
+                    }
+                    "machine_depth" => {
+                        if let Ok(d) = val.parse::<f64>() {
+                            if d.is_finite() && d > 20.0 {
+                                explicit_bed_d = Some(d);
+                            }
+                        }
+                    }
+                    "machine_nozzle_size" => {
+                        comment_kv
+                            .entry("nozzle_diameter".to_string())
+                            .or_insert_with(|| val.to_string());
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1795,6 +2104,11 @@ pub fn infer_machine_from_gcode(
                 bed_size[0], bed_size[1]
             ));
         }
+    } else if let (Some(w), Some(d)) = (explicit_bed_w, explicit_bed_d) {
+        profile.bed_size = [w, d];
+        profile.origin = [0.5 * w, 0.5 * d];
+        any_override = true;
+        notes.push(format!("bed_size: {w:.0}x{d:.0} mm (from gcode)"));
     }
 
     if let Some((ref raw, src)) = nozzle_opt {
@@ -1804,6 +2118,16 @@ pub fn infer_machine_from_gcode(
                 any_override = true;
                 notes.push(format!("nozzle_diameter: {nd:.2} mm (from {src})"));
             }
+        }
+    } else if let Some(lh) = cura_layer_height {
+        // Large-nozzle profiles (e.g. LulzBot MOARstruder 0.9mm layer height) without explicit nozzle metadata
+        if lh > 0.34 {
+            let inferred_nd = (lh / 0.75).clamp(0.4, 2.0);
+            profile.nozzle_diameter = inferred_nd;
+            any_override = true;
+            notes.push(format!(
+                "nozzle_diameter: {inferred_nd:.2} mm (inferred from layer height {lh:.2} mm)"
+            ));
         }
     }
 
@@ -1851,6 +2175,14 @@ pub fn infer_machine_from_gcode(
                 notes.push(format!("retract_length: {rl:.2} mm (from {src})"));
             }
         }
+    } else if !matched_preset
+        && matches!(
+            slicer_generator.as_deref(),
+            Some("Cura") | Some("ideaMaker") | Some("Simplify3D")
+        )
+    {
+        // Unconfigured Cura/ideaMaker/Simplify3D profiles are frequently Bowden (4-7 mm retract).
+        profile.extruder.max_retract_distance = profile.extruder.max_retract_distance.max(8.0);
     }
 
     if let Some((ref raw, src)) = retract_spd_opt {

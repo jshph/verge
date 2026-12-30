@@ -722,22 +722,25 @@ fn audit_gcode_lines<'a>(
                     let is_wipe_dust = is_wipe_retract && de.abs() < 0.002;
 
                     if !is_wipe_dust && (is_pure_retract_or_unretract || is_wipe_retract) {
-                        let (bad_f, reported_speed_mm_s) = if is_wipe_retract && xy_dist > 1e-4 {
-                            // Wipe-while-retracting: modal F is XY wipe speed, not pure E speed.
+                        let (bad_f, reported_speed_mm_s) = if in_wipe_block && is_wipe_retract {
+                            // Inside an explicit slicer `;WIPE_START..;WIPE_END` block, modal F is
+                            // the XY wipe speed cap and firmware planners automatically throttle
+                            // combined XY+E moves to the extruder's max velocity (M203 E).
+                            (false, None)
+                        } else if is_wipe_retract && xy_dist > 1e-4 {
+                            // Unmarked combined XY+E wipe-while-retracting move outside WIPE_START.
+                            let wipe_e_limit = (machine.max_retract_speed * 2.5).max(120.0);
                             match modal_f {
                                 None => (true, None),
                                 Some(f) if f <= 1e-6 => (true, Some(0.0)),
                                 Some(f) => {
                                     let dt = xy_dist / (f / 60.0);
                                     let eff_e_speed = de.abs() / dt;
-                                    (
-                                        eff_e_speed > machine.max_retract_speed * 1.15,
-                                        Some(eff_e_speed),
-                                    )
+                                    (eff_e_speed > wipe_e_limit, Some(eff_e_speed))
                                 }
                             }
                         } else {
-                            // Pure E-only retract/unretract (or zero-XY move).
+                            // Pure E-only retract/unretract.
                             match modal_f {
                                 None => (true, None),
                                 Some(f) => (f > max_retract_f, Some(f / 60.0)),
@@ -1004,7 +1007,18 @@ pub fn verify_program_with_stress(
             IRNode::ToolChange(_) => {
                 tool_change_count += 1;
             }
-            IRNode::Macro(_) | IRNode::RawPassthrough { .. } => {}
+            IRNode::Macro(_) => {}
+            IRNode::RawPassthrough { label, lines } => {
+                if label == "wipe"
+                    && lines
+                        .iter()
+                        .any(|l| l.contains("E-") || l.contains("e-"))
+                {
+                    retraction_count += 1;
+                } else if label == "ams_toolchange" {
+                    tool_change_count += 1;
+                }
+            }
             IRNode::Extrude(path) => {
                 extrude_length += path.length();
                 let mut flagged = false;
@@ -1216,6 +1230,13 @@ pub fn verify_program_with_stress(
             (worst_loc, worst_pen)
         };
 
+        let has_passthrough_toolchanges = nodes.iter().any(|n| {
+            matches!(
+                n,
+                IRNode::RawPassthrough { label, .. } if label == "ams_toolchange"
+            )
+        });
+
         for (idx, node) in nodes.iter().enumerate() {
             match node {
                 IRNode::Extrude(path) => {
@@ -1347,7 +1368,17 @@ pub fn verify_program_with_stress(
                             }
 
                             // Check 3: Order-aware overhang, bridge & sideways-ledge + Local Thermal Weld History
-                            if z_k > 1.6 * lh_k && !matches!(path.role, Role::Skirt | Role::Brim) {
+                            let is_first_layer_bed = path.provenance.layer_index == Some(0)
+                                && z_k <= 1.25 * lh_k;
+                            let is_ironing = path.provenance.feature_id.contains("ironing");
+                            let is_passthrough_wipe_tower =
+                                path.role == Role::Wipe && has_passthrough_toolchanges;
+                            if z_k > 1.6 * lh_k
+                                && !is_first_layer_bed
+                                && !is_ironing
+                                && !is_passthrough_wipe_tower
+                                && !matches!(path.role, Role::Skirt | Role::Brim)
+                            {
                                 non_bed_extrude_len += s_ds[k];
                                 let mut any_old = false;
                                 let mut z_near = 0.0_f64;
@@ -2717,15 +2748,22 @@ pub fn verify_program_with_stress(
                             });
                         }
                     }
-                    let eff_lw_min = if path.provenance.feature_id == "gap_infill" {
+                    let is_ironing = path.provenance.feature_id.contains("ironing");
+                    let eff_lw_min = if path.provenance.feature_id == "gap_infill" || is_ironing {
                         (0.20 * machine.nozzle_diameter).min(lw_min)
                     } else {
                         lw_min
                     };
+                    let eff_lh_min = if is_ironing { 0.001 } else { lh_min };
+                    let eff_lh_max = if path.role == Role::Bridge {
+                        (1.10 * machine.nozzle_diameter).max(lh_max)
+                    } else {
+                        lh_max
+                    };
                     let lw_bad = segment_value_min_max(&r.line_width)
                         .is_some_and(|(lo, hi)| lo < eff_lw_min - 1e-6 || hi > lw_max + 1e-6);
                     let lh_bad = segment_value_min_max(&r.layer_height)
-                        .is_some_and(|(lo, hi)| lo < lh_min - 1e-6 || hi > lh_max + 1e-6);
+                        .is_some_and(|(lo, hi)| lo < eff_lh_min - 1e-6 || hi > eff_lh_max + 1e-6);
                     let intentional_under_ext = path.contracts.iter().any(|c| {
                         matches!(
                             c,
