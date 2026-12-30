@@ -276,7 +276,11 @@ pub fn generate_nonplanar_stress_bracket(
         };
 
         for bound in &infill_bound_polys {
-            let segments = fill_polygon(bound, &infill_holes, infill_spacing, infill_angle, true);
+            let segments = fill_polygon(bound, &infill_holes, infill_spacing, infill_angle, false);
+            // Chain adjacent zigzag segments into continuous curved ribbons whenever they connect
+            // cleanly without crossing a bolt hole (cuts non-planar Z-hop travels by ~8-10x!).
+            let max_connect = infill_spacing * 2.6;
+            let mut ribbons: Vec<Vec<Vec2>> = Vec::new();
             for seg in segments {
                 if dist2(seg[0], seg[1]) < 0.3 {
                     continue;
@@ -285,8 +289,31 @@ pub fn generate_nonplanar_stress_bracket(
                 if dense.len() < 2 {
                     continue;
                 }
+                let can_chain = ribbons.last().map_or(false, |cur| {
+                    let prev_end = *cur.last().unwrap();
+                    let next_start = dense[0];
+                    if dist2(prev_end, next_start) > max_connect {
+                        return false;
+                    }
+                    // Ensure the short connector doesn't cross inside any bolt hole
+                    !infill_holes.iter().any(|h| {
+                        crate::geometry::segment_intersects_polygon(prev_end, next_start, h)
+                    })
+                });
+                if can_chain {
+                    let cur = ribbons.last_mut().unwrap();
+                    cur.extend_from_slice(&dense);
+                } else {
+                    ribbons.push(dense);
+                }
+            }
+
+            for ribbon in ribbons {
+                if ribbon.len() < 2 {
+                    continue;
+                }
                 let (pts_3d, seg_lh, stress) = lift_to_surface(
-                    &dense,
+                    &ribbon,
                     base_z,
                     prev_base_z,
                     eff_amp,
@@ -298,7 +325,7 @@ pub fn generate_nonplanar_stress_bracket(
                 );
                 let recipe = make_recipe(if k == 0 { 35.0 } else { 85.0 }, seg_lh, 0.0, 100.0);
                 let prov = Provenance::new("bracket_infill", Some(k)).with_tag(if nonplanar {
-                    "stress_aligned_longitudinal"
+                    "stress_aligned_continuous_ribbon"
                 } else {
                     "planar_45deg"
                 });

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "pathcraft-py"
+version = "0.2.0"
+edition = "2021"
+description = "PyO3 native Python extension for PathCraft Semantic Toolpath IR"
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pathcraft = { path = "../.." }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

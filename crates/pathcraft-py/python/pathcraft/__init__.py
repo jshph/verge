@@ -1,0 +1,1148 @@
+"""PathCraft — Semantic Toolpath IR, Compiler, Physical Verifier, and RL Env for 3D Printing.
+
+Dead-simple, zero-ceremony Python API backed by the native Rust ``pathcraft`` engine.
+Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from dataclasses import dataclass, replace as _dc_replace
+from pathlib import Path as _FsPath
+from typing import Any, Callable, Iterable, Sequence
+
+from . import _native
+
+__all__ = [
+    "Machine",
+    "Recipe",
+    "Contract",
+    "Path",
+    "Region",
+    "Pause",
+    "ToolChange",
+    "Macro",
+    "KeepOut",
+    "StressField",
+    "TargetGeometry",
+    "Program",
+    "Compiled",
+    "Report",
+    "StepResult",
+    "Env",
+    "check_gcode",
+]
+
+# ---------------------------------------------------------------------------
+# Internal conversion helpers (NumPy-friendly without importing NumPy)
+# ---------------------------------------------------------------------------
+
+_MATERIALS: dict[str, dict[str, Any]] = {
+    "pla": {
+        "name": "PLA",
+        "t_glass_c": 60.0,
+        "t_slump_c": 165.0,
+        "tau_cool_s": 12.0,
+        "t_ambient_c": 40.0,
+    },
+    "petg": {
+        "name": "PETG",
+        "t_glass_c": 80.0,
+        "t_slump_c": 185.0,
+        "tau_cool_s": 14.0,
+        "t_ambient_c": 45.0,
+    },
+    "abs": {
+        "name": "ABS",
+        "t_glass_c": 105.0,
+        "t_slump_c": 200.0,
+        "tau_cool_s": 18.0,
+        "t_ambient_c": 60.0,
+    },
+    "tpu": {
+        "name": "TPU",
+        "t_glass_c": 45.0,
+        "t_slump_c": 155.0,
+        "tau_cool_s": 13.0,
+        "t_ambient_c": 38.0,
+    },
+}
+
+_CONTRACT_ALIASES: dict[str, Any] = {
+    "airtight": "Airtight",
+    "Airtight": "Airtight",
+    "conductive_trace": "ConductiveTrace",
+    "ConductiveTrace": "ConductiveTrace",
+    "stress_aligned": "StressAligned",
+    "StressAligned": "StressAligned",
+    "interlocking_interface": "InterlockingInterface",
+    "InterlockingInterface": "InterlockingInterface",
+    "intentional_under_extrusion": {"IntentionalUnderExtrusion": {"min_flow_ratio": 0.3}},
+}
+
+_DEFAULT_ENV_WEIGHTS: dict[str, float] = {
+    "safety": 0.22,
+    "printability": 0.20,
+    "travel_efficiency": 0.12,
+    "stringing": 0.10,
+    "thermal": 0.10,
+    "stress_alignment": 0.08,
+    "geometry_fidelity": 0.10,
+    "process_compliance": 0.08,
+}
+
+_DEFAULT_COMPILE_OPTIONS: dict[str, bool] = {
+    "enable_island_ordering": True,
+    "enable_cooling_pass": True,
+    "enable_fan_lookahead": True,
+    "enable_combing": True,
+    "enable_wipe": True,
+    "enable_scarf_seam": True,
+    "enable_safc": True,
+}
+
+
+def _to_float_list(seq: Any) -> list[float]:
+    if hasattr(seq, "tolist"):
+        seq = seq.tolist()
+    return [float(x) for x in seq]
+
+
+def _to_vec2(pt: Any) -> list[float]:
+    if hasattr(pt, "tolist"):
+        pt = pt.tolist()
+    return [float(pt[0]), float(pt[1])]
+
+
+def _to_vec3(pt: Any, default_z: float | None = None) -> list[float]:
+    if hasattr(pt, "tolist"):
+        pt = pt.tolist()
+    if len(pt) == 2 and default_z is not None:
+        return [float(pt[0]), float(pt[1]), float(default_z)]
+    return [float(pt[0]), float(pt[1]), float(pt[2])]
+
+
+def _to_points2(pts: Any) -> list[list[float]]:
+    if isinstance(pts, Region):
+        return [list(p) for p in pts.points]
+    if hasattr(pts, "tolist"):
+        pts = pts.tolist()
+    return [[float(p[0]), float(p[1])] for p in pts]
+
+
+def _to_points3(pts: Any, default_z: float | None = None) -> list[list[float]]:
+    if isinstance(pts, Region):
+        if default_z is None:
+            raise ValueError("Passing a 2D Region to Path requires z=<float>")
+        return [[float(p[0]), float(p[1]), float(default_z)] for p in pts.points]
+    if hasattr(pts, "tolist"):
+        pts = pts.tolist()
+    return [_to_vec3(p, default_z=default_z) for p in pts]
+
+
+def _dist3(a: Sequence[float], b: Sequence[float]) -> float:
+    return math.sqrt(
+        (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+    )
+
+
+def _segment_value_to_json(val: Any) -> dict[str, Any]:
+    if isinstance(val, dict) and ("Scalar" in val or "PerSegment" in val):
+        return val
+    if isinstance(val, (int, float)):
+        return {"Scalar": float(val)}
+    if hasattr(val, "tolist"):
+        val = val.tolist()
+    if isinstance(val, (list, tuple)):
+        return {"PerSegment": [float(x) for x in val]}
+    return {"Scalar": float(val)}
+
+
+def _segment_value_at(val: Any, seg_idx: int) -> float:
+    if isinstance(val, dict):
+        if "Scalar" in val:
+            return float(val["Scalar"])
+        arr = val.get("PerSegment", [])
+        if not arr:
+            return 0.0
+        return float(arr[min(seg_idx, len(arr) - 1)])
+    if isinstance(val, (int, float)):
+        return float(val)
+    if hasattr(val, "tolist"):
+        val = val.tolist()
+    if not val:
+        return 0.0
+    return float(val[min(seg_idx, len(val) - 1)])
+
+
+def _normalize_contract(c: Any) -> Any:
+    if isinstance(c, dict):
+        return c
+    if isinstance(c, str):
+        if c in _CONTRACT_ALIASES:
+            return copy.deepcopy(_CONTRACT_ALIASES[c])
+        key = c.strip().lower()
+        if key in _CONTRACT_ALIASES:
+            return copy.deepcopy(_CONTRACT_ALIASES[key])
+        return c
+    raise TypeError(f"Unsupported FunctionalContract value: {c!r}")
+
+
+def _build_compile_options_json(options: dict[str, Any]) -> str | None:
+    if not options:
+        return None
+    opts = dict(_DEFAULT_COMPILE_OPTIONS)
+    for k, v in options.items():
+        if k not in opts:
+            raise TypeError(
+                f"Unknown compile option {k!r}. Valid options: {sorted(opts)}"
+            )
+        opts[k] = bool(v)
+    return json.dumps(opts)
+
+
+# ---------------------------------------------------------------------------
+# Machine
+# ---------------------------------------------------------------------------
+
+
+class Machine:
+    """3D printer kinematic, thermal, and printhead-clearance profile."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data: dict[str, Any] = copy.deepcopy(data)
+
+    @classmethod
+    def a1_mini(cls) -> Machine:
+        return cls(json.loads(_native.machine_preset_json("a1-mini")))
+
+    @classmethod
+    def p1s(cls) -> Machine:
+        return cls(json.loads(_native.machine_preset_json("p1s")))
+
+    @classmethod
+    def voron(cls) -> Machine:
+        return cls(json.loads(_native.machine_preset_json("voron")))
+
+    @classmethod
+    def from_json(cls, path: str | _FsPath) -> Machine:
+        text = _FsPath(path).read_text(encoding="utf-8")
+        return cls(json.loads(text))
+
+    def with_material(self, name: str) -> Machine:
+        key = name.strip().lower()
+        if key not in _MATERIALS:
+            raise ValueError(
+                f"Unknown material {name!r}; expected one of {sorted(_MATERIALS)}"
+            )
+        out = copy.deepcopy(self._data)
+        out["material"] = copy.deepcopy(_MATERIALS[key])
+        return Machine(out)
+
+    def with_5axis(self, max_tilt_deg: float) -> Machine:
+        out = copy.deepcopy(self._data)
+        out["max_tilt_deg"] = max(0.0, float(max_tilt_deg))
+        return Machine(out)
+
+    @property
+    def name(self) -> str:
+        return str(self._data.get("name", ""))
+
+    @property
+    def nozzle_diameter(self) -> float:
+        return float(self._data.get("nozzle_diameter", 0.4))
+
+    @property
+    def bed_size(self) -> tuple[float, float]:
+        b = self._data["bed_size"]
+        return (float(b[0]), float(b[1]))
+
+    @property
+    def printable_height(self) -> float:
+        return float(self._data.get("printable_height", 180.0))
+
+    @property
+    def max_tilt_deg(self) -> float:
+        return float(self._data.get("max_tilt_deg", 0.0))
+
+    @property
+    def material(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data.get("material", _MATERIALS["pla"]))
+
+    def to_dict(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data)
+
+    def to_json(self, indent: int | None = None) -> str:
+        return json.dumps(self._data, indent=indent)
+
+    def __repr__(self) -> str:
+        mat = self._data.get("material", {}).get("name", "PLA")
+        return f"Machine({self.name!r}, material={mat!r}, max_tilt_deg={self.max_tilt_deg})"
+
+
+# ---------------------------------------------------------------------------
+# Recipe & Functional Contracts
+# ---------------------------------------------------------------------------
+
+
+class Contract:
+    """Factory helpers for Rust ``FunctionalContract`` enum values."""
+
+    @staticmethod
+    def airtight() -> str:
+        return "Airtight"
+
+    @staticmethod
+    def conductive_trace() -> str:
+        return "ConductiveTrace"
+
+    @staticmethod
+    def intentional_under_extrusion(min_flow_ratio: float = 0.3) -> dict[str, Any]:
+        return {"IntentionalUnderExtrusion": {"min_flow_ratio": float(min_flow_ratio)}}
+
+    @staticmethod
+    def stress_aligned() -> str:
+        return "StressAligned"
+
+    @staticmethod
+    def interlocking_interface() -> str:
+        return "InterlockingInterface"
+
+
+@dataclass
+class Recipe:
+    """Per-path or per-segment physical process parameters (maps 1:1 to Rust ``ProcessRecipe``)."""
+
+    line_width: float | Sequence[float] = 0.42
+    layer_height: float | Sequence[float] = 0.20
+    print_speed: float | Sequence[float] = 60.0
+    travel_speed: float = 180.0
+    retract_distance: float = 0.8
+    retract_speed: float = 35.0
+    unretract_speed: float = 30.0
+    unretract_extra: float = 0.0
+    min_travel_for_retract: float = 1.5
+    wipe_distance: float = 0.0
+    wipe_while_retracting: bool = True
+    z_hop: float = 0.0
+    fan_speed: float = 100.0
+    fan_lead_time: float = 0.0
+    nozzle_temp: float = 215.0
+    bed_temp: float = 60.0
+    flow_ratio: float = 1.0
+    accel: float | None = None
+    pressure_advance: float | None = None
+    scarf_seam_length: float = 0.0
+
+    def replace(self, **kwargs: Any) -> Recipe:
+        return _dc_replace(self, **kwargs)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "line_width": _segment_value_to_json(self.line_width),
+            "layer_height": _segment_value_to_json(self.layer_height),
+            "print_speed": _segment_value_to_json(self.print_speed),
+            "travel_speed": float(self.travel_speed),
+            "retract_distance": float(self.retract_distance),
+            "retract_speed": float(self.retract_speed),
+            "unretract_speed": float(self.unretract_speed),
+            "unretract_extra": float(self.unretract_extra),
+            "min_travel_for_retract": float(self.min_travel_for_retract),
+            "wipe_distance": float(self.wipe_distance),
+            "wipe_while_retracting": bool(self.wipe_while_retracting),
+            "z_hop": float(self.z_hop),
+            "fan_speed": float(self.fan_speed),
+            "fan_lead_time": float(self.fan_lead_time),
+            "nozzle_temp": float(self.nozzle_temp),
+            "bed_temp": float(self.bed_temp),
+            "flow_ratio": float(self.flow_ratio),
+            "accel": None if self.accel is None else float(self.accel),
+            "pressure_advance": (
+                None if self.pressure_advance is None else float(self.pressure_advance)
+            ),
+            "scarf_seam_length": float(self.scarf_seam_length),
+        }
+
+
+# ---------------------------------------------------------------------------
+# IR Nodes: Path, Pause, ToolChange, Macro, KeepOut
+# ---------------------------------------------------------------------------
+
+
+class Path:
+    """A 3D extruded polyline with semantic role, process recipe, contracts, and combinators."""
+
+    def __init__(
+        self,
+        points: Any,
+        role: str = "outer_wall",
+        recipe: Recipe | None = None,
+        feature_id: str = "default",
+        layer: int | None = None,
+        closed: bool = False,
+        contracts: Iterable[Any] | None = None,
+        normals: Any | None = None,
+        *,
+        z: float | None = None,
+        stress_direction: Any | None = None,
+        segment_flow_scale: Any | None = None,
+        source_tag: str = "",
+        notes: str = "",
+    ) -> None:
+        pts = _to_points3(points, default_z=z)
+        if closed and len(pts) >= 2 and _dist3(pts[0], pts[-1]) > 1e-6:
+            pts.append(list(pts[0]))
+        self.points: list[list[float]] = pts
+        self.role: str = str(role)
+        self.recipe: Recipe = copy.deepcopy(recipe) if recipe is not None else Recipe()
+        self.feature_id: str = str(feature_id)
+        self.layer: int | None = None if layer is None else int(layer)
+        self.closed: bool = bool(closed)
+        self.contracts: list[Any] = (
+            [_normalize_contract(c) for c in contracts] if contracts is not None else []
+        )
+        self.normals: list[list[float]] | None = (
+            None if normals is None else _to_points3(normals)
+        )
+        self.stress_direction: list[list[float]] | None = (
+            None if stress_direction is None else _to_points3(stress_direction)
+        )
+        self.segment_flow_scale: list[float] | None = (
+            None if segment_flow_scale is None else _to_float_list(segment_flow_scale)
+        )
+        self.source_tag: str = str(source_tag)
+        self.notes: str = str(notes)
+
+    def _clone(self, **overrides: Any) -> Path:
+        kwargs: dict[str, Any] = {
+            "points": [list(p) for p in self.points],
+            "role": self.role,
+            "recipe": copy.deepcopy(self.recipe),
+            "feature_id": self.feature_id,
+            "layer": self.layer,
+            "closed": self.closed,
+            "contracts": copy.deepcopy(self.contracts),
+            "normals": None if self.normals is None else [list(n) for n in self.normals],
+            "stress_direction": (
+                None
+                if self.stress_direction is None
+                else [list(s) for s in self.stress_direction]
+            ),
+            "segment_flow_scale": (
+                None
+                if self.segment_flow_scale is None
+                else list(self.segment_flow_scale)
+            ),
+            "source_tag": self.source_tag,
+            "notes": self.notes,
+        }
+        kwargs.update(overrides)
+        return Path(**kwargs)
+
+    def _segment_midpoints(self) -> list[tuple[float, float, float]]:
+        return [
+            (
+                0.5 * (self.points[i][0] + self.points[i + 1][0]),
+                0.5 * (self.points[i][1] + self.points[i + 1][1]),
+                0.5 * (self.points[i][2] + self.points[i + 1][2]),
+            )
+            for i in range(max(0, len(self.points) - 1))
+        ]
+
+    def deform_z(self, fn: Callable[[float, float, float], float]) -> Path:
+        """Return a new ``Path`` with each vertex Z replaced by ``fn(x, y, z)``."""
+        new_pts = [[p[0], p[1], float(fn(p[0], p[1], p[2]))] for p in self.points]
+        return self._clone(points=new_pts)
+
+    def modulate_width(self, fn: Callable[[float, float, float], float]) -> Path:
+        """Return a new ``Path`` with per-segment ``line_width`` set via ``fn(x, y, z)``."""
+        widths = [float(fn(x, y, z)) for (x, y, z) in self._segment_midpoints()]
+        return self._clone(recipe=self.recipe.replace(line_width=widths))
+
+    def modulate_flow(self, fn: Callable[[float, float, float], float]) -> Path:
+        """Return a new ``Path`` with per-segment ``segment_flow_scale`` set via ``fn(x, y, z)``."""
+        scales = [float(fn(x, y, z)) for (x, y, z) in self._segment_midpoints()]
+        return self._clone(segment_flow_scale=scales)
+
+    def modulate_speed(self, fn: Callable[[float, float, float], float]) -> Path:
+        """Return a new ``Path`` with per-segment ``print_speed`` set via ``fn(x, y, z)``."""
+        speeds = [float(fn(x, y, z)) for (x, y, z) in self._segment_midpoints()]
+        return self._clone(recipe=self.recipe.replace(print_speed=speeds))
+
+    def to_ir_node(self) -> dict[str, Any]:
+        return {
+            "Extrude": {
+                "points": [list(p) for p in self.points],
+                "role": self.role,
+                "recipe": self.recipe.to_dict(),
+                "provenance": {
+                    "feature_id": self.feature_id,
+                    "layer_index": self.layer,
+                    "source_tag": self.source_tag,
+                    "notes": self.notes,
+                },
+                "closed": self.closed,
+                "stress_direction": self.stress_direction,
+                "contracts": copy.deepcopy(self.contracts),
+                "tool_normals": self.normals,
+                "segment_flow_scale": self.segment_flow_scale,
+            }
+        }
+
+    def __len__(self) -> int:
+        return len(self.points)
+
+    def __repr__(self) -> str:
+        return (
+            f"Path(n={len(self.points)}, role={self.role!r}, "
+            f"feature_id={self.feature_id!r}, layer={self.layer}, closed={self.closed})"
+        )
+
+
+@dataclass
+class Pause:
+    """Mid-print pause event (e.g., insert captive nuts, magnets, or electronics)."""
+
+    reason: str
+    park_xy: tuple[float, float] = (-75.0, 75.0)
+    park_z_lift: float = 15.0
+    message: str = "Resume"
+    feature_id: str = "pause"
+    layer: int | None = None
+
+    def to_ir_node(self) -> dict[str, Any]:
+        return {
+            "Pause": {
+                "reason": str(self.reason),
+                "park_xy": _to_vec2(self.park_xy),
+                "park_z_lift": float(self.park_z_lift),
+                "message": str(self.message),
+                "provenance": {
+                    "feature_id": str(self.feature_id),
+                    "layer_index": None if self.layer is None else int(self.layer),
+                    "source_tag": "",
+                    "notes": "",
+                },
+            }
+        }
+
+
+@dataclass
+class ToolChange:
+    """Multi-material / AMS tool change event."""
+
+    tool_index: int
+    purge_length_mm: float = 15.0
+    new_nozzle_temp: float | None = None
+    feature_id: str = "tool_change"
+    layer: int | None = None
+
+    def to_ir_node(self) -> dict[str, Any]:
+        return {
+            "ToolChange": {
+                "tool_index": int(self.tool_index),
+                "purge_length_mm": float(self.purge_length_mm),
+                "new_nozzle_temp": (
+                    None if self.new_nozzle_temp is None else float(self.new_nozzle_temp)
+                ),
+                "provenance": {
+                    "feature_id": str(self.feature_id),
+                    "layer_index": None if self.layer is None else int(self.layer),
+                    "source_tag": "",
+                    "notes": "",
+                },
+            }
+        }
+
+
+@dataclass
+class Macro:
+    """Raw firmware G-code / macro escape hatch."""
+
+    gcode: str
+    comment: str = ""
+    feature_id: str = "macro"
+    layer: int | None = None
+
+    def to_ir_node(self) -> dict[str, Any]:
+        return {
+            "Macro": {
+                "gcode": str(self.gcode),
+                "comment": str(self.comment),
+                "provenance": {
+                    "feature_id": str(self.feature_id),
+                    "layer_index": None if self.layer is None else int(self.layer),
+                    "source_tag": "",
+                    "notes": "",
+                },
+            }
+        }
+
+
+@dataclass
+class KeepOut:
+    """XY polygon + Z range that non-extruding travels must route around."""
+
+    name: str
+    polygon_xy: Any
+    z_min: float = 0.0
+    z_max: float = 100.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "polygon_xy": _to_points2(self.polygon_xy),
+            "z_min": float(self.z_min),
+            "z_max": float(self.z_max),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Region (2D geometry + Rust native offsetting / scanline fill / Fermat spiral)
+# ---------------------------------------------------------------------------
+
+
+class Region:
+    """Thin 2D polygon / geometry helper backed by PathCraft's Rust geometry kernel."""
+
+    def __init__(self, points: Any) -> None:
+        self.points: list[tuple[float, float]] = [
+            (p[0], p[1]) for p in _to_points2(points)
+        ]
+
+    @classmethod
+    def rect(cls, w: float, h: float, cx: float = 0.0, cy: float = 0.0) -> Region:
+        hw = 0.5 * float(w)
+        hh = 0.5 * float(h)
+        cx = float(cx)
+        cy = float(cy)
+        return cls(
+            [
+                (cx - hw, cy - hh),
+                (cx + hw, cy - hh),
+                (cx + hw, cy + hh),
+                (cx - hw, cy + hh),
+                (cx - hw, cy - hh),
+            ]
+        )
+
+    @classmethod
+    def circle(cls, r: float, n: int = 48, cx: float = 0.0, cy: float = 0.0) -> Region:
+        n = int(n)
+        if n <= 0:
+            return cls([])
+        r = float(r)
+        cx = float(cx)
+        cy = float(cy)
+        step = 2.0 * math.pi / n
+        pts = [
+            (cx + r * math.cos(i * step), cy + r * math.sin(i * step)) for i in range(n)
+        ]
+        pts.append(pts[0])
+        return cls(pts)
+
+    @classmethod
+    def polyhole(cls, r: float, cx: float = 0.0, cy: float = 0.0) -> Region:
+        """Nophead polyhole with inscribed clearance radius ``r``."""
+        raw = _native.polyhole_native(float(cx), float(cy), float(r))
+        return cls(raw)
+
+    @staticmethod
+    def fermat_spiral(
+        r: float, spacing: float, z: float, cx: float = 0.0, cy: float = 0.0
+    ) -> list[tuple[float, float, float]]:
+        """Continuous zero-travel 3D Fermat spiral filling a disk of radius ``r`` at height ``z``."""
+        raw = _native.fermat_spiral_native(
+            float(cx), float(cy), float(r), float(spacing), float(z)
+        )
+        return [(float(p[0]), float(p[1]), float(p[2])) for p in raw]
+
+    def offset(self, d: float, mitre_limit: float = 2.0) -> list[Region]:
+        """Offset polygon by ``d`` mm (negative = inset, positive = outset); handles island splitting."""
+        raw = _native.offset_polygon_native(
+            [(p[0], p[1]) for p in self.points], float(d), float(mitre_limit)
+        )
+        return [Region(island) for island in raw]
+
+    def fill(
+        self,
+        holes: Iterable[Any] = (),
+        spacing: float = 0.8,
+        angle: float = 0.0,
+        monotonic: bool = False,
+    ) -> list[list[tuple[float, float]]]:
+        """Scanline infill polylines inside this region, excluding any ``holes``."""
+        hole_polys = [
+            [(p[0], p[1]) for p in _to_points2(h)] for h in holes
+        ]
+        raw = _native.fill_polygon_native(
+            [(p[0], p[1]) for p in self.points],
+            hole_polys,
+            float(spacing),
+            float(angle),
+            bool(monotonic),
+        )
+        return [[(float(p[0]), float(p[1])) for p in line] for line in raw]
+
+    def at_z(self, z: float) -> list[tuple[float, float, float]]:
+        zf = float(z)
+        return [(p[0], p[1], zf) for p in self.points]
+
+    def to_path(
+        self,
+        z: float,
+        role: str = "outer_wall",
+        recipe: Recipe | None = None,
+        feature_id: str = "default",
+        layer: int | None = None,
+        closed: bool = True,
+        contracts: Iterable[Any] | None = None,
+        normals: Any | None = None,
+    ) -> Path:
+        return Path(
+            self.at_z(z),
+            role=role,
+            recipe=recipe,
+            feature_id=feature_id,
+            layer=layer,
+            closed=closed,
+            contracts=contracts,
+            normals=normals,
+        )
+
+    def __len__(self) -> int:
+        return len(self.points)
+
+    def __iter__(self):
+        return iter(self.points)
+
+    def __repr__(self) -> str:
+        return f"Region(n={len(self.points)})"
+
+
+# ---------------------------------------------------------------------------
+# StressField & TargetGeometry
+# ---------------------------------------------------------------------------
+
+
+class StressField:
+    """Factory helpers for Rust ``StressField`` enum values."""
+
+    @staticmethod
+    def uniform(x: float, y: float, z: float) -> dict[str, Any]:
+        return {"Uniform": [float(x), float(y), float(z)]}
+
+    @staticmethod
+    def cantilever_arch(length: float, height: float, amp: float) -> dict[str, Any]:
+        return {
+            "CantileverArch": {
+                "length": float(length),
+                "height": float(height),
+                "amp": float(amp),
+            }
+        }
+
+
+@dataclass
+class TargetGeometry:
+    """Target geometric specification for fidelity verification and anti-reward-hacking."""
+
+    bbox_min: Sequence[float]
+    bbox_max: Sequence[float]
+    min_extrude_length_mm: float = 0.0
+    target_points: Sequence[Sequence[float]] = ()
+    coverage_radius_mm: float = 1.0
+    required_features: Sequence[str] = ()
+    forbidden_points: Sequence[Sequence[float]] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bbox_min": _to_vec3(self.bbox_min),
+            "bbox_max": _to_vec3(self.bbox_max),
+            "min_extrude_length_mm": float(self.min_extrude_length_mm),
+            "target_points": _to_points3(self.target_points),
+            "coverage_radius_mm": float(self.coverage_radius_mm),
+            "required_features": [str(f) for f in self.required_features],
+            "forbidden_points": _to_points3(self.forbidden_points),
+        }
+
+
+def _target_to_json(target: TargetGeometry | dict[str, Any] | None) -> str | None:
+    if target is None:
+        return None
+    if isinstance(target, TargetGeometry):
+        return json.dumps(target.to_dict())
+    return json.dumps(target)
+
+
+def _stress_to_json(stress_field: dict[str, Any] | None) -> str | None:
+    if stress_field is None:
+        return None
+    return json.dumps(stress_field)
+
+
+# ---------------------------------------------------------------------------
+# Compiled & Report & StepResult
+# ---------------------------------------------------------------------------
+
+
+class Compiled:
+    """Result of compiling a ``Program`` into modal-safe G-code."""
+
+    def __init__(self, data: dict[str, Any], raw_json: str) -> None:
+        self._data = data
+        self._raw_json = raw_json
+
+    @property
+    def gcode(self) -> str:
+        return str(self._data.get("gcode", ""))
+
+    @property
+    def lines(self) -> list[str]:
+        return list(self._data.get("lines", []))
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        return dict(self._data.get("stats", {}))
+
+    @property
+    def provenance_map(self) -> dict[str, Any]:
+        return dict(self._data.get("provenance_map", {}))
+
+    @property
+    def resolved_nodes(self) -> list[dict[str, Any]]:
+        return list(self._data.get("resolved_nodes", []))
+
+    def to_dict(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data)
+
+    def to_json(self) -> str:
+        return self._raw_json
+
+    def save(self, path: str | _FsPath) -> _FsPath:
+        p = _FsPath(path)
+        p.write_text(self.gcode, encoding="utf-8")
+        return p
+
+    def __repr__(self) -> str:
+        return (
+            f"Compiled(lines={len(self.lines)}, "
+            f"extrude_moves={self.stats.get('extrude_moves', 0)}, "
+            f"travel_moves={self.stats.get('travel_moves', 0)})"
+        )
+
+
+class Report:
+    """Physical, geometric, kinematic, thermal, and G-code verification report."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    @property
+    def ok(self) -> bool:
+        return bool(self._data.get("ok", False))
+
+    @property
+    def errors(self) -> list[dict[str, Any]]:
+        return list(self._data.get("errors", []))
+
+    @property
+    def warnings(self) -> list[dict[str, Any]]:
+        return list(self._data.get("warnings", []))
+
+    @property
+    def metrics(self) -> dict[str, Any]:
+        return dict(self._data.get("metrics", {}))
+
+    @property
+    def kinematics(self) -> dict[str, Any]:
+        return dict(self._data.get("kinematics", {}))
+
+    def to_dict(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data)
+
+    def summary(self) -> str:
+        status = "PASS" if self.ok else "FAIL"
+        kin = self.kinematics
+        m = self.metrics
+        lines = [
+            f"Verification: {status} ({len(self.errors)} errors, {len(self.warnings)} warnings)",
+            (
+                f"  Time: {kin.get('total_time_s', 0.0):.1f}s "
+                f"(extrude {kin.get('extrude_time_s', 0.0):.1f}s, "
+                f"travel {kin.get('travel_time_s', 0.0):.1f}s)"
+            ),
+            (
+                f"  Peak flow: {kin.get('peak_volumetric_flow', 0.0):.2f} mm^3/s | "
+                f"Travels: {m.get('travel_count', 0)} ({m.get('travel_length_mm', 0.0):.1f} mm) | "
+                f"Unwiped visible: {m.get('unwiped_visible_travels', 0)}"
+            ),
+        ]
+        if self.errors:
+            lines.append("  Errors:")
+            for err in self.errors[:10]:
+                lines.append(
+                    f"    [{err.get('code')}] (node={err.get('node_index')}) {err.get('message')}"
+                )
+        if self.warnings:
+            lines.append("  Warnings:")
+            for warn in self.warnings[:10]:
+                lines.append(
+                    f"    [{warn.get('code')}] (node={warn.get('node_index')}) {warn.get('message')}"
+                )
+        return "\n".join(lines)
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def __repr__(self) -> str:
+        return f"Report(ok={self.ok}, errors={len(self.errors)}, warnings={len(self.warnings)})"
+
+
+@dataclass
+class StepResult:
+    """Result of evaluating a ``Program`` inside a PathCraft ``Env``."""
+
+    reward: float
+    breakdown: dict[str, float]
+    report: Report
+    compiled: Compiled
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reward": self.reward,
+            "breakdown": dict(self.breakdown),
+            "report": self.report.to_dict(),
+            "compiled": self.compiled.to_dict(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Program
+# ---------------------------------------------------------------------------
+
+
+class Program:
+    """A complete semantic toolpath program targeting a ``Machine``."""
+
+    def __init__(
+        self,
+        nodes: Iterable[Any],
+        machine: Machine | None = None,
+        keepouts: Iterable[KeepOut | dict[str, Any]] | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        self.nodes: list[Any] = list(nodes)
+        self.machine: Machine = machine if machine is not None else Machine.a1_mini()
+        self.keepouts: list[KeepOut | dict[str, Any]] = (
+            list(keepouts) if keepouts is not None else []
+        )
+        self.metadata: dict[str, str] = dict(metadata) if metadata is not None else {}
+
+    def deform_z(
+        self,
+        fn: Callable[[float, float, float], float],
+        auto_layer_height: bool = True,
+    ) -> Program:
+        """Deform Z across all ``Path``s via ``fn(x, y, z) -> new_z``.
+
+        When ``auto_layer_height=True`` (the default), per-segment ``layer_height`` is
+        automatically recomputed from the vertical spacing to the previous layer
+        (clamped to the machine's safe nozzle envelope).
+        """
+        extruder = self.machine._data.get("extruder", {})
+        nozzle = self.machine.nozzle_diameter
+        lh_min = max(0.05, nozzle * float(extruder.get("min_layer_height_ratio", 0.15)))
+        lh_max = nozzle * float(extruder.get("max_layer_height_ratio", 0.85))
+
+        new_nodes: list[Any] = []
+        for node in self.nodes:
+            if not isinstance(node, Path):
+                new_nodes.append(copy.deepcopy(node))
+                continue
+
+            deformed = node.deform_z(fn)
+            if auto_layer_height and len(node.points) >= 2:
+                n_segs = len(node.points) - 1
+                new_lhs: list[float] = []
+                for i in range(n_segs):
+                    p0 = node.points[i]
+                    p1 = node.points[i + 1]
+                    mx = 0.5 * (p0[0] + p1[0])
+                    my = 0.5 * (p0[1] + p1[1])
+                    mz_orig = 0.5 * (p0[2] + p1[2])
+                    orig_lh = _segment_value_at(node.recipe.layer_height, i)
+                    z_top = float(fn(mx, my, mz_orig))
+                    z_prev_orig = mz_orig - orig_lh
+                    z_bot = 0.0 if z_prev_orig <= 1e-9 else float(fn(mx, my, z_prev_orig))
+                    dz = max(lh_min, min(lh_max, z_top - z_bot))
+                    new_lhs.append(dz)
+                deformed = deformed._clone(
+                    recipe=deformed.recipe.replace(layer_height=new_lhs)
+                )
+            new_nodes.append(deformed)
+
+        return Program(
+            nodes=new_nodes,
+            machine=Machine(self.machine.to_dict()),
+            keepouts=copy.deepcopy(self.keepouts),
+            metadata=dict(self.metadata),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        ir_nodes: list[dict[str, Any]] = []
+        for node in self.nodes:
+            if hasattr(node, "to_ir_node"):
+                ir_nodes.append(node.to_ir_node())
+            elif isinstance(node, dict):
+                ir_nodes.append(node)
+            else:
+                raise TypeError(f"Unsupported IR node in Program: {node!r}")
+
+        keepout_dicts = [
+            k.to_dict() if isinstance(k, KeepOut) else copy.deepcopy(k)
+            for k in self.keepouts
+        ]
+        return {
+            "nodes": ir_nodes,
+            "machine": self.machine.to_dict(),
+            "keepout_zones": keepout_dicts,
+            "metadata": dict(self.metadata),
+        }
+
+    def to_json(self, indent: int | None = None) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
+
+    def compile(self, **options: Any) -> Compiled:
+        opts_json = _build_compile_options_json(options)
+        raw = _native.compile_program_json(self.to_json(), opts_json)
+        return Compiled(json.loads(raw), raw)
+
+    def verify(
+        self,
+        compiled: Compiled | None = None,
+        target: TargetGeometry | dict[str, Any] | None = None,
+        stress_field: dict[str, Any] | None = None,
+    ) -> Report:
+        compiled_json = None if compiled is None else compiled.to_json()
+        raw = _native.verify_program_json(
+            self.to_json(),
+            compiled_json,
+            _target_to_json(target),
+            _stress_to_json(stress_field),
+        )
+        return Report(json.loads(raw))
+
+    def __repr__(self) -> str:
+        return f"Program(nodes={len(self.nodes)}, machine={self.machine.name!r})"
+
+
+# ---------------------------------------------------------------------------
+# Raw G-code checker
+# ---------------------------------------------------------------------------
+
+
+def check_gcode(gcode_text: str, machine: Machine | None = None) -> dict[str, Any]:
+    """Lift, physically verify, and raw-audit any G-code string in milliseconds."""
+    m = machine if machine is not None else Machine.a1_mini()
+    data = json.loads(_native.check_gcode_json(str(gcode_text), m.to_json()))
+    if isinstance(data, dict) and "report" in data and "ok" not in data:
+        rep = data["report"]
+        if isinstance(rep, dict):
+            data.setdefault("ok", rep.get("ok"))
+            data.setdefault("errors", rep.get("errors", []))
+            data.setdefault("warnings", rep.get("warnings", []))
+            data.setdefault("metrics", rep.get("metrics", {}))
+            data.setdefault("kinematics", rep.get("kinematics", {}))
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Gym-style Evaluation & Defect Attribution Environment
+# ---------------------------------------------------------------------------
+
+
+class Env:
+    """Gym-style verification, reward shaping, and 3D defect attribution environment."""
+
+    def __init__(
+        self,
+        name: str,
+        description: str = "",
+        weights: dict[str, float] | None = None,
+        require_zero_travels: bool = False,
+        require_keepout_clean: bool = True,
+        require_pause: bool = False,
+        target: TargetGeometry | dict[str, Any] | None = None,
+        stress_field: dict[str, Any] | None = None,
+    ) -> None:
+        self.name = str(name)
+        self.description = str(description)
+        self.weights = (
+            dict(_DEFAULT_ENV_WEIGHTS)
+            if weights is None
+            else {str(k): float(v) for k, v in weights.items()}
+        )
+        self.require_zero_travels = bool(require_zero_travels)
+        self.require_keepout_clean = bool(require_keepout_clean)
+        self.require_pause = bool(require_pause)
+        self.target = target
+        self.stress_field = stress_field
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        target_dict = (
+            self.target.to_dict()
+            if isinstance(self.target, TargetGeometry)
+            else copy.deepcopy(self.target)
+        )
+        return {
+            "name": self.name,
+            "description": self.description,
+            "weights": dict(self.weights),
+            "require_zero_travels": self.require_zero_travels,
+            "require_keepout_clean": self.require_keepout_clean,
+            "require_pause": self.require_pause,
+            "target_geometry": target_dict,
+            "stress_field": copy.deepcopy(self.stress_field),
+        }
+
+    def to_spec_json(self) -> str:
+        return json.dumps(self.to_spec_dict())
+
+    def evaluate(self, program: Program, **compile_options: Any) -> StepResult:
+        opts_json = _build_compile_options_json(compile_options)
+        raw = _native.evaluate_env_json(
+            self.to_spec_json(), program.to_json(), opts_json
+        )
+        data = json.loads(raw)
+        compiled_dict = data["compiled"]
+        return StepResult(
+            reward=float(data["reward"]),
+            breakdown={str(k): float(v) for k, v in data["breakdown"].items()},
+            report=Report(data["report"]),
+            compiled=Compiled(compiled_dict, json.dumps(compiled_dict)),
+        )
+
+    def attribute_defect(
+        self,
+        program: Program,
+        xyz: Sequence[float],
+        defect_type: str,
+        compiled: Compiled | None = None,
+        description: str = "",
+    ) -> dict[str, Any]:
+        defect = {
+            "location_xyz": _to_vec3(xyz),
+            "defect_type": str(defect_type),
+            "description": str(description),
+        }
+        compiled_json = None if compiled is None else compiled.to_json()
+        raw = _native.attribute_defect_json(
+            self.to_spec_json(),
+            program.to_json(),
+            json.dumps(defect),
+            compiled_json,
+        )
+        return json.loads(raw)

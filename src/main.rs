@@ -7,12 +7,13 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pathcraft::compiler::CompileOptions;
+use pathcraft::compiler::{CompileOptions, compile_program};
 use pathcraft::demos::{
     apply_self_healing_patch, demo_1_nonplanar_bracket, demo_2_zero_travel_auxetic,
     demo_3_support_free_overhang, demo_4_multiprocess_enclosure, demo_5_self_healing_loop,
 };
 use pathcraft::env::ToolpathEnv;
+use pathcraft::ir::Program;
 use pathcraft::lifter::{LiftStats, lift_gcode};
 use pathcraft::machine::MachineProfile;
 use pathcraft::verifier::{VerificationReport, audit_raw_gcode, verify_program};
@@ -28,19 +29,26 @@ struct CheckJsonOutput {
 fn print_usage() {
     println!(
         "\
-pathcraft - Semantic Toolpath IR verifier, G-code lifter, and benchmark CLI
+pathcraft - Semantic Toolpath IR compiler, verifier, G-code lifter, and benchmark CLI
 
 USAGE:
+    pathcraft compile <program.json> [-o <out.gcode>] [--no-verify]
     pathcraft check <file.gcode> [--machine a1-mini|p1s|voron|<path.json>] [--json]
     pathcraft machine dump <a1-mini|p1s|voron>
     pathcraft benchmark
     pathcraft --help | -h
 
 SUBCOMMANDS:
+    compile       Compile a PathCraft IR JSON program to G-code, verifying by default.
+                  Exits 0 on success, 1 if verification fails or I/O fails.
     check         Lift raw G-code into PathCraft IR and run full physical verification.
                   Exits 0 if verification passes, 1 otherwise.
     machine dump  Print a preset machine profile as pretty JSON to stdout.
     benchmark     Run all 5 flagship demos through ToolpathEnv and print a summary table.
+
+OPTIONS (compile):
+    -o, --output <file>   Write compiled G-code to <file> instead of stdout
+    --no-verify           Skip physical verification after compiling
 
 OPTIONS (check):
     --machine <profile>   Target machine profile: a1-mini (default), p1s, voron, or path to a JSON profile
@@ -432,6 +440,101 @@ fn cmd_machine(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_compile(args: &[String]) -> ExitCode {
+    let mut program_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut no_verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            "--no-verify" => {
+                no_verify = true;
+            }
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: -o/--output requires a file path");
+                    return ExitCode::from(2);
+                }
+                output_path = Some(args[i].clone());
+            }
+            arg if arg.starts_with("--output=") => {
+                output_path = Some(arg.trim_start_matches("--output=").to_string());
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("Error: unknown option '{arg}'");
+                return ExitCode::from(2);
+            }
+            positional => {
+                if program_path.is_some() {
+                    eprintln!("Error: unexpected extra argument '{positional}'");
+                    return ExitCode::from(2);
+                }
+                program_path = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = program_path else {
+        eprintln!("Error: missing <program.json> argument.\n");
+        print_usage();
+        return ExitCode::from(2);
+    };
+
+    let json_text = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: failed to read '{path}': {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let prog: Program = match serde_json::from_str(&json_text) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Error: failed to parse program JSON '{path}': {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let compiled = compile_program(&prog, &CompileOptions::default());
+
+    if !no_verify {
+        let report = verify_program(&prog, Some(&compiled), None);
+        if !report.ok {
+            eprintln!("{}", report.summary());
+            return ExitCode::from(1);
+        }
+    }
+
+    if let Some(ref out_path) = output_path {
+        if let Err(err) = fs::write(out_path, &compiled.gcode) {
+            eprintln!("Error: failed to write '{out_path}': {err}");
+            return ExitCode::from(1);
+        }
+    } else {
+        println!("{}", compiled.gcode);
+    }
+
+    eprintln!(
+        "Compiled: {} lines | {:.2} mm extrusion | {} extrude moves | {} travels | {} retractions | {} wipes",
+        compiled.lines.len(),
+        compiled.stats.total_extrusion_mm,
+        compiled.stats.extrude_moves,
+        compiled.stats.travel_moves,
+        compiled.stats.retractions,
+        compiled.stats.wipes
+    );
+
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -440,6 +543,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "compile" => cmd_compile(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "machine" => cmd_machine(&args[1..]),
         "benchmark" => cmd_benchmark(),

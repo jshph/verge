@@ -1,2 +1,8 @@
 /target
 Cargo.lock
+crates/pathcraft-py/.venv
+crates/pathcraft-py/target
+crates/pathcraft-py/Cargo.lock
+**/__pycache__
+**/.pytest_cache
+*.so
