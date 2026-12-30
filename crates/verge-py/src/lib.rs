@@ -7,7 +7,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde::Serialize;
 
-use verge::compiler::{CompileOptions, CompileStats, CompiledProgram, compile_program};
+use verge::compiler::{
+    CompileOptions, CompileStats, CompiledProgram, compile_program, insert_pause_at_z,
+};
 use verge::env::{DefectReport, TaskSpec, ToolpathEnv};
 use verge::geometry::{
     fill_polygon, generate_fermat_spiral_fill, offset_polygon, polyhole_xy,
@@ -131,6 +133,20 @@ fn lift_gcode_json(
     let (prog, _stats) = lift_gcode(gcode, machine);
     let program_json = serde_json::to_string(&prog).map_err(json_err)?;
     Ok((program_json, inferred_machine_json, notes))
+}
+
+#[pyfunction]
+#[pyo3(signature = (program_json, z_mm, message=None))]
+fn insert_pause_at_z_json(
+    program_json: &str,
+    z_mm: f64,
+    message: Option<&str>,
+) -> PyResult<(String, usize)> {
+    let program: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let (updated, idx) = insert_pause_at_z(&program, z_mm, message.map(|s| s.to_string()))
+        .map_err(PyValueError::new_err)?;
+    let out_json = serde_json::to_string(&updated).map_err(json_err)?;
+    Ok((out_json, idx))
 }
 
 #[pyfunction]
@@ -269,6 +285,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(check_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(lift_gcode_json, m)?)?;
+    m.add_function(wrap_pyfunction!(insert_pause_at_z_json, m)?)?;
     m.add_function(wrap_pyfunction!(splice_region_json, m)?)?;
     m.add_function(wrap_pyfunction!(patch_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(render_preview_html, m)?)?;

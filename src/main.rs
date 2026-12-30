@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use verge::compiler::{CompileOptions, CompileStats, compile_program};
+use verge::compiler::{CompileOptions, CompileStats, compile_program, insert_pause_at_z};
 use verge::ir::{IRNode, Program, Role, Vec3};
 use verge::kinematics::simulate_kinematics;
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode};
@@ -130,6 +130,11 @@ OPTIONS (postprocess):
     --fan-lookahead         Enable backward time-integrated fan spin-up look-ahead
     --cooling               Enable dynamic layer-time cooling throttle & fan boost
     --travel-opt            Enable island reordering and keep-out combing
+    --bricklayers           Stagger alternating intermediate inner walls by +0.5*layer_height (BrickLayers)
+    --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
+    --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
+    --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
+    --pause-message <text>  Message for --pause-at-z (default: \"Insert hardware and resume\")
     --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|<path.json>)
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     --report <path.json>    Write JSON verification & compilation report to <path.json>
@@ -1059,6 +1064,11 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_fan_lookahead = false;
     let mut opt_cooling = false;
     let mut opt_travel = false;
+    let mut opt_bricklayers = false;
+    let mut opt_reverse_overhangs = false;
+    let mut opt_spiral_zhop = false;
+    let mut pause_at_zs: Vec<f64> = Vec::new();
+    let mut pause_message: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1073,6 +1083,49 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             "--fan-lookahead" => opt_fan_lookahead = true,
             "--cooling" => opt_cooling = true,
             "--travel-opt" => opt_travel = true,
+            "--bricklayers" => opt_bricklayers = true,
+            "--reverse-overhangs" => opt_reverse_overhangs = true,
+            "--spiral-zhop" => opt_spiral_zhop = true,
+            "--pause-at-z" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --pause-at-z requires a numeric height in mm");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<f64>() {
+                    Ok(z) if z.is_finite() && z > 0.0 => pause_at_zs.push(z),
+                    _ => {
+                        eprintln!(
+                            "Error: invalid --pause-at-z value '{}' (expected positive number in mm)",
+                            args[i]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--pause-at-z=") => {
+                let raw = arg.trim_start_matches("--pause-at-z=");
+                match raw.parse::<f64>() {
+                    Ok(z) if z.is_finite() && z > 0.0 => pause_at_zs.push(z),
+                    _ => {
+                        eprintln!(
+                            "Error: invalid --pause-at-z value '{raw}' (expected positive number in mm)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--pause-message" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --pause-message requires a text value");
+                    return ExitCode::from(2);
+                }
+                pause_message = Some(args[i].clone());
+            }
+            arg if arg.starts_with("--pause-message=") => {
+                pause_message = Some(arg.trim_start_matches("--pause-message=").to_string());
+            }
             "--machine" | "-m" => {
                 i += 1;
                 if i >= args.len() {
@@ -1149,9 +1202,19 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let has_transforms = opt_scarf || opt_fan_lookahead || opt_cooling || opt_travel;
+    let has_transforms = opt_scarf
+        || opt_fan_lookahead
+        || opt_cooling
+        || opt_travel
+        || opt_bricklayers
+        || opt_reverse_overhangs
+        || opt_spiral_zhop
+        || !pause_at_zs.is_empty();
     let should_write = has_transforms || output_path.is_some();
     let out_path = output_path.unwrap_or_else(|| in_path.clone());
+
+    pause_at_zs.sort_by(|a, b| a.total_cmp(b));
+    pause_at_zs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
     let (is_3mf, plates) = match read_input_plates(&in_path) {
         Ok(v) => v,
@@ -1169,6 +1232,10 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         enable_wipe: false,
         enable_scarf_seam: opt_scarf,
         enable_safc: false,
+        enable_bricklayers: opt_bricklayers,
+        bricklayers_flow_boost: 1.05,
+        enable_reverse_overhangs: opt_reverse_overhangs,
+        spiral_z_hop: opt_spiral_zhop,
     };
 
     let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
@@ -1204,6 +1271,16 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                     {
                         p.recipe.scarf_seam_length = 10.0;
                     }
+                }
+            }
+        }
+
+        for &z_mm in &pause_at_zs {
+            match insert_pause_at_z(&prog, z_mm, pause_message.clone()) {
+                Ok((updated, _idx)) => prog = updated,
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    return ExitCode::from(1);
                 }
             }
         }
