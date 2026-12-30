@@ -194,7 +194,7 @@ fn has_self_intersection(verts: &[Vec2]) -> bool {
             }
             let c = verts[j];
             let d = verts[(j + 1) % n];
-            if segments_strictly_cross(a, b, c, d) {
+            if segments_intersect_2d(a, b, c, d) {
                 return true;
             }
         }
@@ -202,12 +202,240 @@ fn has_self_intersection(verts: &[Vec2]) -> bool {
     false
 }
 
+/// Minimum Euclidean distance from point `p` to the boundary edges of an open polygon ring.
+fn point_to_polygon_boundary_dist(p: Vec2, ring: &[Vec2]) -> f64 {
+    let n = ring.len();
+    if n < 2 {
+        return f64::INFINITY;
+    }
+    let mut min_d = f64::INFINITY;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let len2 = abx * abx + aby * aby;
+        let d = if len2 < 1e-18 {
+            dist2(p, a)
+        } else {
+            let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0);
+            let proj = [a[0] + t * abx, a[1] + t * aby];
+            dist2(p, proj)
+        };
+        if d < min_d {
+            min_d = d;
+        }
+    }
+    min_d
+}
+
+/// Computes the area-weighted centroid of a simple 2D polygon (falls back to vertex average if degenerate).
+fn polygon_centroid(poly: &[Vec2]) -> Vec2 {
+    let n = poly.len();
+    if n == 0 {
+        return [0.0, 0.0];
+    }
+    let mut twice_area = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        twice_area += cross;
+        cx += (a[0] + b[0]) * cross;
+        cy += (a[1] + b[1]) * cross;
+    }
+    if twice_area.abs() > 1e-12 {
+        [cx / (3.0 * twice_area), cy / (3.0 * twice_area)]
+    } else {
+        let inv = 1.0 / (n as f64);
+        let sx: f64 = poly.iter().map(|p| p[0]).sum();
+        let sy: f64 = poly.iter().map(|p| p[1]).sum();
+        [sx * inv, sy * inv]
+    }
+}
+
+/// Splits a self-intersecting closed 2D ring at all pairwise segment intersections
+/// and extracts all simple sub-loops via Eulerian cycle decomposition with leftmost-turn preference.
+fn split_self_intersecting_ring(ring: &[Vec2]) -> Vec<Vec<Vec2>> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+
+    // 1. Collect intersection parameters along each edge.
+    let mut edge_splits: Vec<Vec<(f64, Vec2)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let rx = b[0] - a[0];
+        let ry = b[1] - a[1];
+        let r_len2 = rx * rx + ry * ry;
+        if r_len2 < 1e-18 {
+            continue;
+        }
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let c = ring[j];
+            let d = ring[(j + 1) % n];
+            let sx = d[0] - c[0];
+            let sy = d[1] - c[1];
+            let s_len2 = sx * sx + sy * sy;
+            if s_len2 < 1e-18 {
+                continue;
+            }
+            let denom = rx * sy - ry * sx;
+            let qpx = c[0] - a[0];
+            let qpy = c[1] - a[1];
+
+            if denom.abs() > 1e-12 {
+                let t = (qpx * sy - qpy * sx) / denom;
+                let u = (qpx * ry - qpy * rx) / denom;
+                if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+                    let tc = t.clamp(0.0, 1.0);
+                    let uc = u.clamp(0.0, 1.0);
+                    let pt = [a[0] + tc * rx, a[1] + tc * ry];
+                    edge_splits[i].push((tc, pt));
+                    edge_splits[j].push((uc, pt));
+                }
+            } else if orient2d(a, b, c).abs() <= 1e-7 {
+                // Collinear overlap: project endpoints onto the opposite segment.
+                for &pt in &[c, d] {
+                    let t = ((pt[0] - a[0]) * rx + (pt[1] - a[1]) * ry) / r_len2;
+                    if t > 1e-7 && t < 1.0 - 1e-7 {
+                        edge_splits[i].push((t, [a[0] + t * rx, a[1] + t * ry]));
+                    }
+                }
+                for &pt in &[a, b] {
+                    let u = ((pt[0] - c[0]) * sx + (pt[1] - c[1]) * sy) / s_len2;
+                    if u > 1e-7 && u < 1.0 - 1e-7 {
+                        edge_splits[j].push((u, [c[0] + u * sx, c[1] + u * sy]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Build a directed planar Eulerian graph by welding vertices within `eps`.
+    let merge_eps = 1e-5;
+    let mut nodes: Vec<Vec2> = Vec::with_capacity(n * 2);
+    fn get_or_add(nodes: &mut Vec<Vec2>, p: Vec2, merge_eps: f64) -> usize {
+        for (idx, &existing) in nodes.iter().enumerate() {
+            if dist2(existing, p) <= merge_eps {
+                return idx;
+            }
+        }
+        nodes.push(p);
+        nodes.len() - 1
+    }
+
+    // Directed edges stored as (from, to, used).
+    let mut edges: Vec<(usize, usize, bool)> = Vec::with_capacity(n * 2);
+    let mut out_adj: Vec<Vec<usize>> = Vec::new();
+
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let mut pts = Vec::with_capacity(edge_splits[i].len() + 2);
+        pts.push((0.0_f64, a));
+        pts.extend(edge_splits[i].iter().copied());
+        pts.push((1.0_f64, b));
+        pts.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(Ordering::Equal));
+
+        for w in pts.windows(2) {
+            if dist2(w[0].1, w[1].1) <= merge_eps {
+                continue;
+            }
+            let u = get_or_add(&mut nodes, w[0].1, merge_eps);
+            let v = get_or_add(&mut nodes, w[1].1, merge_eps);
+            if u == v {
+                continue;
+            }
+            if out_adj.len() < nodes.len() {
+                out_adj.resize_with(nodes.len(), Vec::new);
+            }
+            let e_idx = edges.len();
+            edges.push((u, v, false));
+            out_adj[u].push(e_idx);
+        }
+    }
+
+    if out_adj.len() < nodes.len() {
+        out_adj.resize_with(nodes.len(), Vec::new);
+    }
+
+    // 3. Extract minimal CCW faces via deterministic planar next-edge routing.
+    // For each directed edge e = (u -> v), pick the outgoing edge from v that makes the
+    // sharpest left (most CCW, non-180-deg-reversing) turn. Every directed edge has a unique
+    // successor, so following successor chains partitions all edges into exact minimal cycles.
+    let mut next_edge: Vec<Option<usize>> = vec![None; edges.len()];
+    for (e_idx, &(u, v, _)) in edges.iter().enumerate() {
+        let dx = nodes[v][0] - nodes[u][0];
+        let dy = nodes[v][1] - nodes[u][1];
+        let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+        let idir = [dx / len, dy / len];
+
+        let mut best: Option<(usize, f64)> = None;
+        for &cand in &out_adj[v] {
+            let w = edges[cand].1;
+            let odx = nodes[w][0] - nodes[v][0];
+            let ody = nodes[w][1] - nodes[v][1];
+            let olen = (odx * odx + ody * ody).sqrt().max(1e-12);
+            let odir = [odx / olen, ody / olen];
+            let mut ang = (idir[0] * odir[1] - idir[1] * odir[0])
+                .atan2(idir[0] * odir[0] + idir[1] * odir[1]);
+            if ang > PI - 1e-6 || ang < -PI + 1e-6 {
+                ang = -PI;
+            }
+            if best.map_or(true, |(_, bs)| ang > bs) {
+                best = Some((cand, ang));
+            }
+        }
+        next_edge[e_idx] = best.map(|(c, _)| c);
+    }
+
+    let mut visited = vec![false; edges.len()];
+    let mut loops: Vec<Vec<Vec2>> = Vec::new();
+
+    for start_e in 0..edges.len() {
+        if visited[start_e] {
+            continue;
+        }
+        let mut chain: Vec<usize> = Vec::new();
+        let mut cur = Some(start_e);
+        while let Some(e) = cur {
+            if let Some(pos) = chain.iter().position(|&x| x == e) {
+                let cycle_pts: Vec<Vec2> = chain[pos..]
+                    .iter()
+                    .map(|&ce| nodes[edges[ce].0])
+                    .collect();
+                let cleaned_cycle = clean_open_ring(&cycle_pts);
+                if cleaned_cycle.len() >= 3 {
+                    loops.push(cleaned_cycle);
+                }
+                break;
+            }
+            if visited[e] {
+                break;
+            }
+            visited[e] = true;
+            chain.push(e);
+            cur = next_edge[e];
+        }
+    }
+
+    loops
+}
+
 /// Cleanly offsets a closed 2D polygon outward (`distance > 0`) or inward (`distance < 0`).
 ///
 /// Normalizes winding to CCW so positive always grows and negative always shrinks,
 /// clamps miter length to `mitre_limit * distance.abs()` (beveling sharp spikes),
-/// skips zero-length edges, and returns an empty `Vec` if the polygon collapses,
-/// flips orientation, or self-intersects severely.
+/// skips zero-length edges, splits self-intersecting concave offsets into all valid
+/// positive-area islands, and returns an empty `Vec` if the polygon collapses.
 pub fn offset_polygon(poly: &[Vec2], distance: f64, mitre_limit: f64) -> Vec<Vec<Vec2>> {
     let mut verts = clean_open_ring(poly);
     if verts.len() < 3 {
@@ -301,22 +529,72 @@ pub fn offset_polygon(poly: &[Vec2], distance: f64, mitre_limit: f64) -> Vec<Vec
         return Vec::new();
     }
 
-    let new_area = polygon_signed_area(&cleaned);
-    // Reject flipped orientation or collapsed area (< 0.05 mm^2).
-    if new_area < 0.05 {
-        return Vec::new();
-    }
-    // Reject severe self-intersection or inverted shrinkage.
-    if distance < 0.0 && new_area >= orig_area.abs() {
-        return Vec::new();
-    }
-    if has_self_intersection(&cleaned) {
-        return Vec::new();
+    // Fast path for non-self-intersecting convex/simple offsets.
+    if !has_self_intersection(&cleaned) {
+        let new_area = polygon_signed_area(&cleaned);
+        if new_area < 0.05 {
+            return Vec::new();
+        }
+        if distance < 0.0 {
+            if new_area >= orig_area.abs() {
+                return Vec::new();
+            }
+            // Reject double-inverted thin strips/squares shrunk past half-width.
+            let min_req = distance.abs() - 1e-2;
+            let has_valid_inset_vertex = cleaned.iter().any(|&p| {
+                point_in_polygon(p, &verts)
+                    && point_to_polygon_boundary_dist(p, &verts) >= min_req
+            });
+            if !has_valid_inset_vertex {
+                return Vec::new();
+            }
+        }
+        let mut closed = cleaned;
+        closed.push(closed[0]);
+        return vec![closed];
     }
 
-    let mut closed = cleaned;
-    closed.push(closed[0]);
-    vec![closed]
+    // Self-intersecting offset (e.g., pinched dumbbell or H-shape): split at pairwise
+    // segment intersections and extract all valid positive-area CCW islands.
+    let sub_loops = split_self_intersecting_ring(&cleaned);
+    let mut valid_islands: Vec<(f64, Vec<Vec2>)> = Vec::new();
+    let min_req = distance.abs() - 1e-2;
+
+    for sub in sub_loops {
+        if sub.len() < 3 {
+            continue;
+        }
+        let area = polygon_signed_area(&sub);
+        if area <= 0.05 {
+            continue;
+        }
+        if has_self_intersection(&sub) {
+            continue;
+        }
+        if distance < 0.0 {
+            if area >= orig_area.abs() {
+                continue;
+            }
+            let centroid = polygon_centroid(&sub);
+            if !point_in_polygon(centroid, &verts) {
+                continue;
+            }
+            let has_valid_inset_vertex = sub.iter().any(|&p| {
+                point_in_polygon(p, &verts)
+                    && point_to_polygon_boundary_dist(p, &verts) >= min_req
+            });
+            if !has_valid_inset_vertex {
+                continue;
+            }
+        }
+        let mut closed = sub;
+        closed.push(closed[0]);
+        valid_islands.push((area, closed));
+    }
+
+    // Sort largest island first for deterministic output.
+    valid_islands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    valid_islands.into_iter().map(|(_, poly)| poly).collect()
 }
 
 /// Generates clipped scanline infill segments inside `exterior` and outside `holes`.

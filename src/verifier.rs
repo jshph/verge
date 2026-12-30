@@ -420,15 +420,20 @@ fn parse_gcode_words(line: &str) -> (Option<i32>, Option<i32>, Option<f64>, Opti
     (g_val, m_val, f_val, e_val, has_xy)
 }
 
-/// Check 11: Audit compiled G-code for G90/M83 modes and retraction feedrate bugs.
-fn audit_compiled_gcode(compiled: &CompiledProgram, machine: &MachineProfile, errors: &mut Vec<Issue>) {
+/// Audit raw G-code lines for G90/M83 modes and retraction feedrate bugs.
+fn audit_gcode_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    machine: &MachineProfile,
+) -> (Vec<Issue>, Vec<Issue>) {
+    let mut errors: Vec<Issue> = Vec::new();
+    let warnings: Vec<Issue> = Vec::new();
     let mut has_g90 = false;
     let mut has_m83 = false;
     let mut modal_f: Option<f64> = None;
     let max_retract_f = machine.max_retract_speed * 60.0 * 1.05;
     let mut retract_bug_count = 0usize;
 
-    for (idx, raw) in compiled.lines.iter().enumerate() {
+    for (idx, raw) in lines.enumerate() {
         let line_no = idx + 1;
         let (g_val, m_val, f_val, e_val, has_xy) = parse_gcode_words(raw);
 
@@ -492,7 +497,7 @@ fn audit_compiled_gcode(compiled: &CompiledProgram, machine: &MachineProfile, er
             severity: Severity::Error,
             code: "missing_gcode_mode".into(),
             message: format!(
-                "Compiled G-code missing required positioning/extrusion mode(s): {}",
+                "G-code missing required positioning/extrusion mode(s): {}",
                 missing.join(", ")
             ),
             node_index: None,
@@ -501,6 +506,25 @@ fn audit_compiled_gcode(compiled: &CompiledProgram, machine: &MachineProfile, er
             metric: None,
         });
     }
+
+    (errors, warnings)
+}
+
+/// Audit raw G-code text for G90/M83 modal safety and retraction feedrate bugs.
+pub fn audit_raw_gcode(gcode: &str, machine: &MachineProfile) -> (Vec<Issue>, Vec<Issue>) {
+    audit_gcode_lines(gcode.lines(), machine)
+}
+
+/// Check 11: Audit compiled G-code for G90/M83 modes and retraction feedrate bugs.
+fn audit_compiled_gcode(
+    compiled: &CompiledProgram,
+    machine: &MachineProfile,
+    errors: &mut Vec<Issue>,
+    warnings: &mut Vec<Issue>,
+) {
+    let (errs, warns) = audit_gcode_lines(compiled.lines.iter().map(|s| s.as_str()), machine);
+    errors.extend(errs);
+    warnings.extend(warns);
 }
 
 /// Insert `(z_lo, z_hi, stamp, deposit_time_s)` into a cell's sorted Z-interval list, merging overlapping intervals.
@@ -566,6 +590,47 @@ fn segment_value_min_max(v: &SegmentValue) -> Option<(f64, f64)> {
             }
         }
     }
+}
+
+fn path_xy_bbox(pts: &[Vec3]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in pts {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
+fn polylines_overlap_xy(a: &[Vec3], b: &[Vec3], tol: f64) -> bool {
+    let check = |pts: &[Vec3], segs: &[Vec3]| -> bool {
+        if segs.len() < 2 {
+            return false;
+        }
+        for p in pts {
+            let p2 = [p[0], p[1]];
+            for w in segs.windows(2) {
+                let s0 = [w[0][0], w[0][1]];
+                let s1 = [w[1][0], w[1][1]];
+                if p2[0] < s0[0].min(s1[0]) - tol
+                    || p2[0] > s0[0].max(s1[0]) + tol
+                    || p2[1] < s0[1].min(s1[1]) - tol
+                    || p2[1] > s0[1].max(s1[1]) + tol
+                {
+                    continue;
+                }
+                if point_to_segment_dist_2d(p2, s0, s1) <= tol {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    check(a, b) || check(b, a)
 }
 
 /// Run all physical, geometric, kinematic, thermal, target-fidelity, machine-safety, and G-code checks.
@@ -711,10 +776,13 @@ pub fn verify_program_with_stress(
         }
     }
 
+    // Run S-curve kinematic simulation first so Check 2 thermal weld history uses true kinematic timestamps.
+    let kin = simulate_kinematics(nodes, machine);
+
     // ------------------------------------------------------------------
     // Check 2 (3D Printhead Clearance Cone Collision),
     // Check 3 (Order-Aware Overhang, Bridge & Sideways-Ledge) &
-    // NIST-Inspired Local Thermal Weld History
+    // NIST-Inspired Material-Aware Local Thermal Weld History
     // ------------------------------------------------------------------
     let mut collision_count = 0usize;
     let mut overhang_bad_len = 0.0;
@@ -832,6 +900,17 @@ pub fn verify_program_with_stress(
                         &mut s_spd,
                     );
                     let n_samp = s_pts.len();
+                    if let Some(&t_start) = kin.node_start_times_s.get(&idx) {
+                        sim_time_s = t_start;
+                    }
+                    let nom_time: f64 = (0..n_samp)
+                        .map(|k| s_ds[k] / s_spd[k].clamp(1e-3, machine.max_velocity))
+                        .sum();
+                    let time_scale = match kin.node_durations_s.get(&idx).copied() {
+                        Some(dur) if dur > 0.0 && nom_time > 1e-9 => dur / nom_time,
+                        Some(dur) if dur <= 0.0 => 0.0,
+                        _ => 1.0,
+                    };
                     s_time.clear();
                     s_time.resize(n_samp, 0.0);
                     iy_all.clear();
@@ -887,7 +966,7 @@ pub fn verify_program_with_stress(
                             let spd_k = s_spd[k].clamp(1e-3, machine.max_velocity);
                             let t_k = sim_time_s;
                             s_time[k] = t_k;
-                            sim_time_s += s_ds[k] / spd_k;
+                            sim_time_s += (s_ds[k] / spd_k) * time_scale;
                             let iy_k = iy_all[k];
                             let ix_k = ix_all[k];
                             let cutoff_step = global_step + (k - start_k) as i32 - recent_steps;
@@ -977,18 +1056,28 @@ pub fn verify_program_with_stress(
 
                                 if let Some(prev_t) = weld_sub_t {
                                     let dt_sub = (t_k - prev_t).max(0.0);
-                                    let t_sub = 40.0
-                                        + (path.recipe.nozzle_temp - 40.0)
-                                            * (-dt_sub / 12.0).exp();
-                                    let weld_score = if t_sub < 60.0 {
+                                    let mat = &machine.material;
+                                    let t_amb = mat.t_ambient_c;
+                                    let t_glass = mat.t_glass_c;
+                                    let t_slump = mat.t_slump_c;
+                                    let fan_frac = (path.recipe.fan_speed / 100.0).clamp(0.0, 1.0);
+                                    let tau_eff = mat.tau_cool_s.max(0.5)
+                                        * (1.0 + 0.5 * (1.0 - fan_frac));
+                                    let t_sub = t_amb
+                                        + (path.recipe.nozzle_temp - t_amb)
+                                            * (-dt_sub / tau_eff).exp();
+                                    let cold_span = (t_glass - t_amb).max(5.0);
+                                    let hot_span = (path.recipe.nozzle_temp - t_slump).max(10.0);
+                                    let weld_score = if t_sub < t_glass {
                                         cold_weld_contacts += 1;
-                                        ((t_sub - 40.0) / 20.0).clamp(0.1, 1.0)
-                                    } else if t_sub > 165.0 {
+                                        ((t_sub - t_amb) / cold_span).clamp(0.1, 1.0)
+                                    } else if t_sub > t_slump {
                                         thermal_slump_contacts += 1;
                                         if spd_k > machine.min_print_speed * 1.2 {
                                             unthrottled_slump_contacts += 1;
                                         }
-                                        ((215.0 - t_sub) / 50.0).clamp(0.2, 1.0)
+                                        ((path.recipe.nozzle_temp - t_sub) / hot_span)
+                                            .clamp(0.2, 1.0)
                                     } else {
                                         1.0
                                     };
@@ -1059,6 +1148,13 @@ pub fn verify_program_with_stress(
 
                         global_step += (end_k - start_k) as i32;
                         start_k = end_k;
+                    }
+
+                    if let (Some(&t_start), Some(&dur)) = (
+                        kin.node_start_times_s.get(&idx),
+                        kin.node_durations_s.get(&idx),
+                    ) {
+                        sim_time_s = t_start + dur;
                     }
 
                     if let Some(loc) = tip_hit_loc {
@@ -1212,26 +1308,33 @@ pub fn verify_program_with_stress(
                     }
                 }
                 IRNode::Travel(t) => {
-                    // Advance running simulation time by retraction/unretraction + wipe + travel duration
-                    if t.retract && t.retract_distance > 0.0 {
-                        if !(t.wipe_points.is_some() && t.wipe_while_retracting) {
-                            sim_time_s += t.retract_distance / t.retract_speed.max(1e-3);
+                    // Advance running simulation time using true S-curve kinematic timestamps when available
+                    if let (Some(&t_start), Some(&dur)) = (
+                        kin.node_start_times_s.get(&idx),
+                        kin.node_durations_s.get(&idx),
+                    ) {
+                        sim_time_s = t_start + dur;
+                    } else {
+                        if t.retract && t.retract_distance > 0.0 {
+                            if !(t.wipe_points.is_some() && t.wipe_while_retracting) {
+                                sim_time_s += t.retract_distance / t.retract_speed.max(1e-3);
+                            }
+                            sim_time_s += (t.retract_distance + t.unretract_extra.max(0.0))
+                                / t.unretract_speed.max(1e-3);
                         }
-                        sim_time_s += (t.retract_distance + t.unretract_extra.max(0.0))
-                            / t.unretract_speed.max(1e-3);
-                    }
-                    if let Some(ref wp) = t.wipe_points {
-                        let wipe_v = t
-                            .speed
-                            .min(t.retract_speed.max(30.0))
-                            .clamp(1e-3, machine.max_velocity);
-                        for w in wp.windows(2) {
-                            sim_time_s += dist3(w[0], w[1]) / wipe_v;
+                        if let Some(ref wp) = t.wipe_points {
+                            let wipe_v = t
+                                .speed
+                                .min(t.retract_speed.max(30.0))
+                                .clamp(1e-3, machine.max_velocity);
+                            for w in wp.windows(2) {
+                                sim_time_s += dist3(w[0], w[1]) / wipe_v;
+                            }
                         }
-                    }
-                    let travel_v = t.speed.clamp(1e-3, machine.max_velocity);
-                    for w in t.points.windows(2) {
-                        sim_time_s += dist3(w[0], w[1]) / travel_v;
+                        let travel_v = t.speed.clamp(1e-3, machine.max_velocity);
+                        for w in t.points.windows(2) {
+                            sim_time_s += dist3(w[0], w[1]) / travel_v;
+                        }
                     }
 
                     let mut t_tip_loc: Option<Vec3> = None;
@@ -1359,7 +1462,14 @@ pub fn verify_program_with_stress(
                         });
                     }
                 }
-                IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {}
+                IRNode::Pause(_) | IRNode::ToolChange(_) | IRNode::Macro(_) => {
+                    if let (Some(&t_start), Some(&dur)) = (
+                        kin.node_start_times_s.get(&idx),
+                        kin.node_durations_s.get(&idx),
+                    ) {
+                        sim_time_s = t_start + dur;
+                    }
+                }
             }
         }
     }
@@ -1382,8 +1492,9 @@ pub fn verify_program_with_stress(
             severity: Severity::Warning,
             code: "thermal_slump_risk".into(),
             message: format!(
-                "Local thermal slump risk: {:.1}% of inter-layer contacts deposited on molten substrate (> 165 C)",
-                thermal_slump_ratio * 100.0
+                "Local thermal slump risk: {:.1}% of inter-layer contacts deposited on molten substrate (> {:.0} C)",
+                thermal_slump_ratio * 100.0,
+                machine.material.t_slump_c
             ),
             node_index: None,
             feature_id: None,
@@ -1396,8 +1507,9 @@ pub fn verify_program_with_stress(
             severity: Severity::Warning,
             code: "cold_weld_delamination_risk".into(),
             message: format!(
-                "Cold-weld delamination risk: {:.1}% of inter-layer contacts deposited on substrate cooled below 60 C",
-                cold_weld_ratio * 100.0
+                "Cold-weld delamination risk: {:.1}% of inter-layer contacts deposited on substrate cooled below {:.0} C",
+                cold_weld_ratio * 100.0,
+                machine.material.t_glass_c
             ),
             node_index: None,
             feature_id: None,
@@ -1409,7 +1521,6 @@ pub fn verify_program_with_stress(
     // ------------------------------------------------------------------
     // Check 4: Volumetric Flow & Kinematics
     // ------------------------------------------------------------------
-    let kin = simulate_kinematics(nodes, machine);
     if kin.peak_volumetric_flow > machine.max_volumetric_flow * 1.02 {
         warnings.push(Issue {
             severity: Severity::Warning,
@@ -1553,7 +1664,12 @@ pub fn verify_program_with_stress(
             let lw = path.recipe.line_width.at(k);
             let lh = path.recipe.layer_height.at(k);
             lh_max = lh_max.max(lh);
-            let w = seg_len * lw * lh * path.recipe.flow_ratio;
+            let flow_scale = path
+                .segment_flow_scale
+                .as_ref()
+                .and_then(|arr| arr.get(k).copied())
+                .unwrap_or(1.0);
+            let w = seg_len * lw * lh * path.recipe.flow_ratio * flow_scale;
             com_num[0] += 0.5 * (p0[0] + p1[0]) * w;
             com_num[1] += 0.5 * (p0[1] + p1[1]) * w;
             com_num[2] += 0.5 * (p0[2] + p1[2]) * w;
@@ -1939,7 +2055,7 @@ pub fn verify_program_with_stress(
     // Check 11: Compiled G-code Audit
     // ------------------------------------------------------------------
     if let Some(comp) = compiled {
-        audit_compiled_gcode(comp, machine, &mut errors);
+        audit_compiled_gcode(comp, machine, &mut errors, &mut warnings);
     }
 
     // ------------------------------------------------------------------
@@ -2290,14 +2406,88 @@ pub fn verify_program_with_stress(
         }
     }
 
+    // 12d. 5-Axis Tool Normal Tilt Limit Verification
+    for (idx, node) in nodes.iter().enumerate() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        let Some(ref normals) = path.tool_normals else {
+            continue;
+        };
+        let mut worst_tilt = 0.0_f64;
+        let mut worst_loc: Option<Vec3> = None;
+        for (k, &n) in normals.iter().enumerate() {
+            let norm_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let nz = if norm_len > 1e-9 { n[2] / norm_len } else { 1.0 };
+            let tilt_deg = nz.clamp(-1.0, 1.0).acos().to_degrees();
+            if tilt_deg > worst_tilt {
+                worst_tilt = tilt_deg;
+                worst_loc = path.points.get(k).or_else(|| path.points.first()).copied();
+            }
+        }
+        if worst_tilt > machine.max_tilt_deg + 0.5 {
+            errors.push(Issue {
+                severity: Severity::Error,
+                code: "tool_tilt_exceeds_machine_limit".into(),
+                message: format!(
+                    "5-axis tool normal tilt {:.1} deg exceeds machine max_tilt_deg {:.1} deg",
+                    worst_tilt, machine.max_tilt_deg
+                ),
+                node_index: Some(idx),
+                feature_id: Some(path.provenance.feature_id.clone()),
+                location_xyz: worst_loc,
+                metric: Some(worst_tilt),
+            });
+        }
+    }
+
     // ------------------------------------------------------------------
     // Check 13: Functional Contract Enforcement
     // ------------------------------------------------------------------
     let mut contract_violations = 0usize;
     {
+        // Precompute last node index per feature so finished features are never tainted by later travels.
+        let mut airtight_last_idx: HashMap<(String, i32), usize> = HashMap::new();
+        let mut conductive_last_idx: HashMap<String, usize> = HashMap::new();
+        let mut interlocking_indices: Vec<usize> = Vec::new();
+
+        for (idx, node) in nodes.iter().enumerate() {
+            if let IRNode::Extrude(path) = node {
+                if path
+                    .contracts
+                    .iter()
+                    .any(|c| matches!(c, FunctionalContract::Airtight))
+                {
+                    airtight_last_idx.insert(
+                        (
+                            path.provenance.feature_id.clone(),
+                            infer_path_layer_bucket(path),
+                        ),
+                        idx,
+                    );
+                }
+                if path
+                    .contracts
+                    .iter()
+                    .any(|c| matches!(c, FunctionalContract::ConductiveTrace))
+                    && !path.points.is_empty()
+                {
+                    conductive_last_idx.insert(path.provenance.feature_id.clone(), idx);
+                }
+                if path
+                    .contracts
+                    .iter()
+                    .any(|c| matches!(c, FunctionalContract::InterlockingInterface))
+                    && !path.points.is_empty()
+                {
+                    interlocking_indices.push(idx);
+                }
+            }
+        }
+
         // (feature_id, layer_bucket) -> saw_travel_or_retract_since_last_extrude
         let mut airtight_active: HashMap<(String, i32), bool> = HashMap::new();
-        // feature_id -> (saw_big_travel, max_travel_mm)
+        // feature_id -> (saw_big_travel, max_travel_mm, prev_end)
         let mut conductive_active: HashMap<String, (bool, f64, Vec3)> = HashMap::new();
 
         for (idx, node) in nodes.iter().enumerate() {
@@ -2311,6 +2501,10 @@ pub fn verify_program_with_stress(
                         .contracts
                         .iter()
                         .any(|c| matches!(c, FunctionalContract::ConductiveTrace));
+                    let has_stress_aligned = path
+                        .contracts
+                        .iter()
+                        .any(|c| matches!(c, FunctionalContract::StressAligned));
 
                     if has_airtight {
                         if path.closed && path.recipe.scarf_seam_length <= 0.0 {
@@ -2351,7 +2545,10 @@ pub fn verify_program_with_stress(
                                 *saw_break = false;
                             }
                         } else {
-                            airtight_active.insert(key, false);
+                            airtight_active.insert(key.clone(), false);
+                        }
+                        if airtight_last_idx.get(&key).copied() == Some(idx) {
+                            airtight_active.remove(&key);
                         }
                     }
 
@@ -2359,9 +2556,15 @@ pub fn verify_program_with_stress(
                         let feat = path.provenance.feature_id.clone();
                         let cur_start = path.points[0];
                         let cur_end = *path.points.last().unwrap();
-                        if let Some((saw_big_travel, max_t_len, prev_end)) = conductive_active.get_mut(&feat) {
+                        if let Some((saw_big_travel, max_t_len, prev_end)) =
+                            conductive_active.get_mut(&feat)
+                        {
                             let direct_gap = dist3(*prev_end, cur_start);
-                            let break_len = if *saw_big_travel { max_t_len.max(direct_gap) } else { direct_gap };
+                            let break_len = if *saw_big_travel {
+                                max_t_len.max(direct_gap)
+                            } else {
+                                direct_gap
+                            };
                             if *saw_big_travel || direct_gap > 1.0 {
                                 contract_violations += 1;
                                 errors.push(Issue {
@@ -2381,13 +2584,78 @@ pub fn verify_program_with_stress(
                             }
                             *prev_end = cur_end;
                         } else {
-                            conductive_active.insert(feat, (false, 0.0, cur_end));
+                            conductive_active.insert(feat.clone(), (false, 0.0, cur_end));
+                        }
+                        if conductive_last_idx.get(&feat).copied() == Some(idx) {
+                            conductive_active.remove(&feat);
+                        }
+                    }
+
+                    if has_stress_aligned && path.points.len() >= 2 {
+                        let mut p_num = 0.0_f64;
+                        let mut p_den = 0.0_f64;
+                        for k in 0..(path.points.len() - 1) {
+                            let p0 = path.points[k];
+                            let p1 = path.points[k + 1];
+                            let dx = p1[0] - p0[0];
+                            let dy = p1[1] - p0[1];
+                            let dz = p1[2] - p0[2];
+                            let seg_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if seg_len <= 1e-9 {
+                                continue;
+                            }
+                            let s_opt = if let Some(sf) = stress_field {
+                                let mid = [
+                                    0.5 * (p0[0] + p1[0]),
+                                    0.5 * (p0[1] + p1[1]),
+                                    0.5 * (p0[2] + p1[2]),
+                                ];
+                                Some(sf.direction_at(mid))
+                            } else if let Some(ref sd) = path.stress_direction {
+                                if sd.is_empty() {
+                                    None
+                                } else if sd.len() == 1 {
+                                    Some(sd[0])
+                                } else {
+                                    Some(sd[k.min(sd.len() - 1)])
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(s) = s_opt {
+                                let s_norm = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                                if s_norm > 1e-9 {
+                                    let dot = ((dx * s[0] + dy * s[1] + dz * s[2])
+                                        / (seg_len * s_norm))
+                                        .abs();
+                                    p_num += dot * seg_len;
+                                    p_den += seg_len;
+                                }
+                            }
+                        }
+                        if p_den > 1e-9 {
+                            let align = p_num / p_den;
+                            if align < 0.70 {
+                                warnings.push(Issue {
+                                    severity: Severity::Warning,
+                                    code: "stress_alignment_contract_weak".into(),
+                                    message: format!(
+                                        "StressAligned path '{}' has mean alignment {:.1}% (< 70.0%)",
+                                        path.provenance.feature_id,
+                                        align * 100.0
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: path.points.first().copied(),
+                                    metric: Some(align),
+                                });
+                            }
                         }
                     }
                 }
                 IRNode::Travel(t) => {
                     let t_len: f64 = t.points.windows(2).map(|w| dist3(w[0], w[1])).sum();
-                    if t.retract || t_len > 1e-6 {
+                    if t.retract || t_len > 1.0 {
                         for saw_break in airtight_active.values_mut() {
                             *saw_break = true;
                         }
@@ -2400,6 +2668,76 @@ pub fn verify_program_with_stress(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Verify FunctionalContract::InterlockingInterface: staggered Z (BrickLayers) or multi-wall overlap
+        if !interlocking_indices.is_empty() {
+            let mut interlock_detected = false;
+            'interlock_check: for &idx_a in &interlocking_indices {
+                let IRNode::Extrude(path_a) = &nodes[idx_a] else {
+                    continue;
+                };
+                let z_a = path_a.points.iter().map(|p| p[2]).sum::<f64>()
+                    / path_a.points.len() as f64;
+                let lh_a = path_a.recipe.layer_height.mean().max(0.05);
+                let lw_a = path_a.recipe.line_width.mean().max(0.1);
+                let (ax0, ax1, ay0, ay1) = path_xy_bbox(&path_a.points);
+                let pad = 2.0 * lw_a;
+
+                for (idx_b, node_b) in nodes.iter().enumerate() {
+                    if idx_b == idx_a {
+                        continue;
+                    }
+                    let IRNode::Extrude(path_b) = node_b else {
+                        continue;
+                    };
+                    if path_b.points.is_empty() {
+                        continue;
+                    }
+                    let (bx0, bx1, by0, by1) = path_xy_bbox(&path_b.points);
+                    if bx1 < ax0 - pad
+                        || bx0 > ax1 + pad
+                        || by1 < ay0 - pad
+                        || by0 > ay1 + pad
+                    {
+                        continue;
+                    }
+                    let z_b = path_b.points.iter().map(|p| p[2]).sum::<f64>()
+                        / path_b.points.len() as f64;
+                    let dz = (z_a - z_b).abs();
+                    // Staggered Z (BrickLayers-style fractional layer offset)
+                    if dz >= 0.15 * lh_a && dz <= 0.85 * lh_a {
+                        interlock_detected = true;
+                        break 'interlock_check;
+                    }
+                    // Same-layer multi-wall XY overlap
+                    if dz <= 0.5 * lh_a
+                        && polylines_overlap_xy(&path_a.points, &path_b.points, 0.95 * lw_a)
+                    {
+                        interlock_detected = true;
+                        break 'interlock_check;
+                    }
+                }
+            }
+            if !interlock_detected {
+                let first_idx = interlocking_indices[0];
+                let (feat_id, loc) = match &nodes[first_idx] {
+                    IRNode::Extrude(p) => (
+                        Some(p.provenance.feature_id.clone()),
+                        p.points.first().copied(),
+                    ),
+                    _ => (None, None),
+                };
+                warnings.push(Issue {
+                    severity: Severity::Warning,
+                    code: "interlocking_interface_missing".into(),
+                    message: "InterlockingInterface contract declared, but neither staggered Z (BrickLayers) nor multi-wall XY overlap was detected".into(),
+                    node_index: Some(first_idx),
+                    feature_id: feat_id,
+                    location_xyz: loc,
+                    metric: None,
+                });
             }
         }
     }

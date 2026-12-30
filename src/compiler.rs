@@ -768,6 +768,13 @@ fn split_extrude_before_end(
                 ),
                 None => (None, None),
             };
+            let (flow_scale1, flow_scale2) = match &path.segment_flow_scale {
+                Some(s) => (
+                    Some(s[..n1.min(s.len())].to_vec()),
+                    Some(s[start2.min(s.len())..].iter().copied().take(n2).collect()),
+                ),
+                None => (None, None),
+            };
 
             let first = ExtrudePath {
                 points: pts1,
@@ -778,6 +785,7 @@ fn split_extrude_before_end(
                 stress_direction: stress1,
                 contracts: path.contracts.clone(),
                 tool_normals: normals1,
+                segment_flow_scale: flow_scale1,
             };
             let second = ExtrudePath {
                 points: pts2,
@@ -788,6 +796,7 @@ fn split_extrude_before_end(
                 stress_direction: stress2,
                 contracts: path.contracts.clone(),
                 tool_normals: normals2,
+                segment_flow_scale: flow_scale2,
             };
             return Some((first, second));
         }
@@ -893,6 +902,33 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
         let orig_widths = path.recipe.line_width.expand(orig_segs);
         let orig_heights = path.recipe.layer_height.expand(orig_segs);
         let orig_speeds = path.recipe.print_speed.expand(orig_segs);
+        let orig_flow_scales: Vec<f64> = match &path.segment_flow_scale {
+            Some(s) => (0..orig_segs)
+                .map(|i| s.get(i).copied().unwrap_or(1.0))
+                .collect(),
+            None => vec![1.0; orig_segs],
+        };
+
+        let norm_at_pt = |norms: &[Vec3], idx: usize| -> Vec3 {
+            if norms.is_empty() {
+                [0.0, 0.0, 1.0]
+            } else {
+                norms[idx.min(norms.len() - 1)]
+            }
+        };
+        let interp_norm = |a: Vec3, b: Vec3, t: f64| -> Vec3 {
+            let raw = [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ];
+            let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+            if len > 1e-9 {
+                [raw[0] / len, raw[1] / len, raw[2] / len]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        };
 
         // Subdivide segments overlapping `[0, scarf_len]` and split cleanly at `scarf_len`.
         let step_size = (scarf_len / 10.0).clamp(0.25, 1.0);
@@ -900,7 +936,12 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
         let mut new_widths: Vec<f64> = Vec::new();
         let mut new_heights: Vec<f64> = Vec::new();
         let mut new_speeds: Vec<f64> = Vec::new();
+        let mut new_flow_scales: Vec<f64> = Vec::new();
         let mut new_stress: Option<Vec<Vec3>> = path.stress_direction.as_ref().map(|_| Vec::new());
+        let mut new_normals: Option<Vec<Vec3>> = path
+            .tool_normals
+            .as_ref()
+            .map(|norms| vec![norm_at_pt(norms, 0)]);
 
         new_pts.push(path.points[0]);
         let mut cum_s = 0.0;
@@ -915,10 +956,15 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
             let w = orig_widths[i];
             let h = orig_heights[i];
             let spd = orig_speeds[i];
+            let f_scale = orig_flow_scales[i];
             let st = path
                 .stress_direction
                 .as_ref()
                 .and_then(|arr| arr.get(i).copied());
+            let norm_pair = path
+                .tool_normals
+                .as_ref()
+                .map(|norms| (norm_at_pt(norms, i), norm_at_pt(norms, i + 1)));
 
             if cum_s < scarf_len {
                 let overlap_end = (scarf_len - cum_s).min(seg_len);
@@ -940,8 +986,12 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
                     new_widths.push(w);
                     new_heights.push(h);
                     new_speeds.push(spd);
+                    new_flow_scales.push(f_scale);
                     if let (Some(dst), Some(v)) = (&mut new_stress, st) {
                         dst.push(v);
+                    }
+                    if let (Some(dst), Some((n0, n1))) = (&mut new_normals, norm_pair) {
+                        dst.push(interp_norm(n0, n1, f1 * frac_end));
                     }
                 }
                 if seg_len - overlap_end > 1e-6 {
@@ -949,8 +999,12 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
                     new_widths.push(w);
                     new_heights.push(h);
                     new_speeds.push(spd);
+                    new_flow_scales.push(f_scale);
                     if let (Some(dst), Some(v)) = (&mut new_stress, st) {
                         dst.push(v);
+                    }
+                    if let (Some(dst), Some((_, n1))) = (&mut new_normals, norm_pair) {
+                        dst.push(n1);
                     }
                 }
             } else {
@@ -958,8 +1012,12 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
                 new_widths.push(w);
                 new_heights.push(h);
                 new_speeds.push(spd);
+                new_flow_scales.push(f_scale);
                 if let (Some(dst), Some(v)) = (&mut new_stress, st) {
                     dst.push(v);
+                }
+                if let (Some(dst), Some((_, n1))) = (&mut new_normals, norm_pair) {
+                    dst.push(n1);
                 }
             }
             cum_s += seg_len;
@@ -988,15 +1046,19 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
             continue;
         }
 
-        // Prepare complementary outgoing tail-out overlap BEFORE modifying Z/heights for lead-in.
-        // Tail-out holds nominal Z (`z_layer`) and scales height by `F_out(t) = 0.5 * (1.0 - t)`
-        // so `F_in(t) + F_out(t) = (0.5 + 0.5*t) + 0.5*(1 - t) = 1.0`.
+        // Prepare complementary outgoing tail-out overlap BEFORE modifying Z for lead-in.
+        // Tail-out holds nominal Z (`z_layer`) and nominal `layer_height`, tapering
+        // `segment_flow_scale` by `F_out(t) = 0.5 * (1.0 - t)` so
+        // `F_in(t) + F_out(t) = (0.5 + 0.5*t) + 0.5*(1 - t) = 1.0`.
         let mut tail_pts: Vec<Vec3> = Vec::with_capacity(lead_segs);
         let mut tail_widths: Vec<f64> = Vec::with_capacity(lead_segs);
         let mut tail_heights: Vec<f64> = Vec::with_capacity(lead_segs);
         let mut tail_speeds: Vec<f64> = Vec::with_capacity(lead_segs);
+        let mut tail_flow_scales: Vec<f64> = Vec::with_capacity(lead_segs);
         let mut tail_stress: Option<Vec<Vec3>> =
             new_stress.as_ref().map(|_| Vec::with_capacity(lead_segs));
+        let mut tail_normals: Option<Vec<Vec3>> =
+            new_normals.as_ref().map(|_| Vec::with_capacity(lead_segs));
 
         for seg_idx in 0..lead_segs {
             let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
@@ -1004,11 +1066,17 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
             let f_out = 0.5 * (1.0 - t);
             tail_pts.push(new_pts[seg_idx + 1]);
             tail_widths.push(new_widths[seg_idx]);
-            tail_heights.push(new_heights[seg_idx] * f_out);
+            tail_heights.push(new_heights[seg_idx]);
             tail_speeds.push(new_speeds[seg_idx]);
+            tail_flow_scales.push(new_flow_scales[seg_idx] * f_out);
             if let (Some(dst), Some(src)) = (&mut tail_stress, &new_stress) {
                 if let Some(&v) = src.get(seg_idx) {
                     dst.push(v);
+                }
+            }
+            if let (Some(dst), Some(src)) = (&mut tail_normals, &new_normals) {
+                if let Some(&n) = src.get(seg_idx + 1) {
+                    dst.push(n);
                 }
             }
         }
@@ -1021,11 +1089,11 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
             new_pts[i][2] = (new_pts[i][2] - 0.5 * base_lh * (1.0 - t)).max(0.05);
         }
 
-        // Apply incoming lead-in flow/height ramp: `F_in(t) = 0.5 + 0.5 * t`.
+        // Apply incoming lead-in flow ramp: `F_in(t) = 0.5 + 0.5 * t` (keeping `layer_height` nominal).
         for seg_idx in 0..lead_segs {
             let s_mid = 0.5 * (arc[seg_idx] + arc[seg_idx + 1]);
             let t = (s_mid / scarf_len).clamp(0.0, 1.0);
-            new_heights[seg_idx] *= 0.5 + 0.5 * t;
+            new_flow_scales[seg_idx] *= 0.5 + 0.5 * t;
         }
 
         // Append complementary outgoing tail-out overlap starting from loop end (`P[m] == P[0]`).
@@ -1033,7 +1101,11 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
         new_widths.extend(tail_widths);
         new_heights.extend(tail_heights);
         new_speeds.extend(tail_speeds);
+        new_flow_scales.extend(tail_flow_scales);
         if let (Some(dst), Some(src)) = (&mut new_stress, tail_stress) {
+            dst.extend(src);
+        }
+        if let (Some(dst), Some(src)) = (&mut new_normals, tail_normals) {
             dst.extend(src);
         }
 
@@ -1042,6 +1114,8 @@ fn pass_scarf_seam(nodes: &mut [IRNode], stats: &mut CompileStats) {
         path.recipe.layer_height = SegmentValue::PerSegment(new_heights);
         path.recipe.print_speed = SegmentValue::PerSegment(new_speeds);
         path.stress_direction = new_stress;
+        path.tool_normals = new_normals;
+        path.segment_flow_scale = Some(new_flow_scales);
         stats.scarf_seams += 1;
     }
 }
@@ -1348,7 +1422,12 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         .print_speed
                         .at(i)
                         .clamp(1.0, program.machine.max_velocity);
-                    let mut effective_flow = path.recipe.flow_ratio;
+                    let flow_scale = path
+                        .segment_flow_scale
+                        .as_ref()
+                        .and_then(|s| s.get(i).copied())
+                        .unwrap_or(1.0);
+                    let mut effective_flow = path.recipe.flow_ratio * flow_scale;
                     if opts.enable_safc
                         && matches!(path.role, Role::Infill | Role::Optical)
                         && seg_len < 4.0
@@ -1368,7 +1447,29 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     let need_f = cur_feedrate.map_or(true, |cf| (cf - f).abs() > 0.5);
                     let ox = program.machine.origin[0];
                     let oy = program.machine.origin[1];
-                    let line = if need_f {
+                    let tilt_suffix = if program.machine.max_tilt_deg > 0.0 {
+                        path.tool_normals.as_ref().and_then(|norms| {
+                            if norms.is_empty() {
+                                return None;
+                            }
+                            let idx = if norms.len() >= path.points.len() {
+                                i + 1
+                            } else {
+                                i.min(norms.len() - 1)
+                            };
+                            let n = norms[idx];
+                            if n[2] < 0.9999 {
+                                let tilt_x = n[1].atan2(n[2]).to_degrees();
+                                let tilt_y = n[0].atan2(n[2]).to_degrees();
+                                Some(format!(" A{:.2} B{:.2}", tilt_x, tilt_y))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let mut line = if need_f {
                         format!(
                             "G1 X{:.3} Y{:.3} Z{:.3} E{:.5} F{:.0}",
                             p1[0] + ox, p1[1] + oy, p1[2], e, f
@@ -1376,6 +1477,9 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     } else {
                         format!("G1 X{:.3} Y{:.3} Z{:.3} E{:.5}", p1[0] + ox, p1[1] + oy, p1[2], e)
                     };
+                    if let Some(tilt) = tilt_suffix {
+                        line.push_str(&tilt);
+                    }
                     emit(&mut lines, &mut provenance_map, line, prov);
                     cur_feedrate = Some(f);
                     cur_pos = Some(p1);

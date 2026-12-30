@@ -260,6 +260,9 @@ pub struct ExtrudePath {
     /// Optional per-point or per-segment 5-axis tool orientation unit normals.
     #[serde(default)]
     pub tool_normals: Option<Vec<Vec3>>,
+    /// Optional per-segment flow multiplier (e.g., complementary scarf-seam flow taper).
+    #[serde(default)]
+    pub segment_flow_scale: Option<Vec<f64>>,
 }
 
 impl ExtrudePath {
@@ -277,6 +280,7 @@ impl ExtrudePath {
             stress_direction: None,
             contracts: Vec::new(),
             tool_normals: None,
+            segment_flow_scale: None,
         }
     }
 
@@ -326,6 +330,11 @@ impl ExtrudePath {
             r.reverse();
             r
         });
+        let flow_scale = self.segment_flow_scale.as_ref().map(|s| {
+            let mut r = s.clone();
+            r.reverse();
+            r
+        });
         Self {
             points: pts,
             role: self.role,
@@ -335,6 +344,7 @@ impl ExtrudePath {
             stress_direction: stress,
             contracts: self.contracts.clone(),
             tool_normals: normals,
+            segment_flow_scale: flow_scale,
         }
     }
 }

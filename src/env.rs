@@ -230,6 +230,7 @@ impl ToolpathEnv {
         safety -= 50.0 * count_err("unsafe_temperature");
         safety -= 50.0 * count_err("macro_modal_hazard");
         safety -= 50.0 * count_err("macro_mesh_wipe_hazard");
+        safety -= 50.0 * count_err("tool_tilt_exceeds_machine_limit");
         safety = safety.clamp(0.0, 100.0);
 
         // 2. Printability [0, 100] — smooth decay on overhangs, bridges, flow, stutter, stability

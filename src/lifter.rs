@@ -90,6 +90,7 @@ struct ActiveTravel {
     retract_speed: f64,
     unretract_speed: f64,
     unretract_extra: f64,
+    wipe_points: Vec<Vec3>,
     wipe_while_retracting: bool,
     provenance: Provenance,
 }
@@ -99,6 +100,11 @@ impl ActiveTravel {
         if self.points.len() < 2 {
             return None;
         }
+        let wipe_points = if self.wipe_points.len() >= 2 {
+            Some(self.wipe_points)
+        } else {
+            None
+        };
         Some(IRNode::Travel(TravelMove {
             points: self.points,
             role: Role::Travel,
@@ -108,7 +114,7 @@ impl ActiveTravel {
             retract_speed: self.retract_speed,
             unretract_speed: self.unretract_speed,
             unretract_extra: self.unretract_extra,
-            wipe_points: None,
+            wipe_points,
             wipe_while_retracting: self.wipe_while_retracting,
             provenance: self.provenance,
         }))
@@ -793,6 +799,11 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             } else {
                                 (false, 0.0, 35.0, false)
                             };
+                        let wipe_points = if wipe_flag {
+                            vec![prev_obj, next_obj]
+                        } else {
+                            Vec::new()
+                        };
                         active_travel = Some(ActiveTravel {
                             points: vec![prev_obj, next_obj],
                             speed: cur_f,
@@ -801,6 +812,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             retract_speed: r_spd,
                             unretract_speed: 30.0,
                             unretract_extra: 0.0,
+                            wipe_points,
                             wipe_while_retracting: wipe_flag,
                             provenance: make_prov(&cur_feature_id, cur_layer_idx),
                         });
@@ -812,6 +824,12 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             tr.retract_distance += wd;
                             tr.retract_speed = cur_f;
                             tr.wipe_while_retracting = true;
+                            if tr.wipe_points.is_empty()
+                                || dist3(*tr.wipe_points.last().unwrap(), prev_obj) > 1e-6
+                            {
+                                tr.wipe_points.push(prev_obj);
+                            }
+                            tr.wipe_points.push(next_obj);
                         }
                     }
                 }

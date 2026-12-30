@@ -21,6 +21,10 @@ pub struct KinematicReport {
     pub stutter_ratio: f64,
     pub layer_times_s: HashMap<i32, f64>,
     pub layer_extrude_speeds: HashMap<i32, f64>,
+    #[serde(default)]
+    pub node_start_times_s: HashMap<usize, f64>,
+    #[serde(default)]
+    pub node_durations_s: HashMap<usize, f64>,
 }
 
 /// Cross-sectional area (mm^2) of an extruded bead using the Slic3r/OrcaSlicer stadium formula.
@@ -75,6 +79,94 @@ fn segment_trapezoid_profile(
     (t.max(length / v_nom), v_nom)
 }
 
+/// Duration and distance for a single jerk-limited S-curve velocity ramp from `v0` to `v1`.
+#[inline]
+fn scurve_ramp(v0: f64, v1: f64, accel: f64, max_jerk: f64) -> (f64, f64) {
+    let dv = (v1 - v0).abs();
+    if dv <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    let dv_crit = (accel * accel) / max_jerk;
+    let t_ramp = if dv >= dv_crit {
+        // Reaches full acceleration: jerk-up (t_j = a / j) + const-accel + jerk-down
+        dv / accel + accel / max_jerk
+    } else {
+        // Jerk-limited triangular acceleration: jerk-up + jerk-down
+        2.0 * (dv / max_jerk).sqrt()
+    };
+    let d_ramp = 0.5 * (v0 + v1) * t_ramp;
+    (t_ramp, d_ramp)
+}
+
+/// Return `(duration_s, peak_speed)` for a segment with a 7-phase jerk-limited S-curve profile.
+/// Falls back to exact trapezoidal/triangular timing when `max_jerk <= 0.0`.
+#[inline]
+fn segment_scurve_profile(
+    length: f64,
+    v_nom: f64,
+    v_entry: f64,
+    v_exit: f64,
+    accel: f64,
+    max_jerk: f64,
+) -> (f64, f64) {
+    if length <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    if max_jerk <= 0.0 || !max_jerk.is_finite() {
+        return segment_trapezoid_profile(length, v_nom, v_entry, v_exit, accel);
+    }
+
+    let v_nom = v_nom.max(1e-3);
+    let v_entry = v_entry.clamp(0.0, v_nom);
+    let v_exit = v_exit.clamp(0.0, v_nom);
+    let accel = accel.max(1.0);
+
+    // Full 7-phase S-curve check: phases 1-3 accel, phase 4 cruise, phases 5-7 decel
+    let (t_acc, d_acc) = scurve_ramp(v_entry, v_nom, accel, max_jerk);
+    let (t_dec, d_dec) = scurve_ramp(v_nom, v_exit, accel, max_jerk);
+    if d_acc + d_dec <= length {
+        let d_cruise = (length - d_acc - d_dec).max(0.0);
+        let t = t_acc + d_cruise / v_nom + t_dec;
+        return (t.max(length / v_nom), v_nom);
+    }
+
+    // Cannot reach cruise speed v_nom: check minimum single-ramp distance between v_entry and v_exit
+    let v_hi = v_entry.max(v_exit);
+    let (t_min, d_min) = scurve_ramp(v_entry, v_exit, accel, max_jerk);
+    if d_min >= length {
+        let t = t_min.max(length / v_hi.max(1e-3));
+        return (t, v_hi);
+    }
+
+    // Binary search peak speed v_peak in [v_hi, v_nom] where d_acc(v_peak) + d_dec(v_peak) == length
+    let mut lo = v_hi;
+    let mut hi = v_nom;
+    for _ in 0..28 {
+        let mid = 0.5 * (lo + hi);
+        let (_, da) = scurve_ramp(v_entry, mid, accel, max_jerk);
+        let (_, dd) = scurve_ramp(mid, v_exit, accel, max_jerk);
+        if da + dd <= length {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let v_peak = lo;
+    let (ta, _) = scurve_ramp(v_entry, v_peak, accel, max_jerk);
+    let (td, _) = scurve_ramp(v_peak, v_exit, accel, max_jerk);
+    let t = (ta + td).max(length / v_peak.max(1e-3));
+    (t, v_peak)
+}
+
+#[inline]
+fn clamp_z_accel(base_accel: f64, seg_len: f64, abs_dz: f64, max_z_accel: f64) -> f64 {
+    if abs_dz > 1e-9 && max_z_accel > 0.0 {
+        base_accel.min(max_z_accel * (seg_len / abs_dz)).max(1.0)
+    } else {
+        base_accel.max(1.0)
+    }
+}
+
 struct MoveSeg {
     start: Vec3,
     end: Vec3,
@@ -93,10 +185,12 @@ struct MoveSeg {
 pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> KinematicReport {
     let mut segs: Vec<MoveSeg> = Vec::with_capacity(nodes.len() * 8);
     let mut retract_time_total = 0.0;
+    let mut retract_dwells: Vec<(usize, f64)> = Vec::new();
     let mut layer_times: HashMap<i32, f64> = HashMap::new();
 
     let default_lh = (0.5 * machine.nozzle_diameter).max(0.2);
     let max_accel_machine = machine.max_accel.max(1.0);
+    let max_z_accel = machine.max_z_accel;
     let mut force_break = true;
 
     for (idx, node) in nodes.iter().enumerate() {
@@ -106,7 +200,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                 if pts.len() < 2 {
                     continue;
                 }
-                let accel = path
+                let base_accel = path
                     .recipe
                     .accel
                     .unwrap_or(machine.max_accel)
@@ -128,6 +222,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                     if abs_dz > 1e-9 {
                         v = v.min(machine.max_z_velocity * (seg_len / abs_dz));
                     }
+                    let accel = clamp_z_accel(base_accel, seg_len, abs_dz, max_z_accel);
                     let lw = path.recipe.line_width.at(k);
                     let lh = path.recipe.layer_height.at(k);
                     let z_mid = 0.5 * (p0[2] + p1[2]);
@@ -163,6 +258,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                 }
                 if extra_t > 0.0 {
                     retract_time_total += extra_t;
+                    retract_dwells.push((idx, extra_t));
                     if let Some(p0) = t.points.first() {
                         let lb_r = infer_layer_bucket(t.provenance.layer_index, p0[2], default_lh);
                         *layer_times.entry(lb_r).or_insert(0.0) += extra_t;
@@ -189,6 +285,8 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                             if abs_dz > 1e-9 {
                                 v = v.min(machine.max_z_velocity * (seg_len / abs_dz));
                             }
+                            let accel =
+                                clamp_z_accel(max_accel_machine, seg_len, abs_dz, max_z_accel);
                             let z_mid = 0.5 * (p0[2] + p1[2]);
                             let lb = infer_layer_bucket(t.provenance.layer_index, z_mid, default_lh);
                             segs.push(MoveSeg {
@@ -197,7 +295,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                                 unit_dir: [dx / seg_len, dy / seg_len, dz / seg_len],
                                 length: seg_len,
                                 v_req: v,
-                                accel: max_accel_machine,
+                                accel,
                                 is_extrude: false,
                                 node_idx: idx,
                                 layer_bucket: lb,
@@ -229,6 +327,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                         if abs_dz > 1e-9 {
                             v = v.min(machine.max_z_velocity * (seg_len / abs_dz));
                         }
+                        let accel = clamp_z_accel(max_accel_machine, seg_len, abs_dz, max_z_accel);
                         let z_mid = 0.5 * (p0[2] + p1[2]);
                         let lb = infer_layer_bucket(t.provenance.layer_index, z_mid, default_lh);
                         segs.push(MoveSeg {
@@ -237,7 +336,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                             unit_dir: [dx / seg_len, dy / seg_len, dz / seg_len],
                             length: seg_len,
                             v_req: v,
-                            accel: max_accel_machine,
+                            accel,
                             is_extrude: false,
                             node_idx: idx,
                             layer_bucket: lb,
@@ -260,6 +359,14 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
 
     let n_seg = segs.len();
     if n_seg == 0 {
+        let mut node_start_times_s = HashMap::new();
+        let mut node_durations_s = HashMap::new();
+        let mut sim_time_s = 0.0;
+        for (d_idx, d_t) in retract_dwells {
+            node_start_times_s.entry(d_idx).or_insert(sim_time_s);
+            *node_durations_s.entry(d_idx).or_insert(0.0) += d_t;
+            sim_time_s += d_t;
+        }
         return KinematicReport {
             total_time_s: retract_time_total,
             extrude_time_s: 0.0,
@@ -270,6 +377,8 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
             stutter_ratio: 0.0,
             layer_times_s: layer_times,
             layer_extrude_speeds: HashMap::new(),
+            node_start_times_s,
+            node_durations_s,
         };
     }
 
@@ -345,11 +454,40 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
     let mut extrude_seg_count: usize = 0;
     let mut layer_ext_len: HashMap<i32, f64> = HashMap::new();
     let mut layer_ext_time: HashMap<i32, f64> = HashMap::new();
+    let mut node_start_times_s: HashMap<usize, f64> = HashMap::new();
+    let mut node_durations_s: HashMap<usize, f64> = HashMap::new();
+    let mut sim_time_s = 0.0;
+    let mut dwell_cursor = 0usize;
 
     for i in 0..n_seg {
         let s = &segs[i];
-        let (dt, v_peak) =
-            segment_trapezoid_profile(s.length, s.v_req, v_entry[i], v_exit[i], s.accel);
+
+        while dwell_cursor < retract_dwells.len() && retract_dwells[dwell_cursor].0 < s.node_idx {
+            let (d_idx, d_t) = retract_dwells[dwell_cursor];
+            node_start_times_s.entry(d_idx).or_insert(sim_time_s);
+            *node_durations_s.entry(d_idx).or_insert(0.0) += d_t;
+            sim_time_s += d_t;
+            dwell_cursor += 1;
+        }
+
+        node_start_times_s.entry(s.node_idx).or_insert(sim_time_s);
+        if dwell_cursor < retract_dwells.len() && retract_dwells[dwell_cursor].0 == s.node_idx {
+            let (_, d_t) = retract_dwells[dwell_cursor];
+            *node_durations_s.entry(s.node_idx).or_insert(0.0) += d_t;
+            sim_time_s += d_t;
+            dwell_cursor += 1;
+        }
+
+        let (dt, v_peak) = segment_scurve_profile(
+            s.length,
+            s.v_req,
+            v_entry[i],
+            v_exit[i],
+            s.accel,
+            machine.max_jerk,
+        );
+        *node_durations_s.entry(s.node_idx).or_insert(0.0) += dt;
+        sim_time_s += dt;
         let v_avg = if dt > 1e-12 { s.length / dt } else { 0.0 };
 
         *layer_times.entry(s.layer_bucket).or_insert(0.0) += dt;
@@ -370,6 +508,14 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
         } else {
             travel_time += dt;
         }
+    }
+
+    while dwell_cursor < retract_dwells.len() {
+        let (d_idx, d_t) = retract_dwells[dwell_cursor];
+        node_start_times_s.entry(d_idx).or_insert(sim_time_s);
+        *node_durations_s.entry(d_idx).or_insert(0.0) += d_t;
+        sim_time_s += d_t;
+        dwell_cursor += 1;
     }
 
     let mut layer_extrude_speeds: HashMap<i32, f64> = HashMap::with_capacity(layer_ext_len.len());
@@ -397,5 +543,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
         stutter_ratio,
         layer_times_s: layer_times,
         layer_extrude_speeds,
+        node_start_times_s,
+        node_durations_s,
     }
 }

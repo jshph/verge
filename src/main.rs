@@ -3,6 +3,7 @@
 use serde::Serialize;
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ use pathcraft::demos::{
 use pathcraft::env::ToolpathEnv;
 use pathcraft::lifter::{LiftStats, lift_gcode};
 use pathcraft::machine::MachineProfile;
-use pathcraft::verifier::{VerificationReport, verify_program};
+use pathcraft::verifier::{VerificationReport, audit_raw_gcode, verify_program};
 
 #[derive(Serialize)]
 struct CheckJsonOutput {
@@ -30,7 +31,7 @@ fn print_usage() {
 pathcraft - Semantic Toolpath IR verifier, G-code lifter, and benchmark CLI
 
 USAGE:
-    pathcraft check <file.gcode> [--machine a1-mini|p1s|voron] [--json]
+    pathcraft check <file.gcode> [--machine a1-mini|p1s|voron|<path.json>] [--json]
     pathcraft benchmark
     pathcraft --help | -h
 
@@ -40,18 +41,27 @@ SUBCOMMANDS:
     benchmark   Run all 5 flagship demos through ToolpathEnv and print a summary table.
 
 OPTIONS (check):
-    --machine <profile>   Target machine profile: a1-mini (default), p1s, voron
+    --machine <profile>   Target machine profile: a1-mini (default), p1s, voron, or path to a JSON profile
     --json                Emit machine-readable JSON instead of human summary"
     );
 }
 
 fn parse_machine(name: &str) -> Result<MachineProfile, String> {
+    if Path::new(name).is_file() {
+        let json_text = fs::read_to_string(name)
+            .map_err(|e| format!("Failed to read machine profile '{name}': {e}"))?;
+        return MachineProfile::from_json_str(&json_text)
+            .map_err(|e| format!("Failed to parse machine profile '{name}': {e}"));
+    }
+    if name.ends_with(".json") {
+        return Err(format!("Machine profile JSON file '{name}' not found"));
+    }
     match name.to_ascii_lowercase().as_str() {
         "a1-mini" | "a1_mini" | "a1mini" => Ok(MachineProfile::bambu_a1_mini()),
         "p1s" | "bambu-p1s" | "bambu_p1s" => Ok(MachineProfile::bambu_p1s()),
         "voron" | "voron-2.4" | "voron_24" => Ok(MachineProfile::voron_24_klipper()),
         other => Err(format!(
-            "Unknown machine profile '{other}'. Expected one of: a1-mini, p1s, voron"
+            "Unknown machine profile '{other}'. Expected one of: a1-mini, p1s, voron, or a path to a .json profile"
         )),
     }
 }
@@ -120,7 +130,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
     };
 
     let (prog, stats) = lift_gcode(&text, machine);
-    let report = verify_program(&prog, None, None);
+    let mut report = verify_program(&prog, None, None);
+    let (raw_errors, raw_warnings) = audit_raw_gcode(&text, &prog.machine);
+    report.errors.extend(raw_errors);
+    report.warnings.extend(raw_warnings);
+    report.ok = report.errors.is_empty();
 
     if as_json {
         let out = CheckJsonOutput {

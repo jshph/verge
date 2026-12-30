@@ -84,6 +84,72 @@ impl Default for ExtruderLimits {
     }
 }
 
+/// Thermal and polymer-specific material parameters for weld-strength and cooling physics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialProfile {
+    pub name: String,
+    pub t_glass_c: f64,
+    pub t_slump_c: f64,
+    pub tau_cool_s: f64,
+    pub t_ambient_c: f64,
+}
+
+impl MaterialProfile {
+    pub fn pla() -> Self {
+        Self {
+            name: "PLA".into(),
+            t_glass_c: 60.0,
+            t_slump_c: 165.0,
+            tau_cool_s: 12.0,
+            t_ambient_c: 40.0,
+        }
+    }
+
+    pub fn petg() -> Self {
+        Self {
+            name: "PETG".into(),
+            t_glass_c: 80.0,
+            t_slump_c: 185.0,
+            tau_cool_s: 14.0,
+            t_ambient_c: 45.0,
+        }
+    }
+
+    pub fn abs() -> Self {
+        Self {
+            name: "ABS".into(),
+            t_glass_c: 105.0,
+            t_slump_c: 200.0,
+            tau_cool_s: 18.0,
+            t_ambient_c: 60.0,
+        }
+    }
+
+    pub fn tpu() -> Self {
+        Self {
+            name: "TPU".into(),
+            t_glass_c: 45.0,
+            t_slump_c: 155.0,
+            tau_cool_s: 13.0,
+            t_ambient_c: 38.0,
+        }
+    }
+}
+
+impl Default for MaterialProfile {
+    fn default() -> Self {
+        Self::pla()
+    }
+}
+
+fn default_max_jerk() -> f64 {
+    50_000.0
+}
+
+fn default_max_z_accel() -> f64 {
+    500.0
+}
+
 /// Physical, kinematic, thermal, and dialect specification of a 3D printer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineProfile {
@@ -96,18 +162,28 @@ pub struct MachineProfile {
     pub nozzle_diameter: f64,
     pub filament_diameter: f64,
 
-    // Kinematics (Klipper-style look-ahead parameters)
+    // Kinematics (Klipper-style look-ahead + S-curve parameters)
     pub max_velocity: f64,
     pub max_z_velocity: f64,
     pub max_accel: f64,
+    #[serde(default = "default_max_jerk")]
+    pub max_jerk: f64,
+    #[serde(default = "default_max_z_accel")]
+    pub max_z_accel: f64,
     pub square_corner_velocity: f64,
     pub max_volumetric_flow: f64,
     pub max_retract_speed: f64,
+
+    // Multi-axis rotary capability (0.0 for 3-axis machines)
+    #[serde(default)]
+    pub max_tilt_deg: f64,
 
     // Thermal & cooling
     pub min_layer_time: f64,
     pub min_print_speed: f64,
     pub fan_spinup_time: f64,
+    #[serde(default)]
+    pub material: MaterialProfile,
 
     // 3D collision envelope
     pub printhead: PrintheadEnvelope,
@@ -130,6 +206,24 @@ impl MachineProfile {
         (-ox, bx - ox, -oy, by - oy)
     }
 
+    pub fn with_material(mut self, material: MaterialProfile) -> Self {
+        self.material = material;
+        self
+    }
+
+    pub fn with_5axis(mut self, max_tilt_deg: f64) -> Self {
+        self.max_tilt_deg = max_tilt_deg.max(0.0);
+        self
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     pub fn bambu_a1_mini() -> Self {
         Self {
             name: "Bambu Lab A1 mini 0.4 nozzle".into(),
@@ -143,12 +237,16 @@ impl MachineProfile {
             max_velocity: 500.0,
             max_z_velocity: 15.0,
             max_accel: 10000.0,
+            max_jerk: 50_000.0,
+            max_z_accel: 500.0,
             square_corner_velocity: 8.0,
             max_volumetric_flow: 21.0,
             max_retract_speed: 50.0,
+            max_tilt_deg: 0.0,
             min_layer_time: 6.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.5,
                 cone_angle_deg: 42.0,
@@ -184,12 +282,16 @@ impl MachineProfile {
             max_velocity: 500.0,
             max_z_velocity: 20.0,
             max_accel: 10000.0,
+            max_jerk: 60_000.0,
+            max_z_accel: 600.0,
             square_corner_velocity: 9.0,
             max_volumetric_flow: 21.0,
             max_retract_speed: 50.0,
+            max_tilt_deg: 0.0,
             min_layer_time: 6.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.5,
                 cone_angle_deg: 42.0,
@@ -225,12 +327,16 @@ impl MachineProfile {
             max_velocity: 400.0,
             max_z_velocity: 25.0,
             max_accel: 8000.0,
+            max_jerk: 50_000.0,
+            max_z_accel: 500.0,
             square_corner_velocity: 5.0,
             max_volumetric_flow: 24.0,
             max_retract_speed: 60.0,
+            max_tilt_deg: 0.0,
             min_layer_time: 5.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.6,
                 cone_angle_deg: 45.0,

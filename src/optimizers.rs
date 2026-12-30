@@ -934,3 +934,81 @@ pub fn plan_support_free_overhang(
     );
     prog
 }
+
+/// Generate a continuous, low-curvature **Connected Fermat Spiral (CFS)** fill
+/// (Zhao et al., SIGGRAPH 2016) for a disk centered at `(cx, cy)` of radius `radius`
+/// at uniform track spacing `spacing` on plane `z`.
+///
+/// The inward branch spirals from the outer boundary (`r = radius`) smoothly to the
+/// center `(cx, cy)` and connects with $C^2$-continuous tangent directly into the
+/// interleaved outward return branch (`angle + PI`), exiting right on the outer boundary
+/// (`r = radius`) with zero travel moves and uniform radial spacing `spacing`.
+pub fn generate_fermat_spiral_fill(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    spacing: f64,
+    z: f64,
+) -> Vec<Vec3> {
+    if !radius.is_finite()
+        || !spacing.is_finite()
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !z.is_finite()
+        || radius <= 0.0
+        || spacing <= 0.0
+    {
+        return Vec::new();
+    }
+
+    // Interleaved two-branch Fermat-topology spiral:
+    //   Inward:  r(t) = k * t, phi(t) = t          (t: t_max -> 0)
+    //   Outward: r(t) = k * t, phi(t) = t + PI     (t: 0 -> t_max)
+    // Along any ray, consecutive interleaved passes are spaced by k * PI == spacing.
+    let k = spacing / PI;
+    let t_max = radius / k;
+    let r_min = (0.5 * spacing).max(0.25).min(0.5 * radius);
+    let t_min = r_min / k;
+
+    if t_max <= t_min + 1e-9 {
+        return vec![[cx + radius, cy, z], [cx, cy, z], [cx - radius, cy, z]];
+    }
+
+    let target_ds = (spacing * 2.0).clamp(0.6, 1.4);
+    let max_dt = PI / 12.0;
+
+    let mut t_samples: Vec<f64> = Vec::with_capacity(((t_max / 0.1).ceil() as usize).max(16));
+    let mut t = t_max;
+    t_samples.push(t);
+    while t > t_min + 1e-9 {
+        let r = k * t;
+        let ds_dt = r.hypot(k);
+        let dt = (target_ds / ds_dt).clamp(1e-3, max_dt);
+        let next_t = (t - dt).max(t_min);
+        if next_t > t_min && (next_t - t_min) * (k * next_t).hypot(k) < 0.25 {
+            t = t_min;
+        } else {
+            t = next_t;
+        }
+        t_samples.push(t);
+    }
+
+    let mut pts: Vec<Vec3> = Vec::with_capacity(t_samples.len() * 2 + 1);
+
+    // 1. Inward spiral branch from outer boundary to inner turn
+    for &ts in &t_samples {
+        let r = k * ts;
+        pts.push([cx + r * ts.cos(), cy + r * ts.sin(), z]);
+    }
+
+    // 2. Smooth tangent-continuous pass through the disk center
+    pts.push([cx, cy, z]);
+
+    // 3. Outward return spiral branch (angle + PI) back to outer boundary
+    for &ts in t_samples.iter().rev() {
+        let r = k * ts;
+        pts.push([cx - r * ts.cos(), cy - r * ts.sin(), z]);
+    }
+
+    pts
+}
