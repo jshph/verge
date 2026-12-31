@@ -325,8 +325,8 @@ fn test_deep_terrace_relief_with_bolt_hole_morphs_cleanly() {
         .expect("Deep terrace relief with bolt hole should succeed");
 
     assert!(
-        report.morph_layers >= 6,
-        "Expected morph_layers >= 6 for 1.8 mm relief, got {}",
+        report.morph_layers >= 1 && report.morph_layers <= 4,
+        "Expected direct-shell morph_layers in 1..=4 for 1.8 mm relief, got {}",
         report.morph_layers
     );
     assert!(report.relief_depth_mm >= 1.5);
@@ -1022,8 +1022,8 @@ fn test_auto_selects_streamline_for_curved_swave() {
 #[test]
 fn test_auto_selects_fermat_for_isotropic_bumpy_noise() {
     let machine = MachineProfile::bambu_p1s();
-    // High-frequency isotropic checkerboard egg-crate bumps (wavelength 3.0 mm):
-    // low global anisotropy, low 5x5 local coherence, low radial score -> Fermat!
+    // Low-relief isotropic checkerboard egg-crate bumps (wavelength 3.0 mm, relief 0.32 mm < 0.35 mm):
+    // Auto selects fast continuous serpentine ribbons ("aligned"), while explicit Fermat remains supported.
     let z_bumps = |x: f64, y: f64| -> f64 {
         4.0 + 0.16 * (1.0 + (2.0 * PI * x / 3.0).sin() * (2.0 * PI * y / 3.0).sin())
     };
@@ -1034,8 +1034,8 @@ fn test_auto_selects_fermat_for_isotropic_bumpy_noise() {
     let rep_auto = apply_conformal_top_skin(&mut prog_auto, &mesh, &ConformalOptions::default())
         .expect("Isotropic bumps Auto conformal top should succeed");
     assert_eq!(
-        rep_auto.pattern_selected, "fermat",
-        "Expected Auto to select 'fermat' for isotropic bumpy noise, got '{}'",
+        rep_auto.pattern_selected, "aligned",
+        "Expected Auto to select 'aligned' (serpentine) for low-relief isotropic bumps, got '{}'",
         rep_auto.pattern_selected
     );
     assert!(rep_auto.conformal_paths_added > 0);
@@ -1109,7 +1109,11 @@ fn test_contour_deep_relief_preserves_bolt_hole() {
         .expect("Contour deep relief with bolt hole should succeed");
     assert_eq!(report.pattern_selected, "contour");
     assert!(report.conformal_perimeters_added > 0);
-    assert!(report.morph_layers >= 6);
+    assert!(
+        report.morph_layers >= 1 && report.morph_layers <= 4,
+        "Expected direct-shell morph_layers in 1..=4, got {}",
+        report.morph_layers
+    );
 
     for node in &program.nodes {
         if let IRNode::Extrude(ep) = node {
@@ -1589,4 +1593,64 @@ fn test_bambu_lab_gcode_preserves_firmware_and_emits_bambu_dialect_tags() {
 
     let ver = verify_program(&program, Some(&compiled), None);
     assert!(ver.ok && ver.errors.is_empty(), "{}", ver.summary());
+}
+
+#[test]
+fn test_steep_30deg_ramp_zero_air_gap_and_flow_slew() {
+    let machine = MachineProfile::bambu_p1s();
+    // 22x18 mm block with a 31-degree steep ramp across 5.0 mm (~3.0 mm relief, spanning
+    // 18 mm along Y) so `z_core_safe` leaves > 2.2 * h_max gaps requiring multi-pass
+    // sub-bridges and strict Z-velocity / PA flow-slew enforcement.
+    let slope = (31.0_f64).to_radians().tan(); // ~0.6009
+    let z_fn = |x: f64, _y: f64| -> f64 {
+        let t = (x + 2.5).clamp(0.0, 5.0);
+        2.0 + t * slope
+    };
+    let z_max = 2.0 + 5.0 * slope;
+    let mesh = build_heightfield_block_mesh(-11.0, 11.0, -9.0, 9.0, 48, 40, 0.0, z_fn);
+    let mut program = build_planar_block_program(machine, -11.0, 11.0, -9.0, 9.0, z_max, 0.20, 0.0);
+
+    let report = apply_conformal_top_skin(&mut program, &mesh, &ConformalOptions::default())
+        .expect("Steep 31-deg ramp conformal skin should succeed");
+
+    assert!(
+        report.relief_depth_mm >= 2.4,
+        "Expected >= 2.4 mm relief on 31-deg ramp, got {:.2}",
+        report.relief_depth_mm
+    );
+    assert!(report.conformal_paths_added > 0);
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+
+    let air_gap_errs = ver
+        .errors
+        .iter()
+        .filter(|e| e.code.contains("unsupported_in_air"))
+        .count();
+    let slew_errs = ver
+        .errors
+        .iter()
+        .filter(|e| e.code.contains("extruder_flow_slew_exceeded"))
+        .count();
+    let tip_errs = ver
+        .errors
+        .iter()
+        .filter(|e| e.code.contains("nozzle_tip_collision"))
+        .count();
+    let travel_errs = ver
+        .errors
+        .iter()
+        .filter(|e| e.code.contains("travel_collision"))
+        .count();
+
+    assert_eq!(air_gap_errs, 0, "Expected 0 unsupported_in_air errors:\n{}", ver.summary());
+    assert_eq!(slew_errs, 0, "Expected 0 extruder_flow_slew_exceeded errors:\n{}", ver.summary());
+    assert_eq!(tip_errs, 0, "Expected 0 nozzle_tip_collision errors:\n{}", ver.summary());
+    assert_eq!(travel_errs, 0, "Expected 0 travel_collision errors:\n{}", ver.summary());
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Steep 31-deg ramp failed verification:\n{}",
+        ver.summary()
+    );
 }
