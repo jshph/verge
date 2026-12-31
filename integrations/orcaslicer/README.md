@@ -1,21 +1,46 @@
 # Verge Slicer Integration (OrcaSlicer, PrusaSlicer, Bambu Studio, Elegoo Slicer, Creality Print)
 
-Run Verge's physical G-code safety verifier and safe post-processing passes (BrickLayers, overhang reversal, parametric auto-fan, 3D HTML5 preview) directly from your slicer with **zero Python dependencies**.
-
-## Prerequisites
-
-1. **Install `verge`**:
-   ```bash
-   cargo install --path /path/to/verge
-   ```
-   Confirm `verge --version` works in a terminal (or note its full path, e.g., `~/.cargo/bin/verge` or `%USERPROFILE%\.cargo\bin\verge.exe`).
-2. **Python 3.9+** (standard library only — no `pip install` needed).
+Run Verge's physical G-code safety verifier and safe post-processing passes (BrickLayers, overhang reversal, parametric auto-fan, 3D HTML5 preview) directly from your slicer.
 
 ---
 
-## Option A: Classic Post-Processing Script (All Slicers & All OrcaSlicer Versions)
+## Option A: 1-Click OrcaSlicer 2.5.0+ Native Plugin (Recommended — Zero CLI Required)
+
+OrcaSlicer **2.5.0+** includes an embedded CPython runtime and PEP 723 plugin dependency installer. `verge_orca_plugin.py` declares `dependencies = ["verge-3d>=0.2.0"]` and runs **100% in-process**:
+
+- **Zero external CLI binary download** (no Rust/Cargo required)
+- **Zero PATH or `VERGE_BIN` configuration**
+- **Zero subprocess audit-hook prompts**
+- **Atomic write-back**: compiled G-code is only written back to disk after `prog.verify(compiled)` passes, so failed verification never corrupts your G-code
+
+### Registered Capabilities
+
+| Capability | What it does (in-process via `verge-3d`) |
+|---|---|
+| **Verge: Verify G-code (Pre-Flight Safety)** | Loads G-code, runs physical safety verification (`prog.verify()`), and fails slicing cleanly with a structured diagnostic if unsafe. Never modifies G-code. |
+| **Verge: BrickLayers + Verify** | Compiles with `bricklayers=True`, verifies (`prog.verify(compiled)`), and atomically writes back on pass. |
+| **Verge: Reverse Overhangs + Auto-Fan + Verify** | Compiles with `reverse_overhangs=True, auto_fan=True, enable_cooling_pass=True`, verifies, and atomically writes back on pass. |
+
+### 1-Click Install in OrcaSlicer 2.5.0+
+
+1. Open **File → Plugins**, click the dropdown next to **Browse plugins**, and select **Install local plugin** (or copy `verge_orca_plugin.py` into `<OrcaSlicer data_dir>/orca_plugins/`).
+2. Select `integrations/orcaslicer/verge_orca_plugin.py` and enable the plugin — OrcaSlicer automatically installs `verge-3d>=0.2.0` from PyPI.
+3. In **Process Settings** (Advanced) → **Others** → **Slicing Pipeline Plugin** (`slicing_pipeline_plugin`), pick the Verge capability you want to run.
+4. Slice as normal — Verge executes in-process during `psGCodePostProcess`.
+
+---
+
+## Option B: Classic Post-Processing Script (All Slicers & All OrcaSlicer Versions)
 
 Works in **OrcaSlicer (2.3 / 2.4 / 2.5+)**, **PrusaSlicer**, **Bambu Studio**, **Elegoo Slicer**, and **Creality Print**.
+
+### Prerequisites
+
+Choose **either**:
+- **Python package (no Cargo needed):** `pip install "verge-3d>=0.2.0"` into the Python interpreter you point the slicer at, **or**
+- **Native CLI binary:** `cargo install --path /path/to/verge` (Python 3.9+ stdlib only, zero pip dependencies).
+
+When a `verge` CLI binary is available (via `--verge-bin`, `VERGE_BIN`, `PATH`, or `~/.cargo/bin`), `verge_postprocess.py` prefers it; otherwise it falls back cleanly to in-process `import verge` if `verge-3d` is installed.
 
 ### Where to paste the command
 
@@ -62,7 +87,7 @@ With transforms + preview:
 
 | Flag | Effect |
 |---|---|
-| `--verify-only` | Runs `verge check` (IR + raw G-code safety audit). Never modifies the G-code file. |
+| `--verify-only` | Audits G-code safety without modifying the file. |
 | `--bricklayers` | Staggers alternating intermediate inner walls by `+0.5 * layer_height`. |
 | `--reverse-overhangs` | Reverses overhang paths on odd layers to cancel curling torque. |
 | `--auto-fan` | Enables parametric feature-aware cooling fan control. |
@@ -71,37 +96,20 @@ With transforms + preview:
 | `--machine <preset>` | Optional override (`a1-mini`, `p1s`, `voron`, `prusa-mk4`, `cc2-cosmos`, or `.json`). |
 | `--material <mat>` | Optional override (`pla`, `petg`, `abs`, `tpu`). |
 
-Additional `verge postprocess` flags (`--scarf`, `--fan-lookahead`, `--cooling`, `--travel-opt`, `--spiral-zhop`, `--pause-at-z <mm>`, `--pause-message <text>`, `--report <path.json>`, `--no-verify`) are also forwarded.
+Additional `verge postprocess` flags (`--scarf`, `--fan-lookahead`, `--cooling`, `--travel-opt`, `--spiral-zhop`, `--pause-at-z <mm>`, `--pause-message <text>`, `--report <path.json>`, `--no-verify`) are also supported.
 
 ---
 
-## Option B: Native OrcaSlicer 2.5.0+ Python Plugin (Experimental)
+## CLI Binary Discovery & In-Process Fallback (`verge_postprocess.py`)
 
-OrcaSlicer **2.5.0+** includes an embedded CPython runtime and an experimental Slicing Pipeline Plugin API (`orca.slicing.SlicingPipelineCapabilityBase` at `orca.slicing.Step.psGCodePostProcess`).
+`verge_postprocess.py` resolves Verge in this order:
 
-`verge_orca_plugin.py` is a self-contained PEP 723 plugin that registers three slicing-pipeline capabilities:
-- **Verge: Verify G-code Safety** (`verge check`)
-- **Verge: BrickLayers + Verify** (`verge postprocess --bricklayers`)
-- **Verge: Reverse Overhangs + Auto-Fan + Verify** (`verge postprocess --reverse-overhangs --auto-fan`)
-
-### Install in OrcaSlicer 2.5.0+
-
-1. Open **File → Plugins**, click the dropdown next to **Browse plugins**, and select **Install local plugin** (or copy `verge_orca_plugin.py` into `<OrcaSlicer data_dir>/orca_plugins/`).
-2. Select `integrations/orcaslicer/verge_orca_plugin.py` and enable the plugin.
-3. In **Process Settings** (Advanced) → **Others** → **Slicing Pipeline Plugin** (`slicing_pipeline_plugin`), select the Verge capability you want to run.
-4. On first slice, approve OrcaSlicer's CPython audit-hook permission prompt to allow the plugin to spawn the local `verge` binary.
-
----
-
-## Binary Discovery
-
-Both `verge_postprocess.py` and `verge_orca_plugin.py` locate `verge` automatically in this order:
-
-1. `--verge-bin <path>` (CLI wrapper only)
+1. `--verge-bin <path>`
 2. `VERGE_BIN` environment variable
 3. `PATH` (`verge` / `verge.exe`)
 4. `~/.cargo/bin/verge` (macOS/Linux) or `%USERPROFILE%\.cargo\bin\verge.exe` (Windows)
-5. Beside the Python script itself
+5. Beside `verge_postprocess.py` itself
+6. In-process Python fallback via `import verge` (`verge-3d>=0.2.0`) when no explicit binary flag/env was set
 
 If GUI-launched slicers on macOS don't inherit your shell `PATH`, `~/.cargo/bin/verge` is checked automatically, or pass `--verge-bin /Users/you/.cargo/bin/verge`.
 
@@ -110,7 +118,7 @@ If GUI-launched slicers on macOS don't inherit your shell `PATH`, `~/.cargo/bin/
 ## Running the Integration Tests
 
 ```bash
-pytest integrations/orcaslicer/test_integration.py
-# or with uv:
-uv run --with pytest pytest integrations/orcaslicer/test_integration.py
+crates/verge-py/.venv/bin/pytest -v integrations/orcaslicer/test_integration.py
+# or in any environment with verge-3d and pytest installed:
+pytest -v integrations/orcaslicer/test_integration.py
 ```

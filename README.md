@@ -70,11 +70,11 @@ verge patch plate.gcode.3mf --at 128,128,14.2 --radius 8 --fix overhang -o fixed
 # Drop into OrcaSlicer / PrusaSlicer → Post-processing scripts (verified before writing)
 verge postprocess --bricklayers --reverse-overhangs --auto-fan
 
-# Offline, zero-CDN 3D HTML5 toolpath & collision previewer
+# Offline 3D HTML5 viewer with click-to-patch (click any bead → copy patch command)
 verge preview plate.gcode.3mf -o preview.html
 ```
 
-Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **OrcaSlicer 2.5+ Python plugin** and cross-platform slicer wrapper.
+Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **1-click OrcaSlicer 2.5+ Python plugin** (zero CLI install required) and cross-slicer post-processing wrapper.
 
 ---
 
@@ -86,15 +86,18 @@ Clone the repo and open it in your coding agent—the built-in [Agent Skill](ski
 
 ## Install & Docs
 
-Download a prebuilt single binary from [GitHub Releases](https://github.com/jshph/verge/releases), or build from source:
-
 ```bash
-# CLI single binary (pure Rust, zero external runtime dependencies—including .gcode.3mf)
-cargo install --path .
+# Python package (prebuilt abi3 wheels on PyPI; import as `import verge`)
+pip install verge-3d
 
-# Python extension (PyO3 abi3-py310 wheel; PyPI package name: verge-3d, import: verge)
-cd crates/verge-py && maturin develop --release
+# CLI single binary — macOS / Linux (pure Rust, zero runtime deps, including .gcode.3mf)
+curl -fsSL https://raw.githubusercontent.com/jshph/verge/main/scripts/install.sh | sh
+
+# CLI single binary — Windows (PowerShell)
+irm https://raw.githubusercontent.com/jshph/verge/main/scripts/install.ps1 | iex
 ```
+
+Prebuilt binaries and checksums are also on [GitHub Releases](https://github.com/jshph/verge/releases), with a Homebrew formula in [`packaging/homebrew/verge.rb`](packaging/homebrew/verge.rb). To build from source: `cargo install --path .` (CLI) or `cd crates/verge-py && maturin develop --release` (Python).
 
 - [`docs/machine-abstractions.md`](docs/machine-abstractions.md) — Declarative machine limits, IR boundaries, and the static `MacroEvent` audit contract.
 - [`docs/innovation-precedents.md`](docs/innovation-precedents.md) — Mathematical derivations for scarf seams, PCHIP SAFC, Nophead polyholes, sloped/spiral Z-hop, and fan look-ahead.

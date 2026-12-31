@@ -298,7 +298,7 @@ fn map_comment_to_role(label: &str) -> Role {
     {
         Role::OuterWall
     } else if lower.contains("inner")
-        || lower.contains("internal")
+        || (lower.contains("internal") && !lower.contains("infill") && !lower.contains("solid"))
         || lower.contains("wall-inner")
         || lower.contains("wall")
     {
@@ -307,7 +307,10 @@ fn map_comment_to_role(label: &str) -> Role {
         Role::Skirt
     } else if lower.contains("brim") {
         Role::Brim
-    } else if lower.contains("wipe") {
+    } else if lower.contains("wipe")
+        || lower.contains("prime tower")
+        || lower.contains("prime_tower")
+    {
         Role::Wipe
     } else if lower.contains("optical") {
         Role::Optical
@@ -998,7 +1001,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                     || cu.starts_with("CHANGE_FILAMENT ")
                     || cu == "CHANGE_FILAMENT_START"
                     || cu == "CP TOOLCHANGE START"
-            }) || (cmd_upper == "M620" && has_extruded);
+            }) || cmd_upper == "M620";
 
             let starts_wipe = has_extruded
                 && comment_upper
@@ -1942,6 +1945,16 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                 }));
                 stats.tool_changes += 1;
                 just_toolchanged = true;
+            }
+            "EXCLUDE_OBJECT_DEFINE" | "EXCLUDE_OBJECT_START" | "EXCLUDE_OBJECT_END" => {
+                if !in_preamble {
+                    flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
+                    flush_travel(&mut active_travel, &mut nodes, &mut stats);
+                    nodes.push(IRNode::RawPassthrough {
+                        lines: vec![raw_line.to_string()],
+                        label: "exclude_object".to_string(),
+                    });
+                }
             }
             other => {
                 if !is_known_harmless_command(other) && !other.starts_with('_') {

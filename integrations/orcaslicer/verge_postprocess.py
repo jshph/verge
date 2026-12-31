@@ -13,12 +13,15 @@ variables, which this wrapper forwards verbatim to `verge`.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 def _binary_name(is_windows: bool) -> str:
@@ -287,8 +290,8 @@ def parse_wrapper_args(argv: Sequence[str]) -> dict:
     return opts
 
 
-def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
-    """Translate parsed wrapper options into the exact `verge` CLI argv list."""
+def _validate_wrapper_opts(opts: dict) -> list[str]:
+    """Validate option combinations and return the list of enabled transform flags."""
     gcode_path = opts.get("gcode_path")
     if not gcode_path:
         raise UsageError(
@@ -322,6 +325,14 @@ def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
         raise UsageError("--verify-only cannot be combined with --no-verify.")
     if opts.get("verify_only") and opts.get("output"):
         raise UsageError("--verify-only cannot be combined with -o/--output.")
+
+    return transform_flags
+
+
+def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
+    """Translate parsed wrapper options into the exact `verge` CLI argv list."""
+    transform_flags = _validate_wrapper_opts(opts)
+    gcode_path = opts["gcode_path"]
 
     # Pure --verify-only without --preview or --report runs `verge check`
     # (which executes both IR verification and raw G-code safety auditing).
@@ -361,6 +372,192 @@ def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
 
     cmd.append(str(gcode_path))
     return cmd
+
+
+def _try_import_verge():
+    """Return the in-process `verge` module if `verge-3d` is installed, else None."""
+    try:
+        import verge as vg
+    except ImportError:
+        return None
+    return vg
+
+
+def _atomic_write_gcode(target: Path, gcode: str, source_3mf: Path | None = None) -> None:
+    """Atomically write `gcode` to `target` (plain `.gcode` or `.gcode.3mf`)."""
+    target_dir = target.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        if target.suffix.lower() == ".3mf":
+            base_3mf = source_3mf if source_3mf is not None else target
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_dir,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+
+            with zipfile.ZipFile(base_3mf, "r") as zin:
+                names = zin.namelist()
+                if "Metadata/plate_1.gcode" in names:
+                    plate_member = "Metadata/plate_1.gcode"
+                else:
+                    candidates = sorted(
+                        n
+                        for n in names
+                        if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                    )
+                    if not candidates:
+                        raise ValueError(
+                            f"No Metadata/plate_*.gcode entry found in 3MF archive: {base_3mf}"
+                        )
+                    plate_member = candidates[0]
+
+                with zipfile.ZipFile(
+                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+                ) as zout:
+                    for info in zin.infolist():
+                        if info.filename == plate_member:
+                            zout.writestr(info, gcode.encode("utf-8"))
+                        else:
+                            zout.writestr(info, zin.read(info.filename))
+        else:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_dir,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(gcode)
+                tmp_file.flush()
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _run_in_process_verge(
+    vg: Any,
+    opts: dict,
+    env_map: Mapping[str, str],
+    out,
+    err,
+) -> int:
+    """Fallback execution using the in-process `verge-3d` Python package."""
+    try:
+        _validate_wrapper_opts(opts)
+    except UsageError as exc:
+        err.write(f"[verge-postprocess] Argument error: {exc}\n")
+        return 2
+
+    gcode_path = Path(opts["gcode_path"])
+    preview_target = (
+        Path(opts["preview_path"])
+        if opts.get("preview_path")
+        else (default_preview_path(gcode_path) if opts.get("preview") else None)
+    )
+
+    try:
+        machine = None
+        if opts.get("machine"):
+            m_arg = opts["machine"]
+            m_path = Path(m_arg).expanduser()
+            machine = (
+                vg.Machine.from_json(m_path)
+                if m_path.is_file()
+                else vg.Machine.preset(m_arg)
+            )
+
+        prog = vg.Program.load(gcode_path, machine=machine)
+        if opts.get("material"):
+            prog.machine = prog.machine.with_material(opts["material"])
+
+        if opts.get("verify_only"):
+            report = prog.verify()
+            if opts.get("report"):
+                Path(opts["report"]).write_text(
+                    json.dumps(report.to_dict(), indent=2), encoding="utf-8"
+                )
+            if preview_target is not None:
+                prog.preview(path=preview_target, report=report)
+
+            summary = f"[verge-postprocess] In-process verge-3d [{prog.machine.name}]\n{report.summary()}\n"
+            if not report.ok:
+                err.write(summary)
+                return 1
+            out.write(summary)
+            return 0
+
+        for z_val in opts.get("pause_at_z", []):
+            prog = prog.insert_pause(float(z_val), message=opts.get("pause_message"))
+
+        compile_kwargs: dict[str, Any] = {
+            "bricklayers": bool(opts.get("bricklayers")),
+            "reverse_overhangs": bool(opts.get("reverse_overhangs")),
+            "auto_fan": bool(opts.get("auto_fan")),
+            "spiral_z_hop": bool(opts.get("spiral_zhop")),
+        }
+        if opts.get("scarf"):
+            compile_kwargs["enable_scarf_seam"] = True
+        if opts.get("fan_lookahead"):
+            compile_kwargs["enable_fan_lookahead"] = True
+        if opts.get("cooling"):
+            compile_kwargs["enable_cooling_pass"] = True
+        if opts.get("travel_opt"):
+            compile_kwargs["enable_island_ordering"] = True
+            compile_kwargs["enable_combing"] = True
+
+        compiled = prog.compile(**compile_kwargs)
+
+        report = None
+        if not opts.get("no_verify"):
+            report = prog.verify(compiled)
+            if opts.get("report"):
+                Path(opts["report"]).write_text(
+                    json.dumps(report.to_dict(), indent=2), encoding="utf-8"
+                )
+            if preview_target is not None:
+                compiled.preview(path=preview_target, report=report)
+            if not report.ok:
+                err.write(
+                    f"[verge-postprocess] In-process verge-3d failed [{prog.machine.name}]\n"
+                    f"{report.summary()}\n"
+                )
+                return 1
+        elif preview_target is not None:
+            compiled.preview(path=preview_target)
+
+        output_path = Path(opts["output"]) if opts.get("output") else gcode_path
+        _atomic_write_gcode(
+            output_path,
+            compiled.gcode,
+            source_3mf=gcode_path if gcode_path.suffix.lower() == ".3mf" else None,
+        )
+
+        if report is not None:
+            out.write(
+                f"[verge-postprocess] In-process verge-3d [{prog.machine.name}]\n"
+                f"{report.summary()}\n"
+            )
+        else:
+            out.write(
+                f"[verge-postprocess] In-process verge-3d compiled [{prog.machine.name}] -> {output_path}\n"
+            )
+        return 0
+    except Exception as exc:
+        err.write(f"[verge-postprocess] In-process verge-3d error: {exc}\n")
+        return 1
 
 
 def _format_failure_diagnostic(
@@ -437,9 +634,23 @@ def run_postprocess(
         )
         return 1
 
+    explicit_requested = bool(opts.get("verge_bin")) or bool(
+        env_map.get("VERGE_BIN", "").strip()
+    )
     try:
         verge_bin = find_verge_binary(explicit_bin=opts.get("verge_bin"), env=env_map)
     except FileNotFoundError as exc:
+        if not explicit_requested:
+            vg = _try_import_verge()
+            if vg is not None:
+                return _run_in_process_verge(vg, opts, env_map, out, err)
+            err.write(
+                f"[verge-postprocess] Error: {exc}\n"
+                "[verge-postprocess] Tip: You can also run without the CLI binary by "
+                "installing `verge-3d>=0.2.0` (`pip install \"verge-3d>=0.2.0\"`) into "
+                "this Python environment.\n"
+            )
+            return 1
         err.write(f"[verge-postprocess] Error: {exc}\n")
         return 1
 

@@ -10,6 +10,8 @@ use crate::verifier::{Issue, Severity, VerificationReport};
 struct PreviewPath {
     role: &'static str,
     layer: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature_id: Option<String>,
     /// Flat `[x0, y0, z0, x1, y1, z1, ...]` coordinates rounded to 2 decimals.
     pts: Vec<f64>,
     /// Per-segment extrusion line widths (mm, rounded to 3 decimals); omitted for travels.
@@ -200,6 +202,11 @@ pub fn render_preview_html(
                 paths.push(PreviewPath {
                     role: role_bucket(p.role),
                     layer,
+                    feature_id: if p.provenance.feature_id.is_empty() {
+                        None
+                    } else {
+                        Some(p.provenance.feature_id.clone())
+                    },
                     pts: flat,
                     widths: Some(widths),
                 });
@@ -228,6 +235,11 @@ pub fn render_preview_html(
                 paths.push(PreviewPath {
                     role: "travel",
                     layer,
+                    feature_id: if t.provenance.feature_id.is_empty() {
+                        None
+                    } else {
+                        Some(t.provenance.feature_id.clone())
+                    },
                     pts: flat,
                     widths: None,
                 });
@@ -420,6 +432,49 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   .issue-meta { color: var(--muted); font-size: 11px; margin-top: 4px; font-family: ui-monospace, monospace; }
   .empty-state { color: var(--muted); font-size: 12px; padding: 12px 4px; }
   .hint { font-size: 11px; color: var(--muted); }
+  #patch-panel {
+    position: absolute; top: 68px; right: 14px; width: 356px; max-width: calc(100% - 28px);
+    background: rgba(17, 24, 39, 0.94); border: 1px solid rgba(56, 189, 248, 0.45);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(10px); border-radius: 10px; padding: 11px 13px;
+    display: none; flex-direction: column; gap: 9px; z-index: 20;
+  }
+  #patch-panel.open { display: flex; }
+  .patch-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .patch-title {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    color: var(--accent); display: flex; align-items: center; gap: 6px;
+  }
+  .patch-close {
+    background: transparent; border: 1px solid #374151; color: var(--muted);
+    width: 22px; height: 22px; padding: 0; line-height: 20px; text-align: center;
+    border-radius: 5px; font-size: 14px;
+  }
+  .patch-close:hover { color: #fff; border-color: #64748b; background: #1f2937; }
+  .patch-meta-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 8px;
+    background: #0b111d; border: 1px solid #1f2937; border-radius: 7px; padding: 7px 9px;
+  }
+  .patch-meta-item { min-width: 0; }
+  .patch-meta-item.full { grid-column: 1 / -1; }
+  .patch-meta-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .patch-meta-v {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #f3f4f6;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .patch-ctrl-row { display: flex; align-items: center; gap: 8px; }
+  .patch-ctrl-row label { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .patch-ctrl-row select { flex: 1; }
+  .patch-cmd-block { display: flex; flex-direction: column; gap: 4px; }
+  .patch-cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .patch-cmd-lbl { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .patch-code {
+    background: #090d16; border: 1px solid #1f2937; border-radius: 6px; padding: 6px 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    color: #e2e8f0; line-height: 1.4; word-break: break-all; user-select: all;
+  }
+  button.copy-btn { padding: 2px 8px; font-size: 11px; }
+  button.copy-btn.copied { background: rgba(34, 197, 94, 0.22); border-color: rgba(34, 197, 94, 0.55); color: #86efac; }
 </style>
 </head>
 <body>
@@ -435,8 +490,67 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         <span id="hdr-badge"></span>
       </div>
       <div class="pill">
-        <span class="hint">Drag: Orbit &bull; Shift+Drag: Pan &bull; Scroll: Zoom</span>
+        <span class="hint">Click: Patch &bull; Drag: Orbit &bull; Shift+Drag: Pan &bull; Scroll: Zoom</span>
         <button id="btn-reset">Reset View</button>
+      </div>
+    </div>
+    <div id="patch-panel" role="dialog" aria-label="Patch This Spot">
+      <div class="patch-head">
+        <span class="patch-title">Patch This Spot</span>
+        <button id="btn-patch-close" class="patch-close" title="Dismiss (Esc)" aria-label="Close">&times;</button>
+      </div>
+      <div class="patch-meta-grid">
+        <div class="patch-meta-item full">
+          <div class="patch-meta-k">Coordinates (X, Y, Z)</div>
+          <div class="patch-meta-v" id="patch-xyz">—</div>
+        </div>
+        <div class="patch-meta-item">
+          <div class="patch-meta-k">Layer</div>
+          <div class="patch-meta-v" id="patch-layer">—</div>
+        </div>
+        <div class="patch-meta-item">
+          <div class="patch-meta-k">Role</div>
+          <div class="patch-meta-v" id="patch-role">—</div>
+        </div>
+        <div class="patch-meta-item">
+          <div class="patch-meta-k">Feature ID</div>
+          <div class="patch-meta-v" id="patch-fid">—</div>
+        </div>
+        <div class="patch-meta-item">
+          <div class="patch-meta-k">Bead Width</div>
+          <div class="patch-meta-v" id="patch-width">—</div>
+        </div>
+      </div>
+      <div class="patch-ctrl-row">
+        <label for="sel-patch-fix">Defect Preset</label>
+        <select id="sel-patch-fix">
+          <option value="overhang">overhang</option>
+          <option value="stringing">stringing</option>
+          <option value="seam">seam</option>
+          <option value="bridge">bridge</option>
+          <option value="ringing">ringing</option>
+          <option value="weak-layer">weak-layer</option>
+          <option value="under-extrusion">under-extrusion</option>
+          <option value="over-extrusion">over-extrusion</option>
+        </select>
+      </div>
+      <div class="patch-ctrl-row">
+        <label for="rng-patch-radius">Radius <strong id="lbl-patch-radius">8 mm</strong></label>
+        <input id="rng-patch-radius" type="range" min="2" max="25" step="1" value="8">
+      </div>
+      <div class="patch-cmd-block">
+        <div class="patch-cmd-head">
+          <span class="patch-cmd-lbl">CLI Command</span>
+          <button id="btn-copy-cli" class="copy-btn">Copy</button>
+        </div>
+        <pre class="patch-code" id="patch-cli"></pre>
+      </div>
+      <div class="patch-cmd-block">
+        <div class="patch-cmd-head">
+          <span class="patch-cmd-lbl">Python Snippet</span>
+          <button id="btn-copy-py" class="copy-btn">Copy</button>
+        </div>
+        <pre class="patch-code" id="patch-py"></pre>
       </div>
     </div>
     <div id="controls">
@@ -613,6 +727,7 @@ if (DATA.issues.length === 0) {
       document.querySelectorAll('.issue-item').forEach((n, j) => n.classList.toggle('active', j === idx));
       if (iss.xyz) {
         cam.target = [iss.xyz[0], iss.xyz[1], iss.xyz[2]];
+        selectPatchFromIssue(iss);
       }
       requestDraw();
     });
@@ -725,17 +840,143 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 
+// Click-to-Patch inspector state & helpers
+const patchPanel = document.getElementById('patch-panel');
+const patchXyzEl = document.getElementById('patch-xyz');
+const patchLayerEl = document.getElementById('patch-layer');
+const patchRoleEl = document.getElementById('patch-role');
+const patchFidEl = document.getElementById('patch-fid');
+const patchWidthEl = document.getElementById('patch-width');
+const selPatchFix = document.getElementById('sel-patch-fix');
+const rngPatchRadius = document.getElementById('rng-patch-radius');
+const lblPatchRadius = document.getElementById('lbl-patch-radius');
+const patchCliEl = document.getElementById('patch-cli');
+const patchPyEl = document.getElementById('patch-py');
+const btnCopyCli = document.getElementById('btn-copy-cli');
+const btnCopyPy = document.getElementById('btn-copy-py');
+const btnPatchClose = document.getElementById('btn-patch-close');
+
+let pickedSpot = null;
+
+function fmtCoord(v) {
+  const n = Math.round(v * 100) / 100;
+  return String(Object.is(n, -0) ? 0 : n);
+}
+
+function updatePatchCommands() {
+  const r = Number(rngPatchRadius.value);
+  lblPatchRadius.textContent = `${r} mm`;
+  if (!pickedSpot) return;
+  const x = fmtCoord(pickedSpot.xyz[0]);
+  const y = fmtCoord(pickedSpot.xyz[1]);
+  const z = fmtCoord(pickedSpot.xyz[2]);
+  const fix = selPatchFix.value;
+  patchCliEl.textContent =
+    `verge patch plate.gcode.3mf --at ${x},${y},${z} --radius ${r} --fix ${fix} -o fixed.gcode.3mf`;
+  patchPyEl.textContent =
+    `patched, _ = prog.patch_at(${x}, ${y}, ${z}, radius=${r}, fix="${fix}")`;
+}
+
+function showPatchSpot(spot) {
+  pickedSpot = spot;
+  const [x, y, z] = spot.xyz;
+  patchXyzEl.textContent = `(${fmtCoord(x)}, ${fmtCoord(y)}, ${fmtCoord(z)}) mm`;
+  patchLayerEl.textContent = spot.layer != null ? String(spot.layer) : '—';
+  patchRoleEl.textContent = spot.role || '—';
+  patchFidEl.textContent = spot.feature_id || '—';
+  patchFidEl.title = spot.feature_id || '';
+  patchWidthEl.textContent = spot.width != null ? `${spot.width.toFixed(3)} mm` : '—';
+  updatePatchCommands();
+  patchPanel.classList.add('open');
+  requestDraw();
+}
+
+function clearPatchSelection() {
+  pickedSpot = null;
+  patchPanel.classList.remove('open');
+  requestDraw();
+}
+
+function selectPatchFromIssue(iss) {
+  if (!iss || !iss.xyz) return;
+  showPatchSpot({
+    xyz: [iss.xyz[0], iss.xyz[1], iss.xyz[2]],
+    layer: null,
+    role: `issue:${iss.code}`,
+    feature_id: iss.feature_id || null,
+    width: null
+  });
+}
+
+function fallbackCopy(text, onDone) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.top = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  document.body.removeChild(ta);
+  onDone();
+}
+
+function copyText(text, btn) {
+  if (!text) return;
+  const markCopied = () => {
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.textContent = 'Copied!';
+    btn.classList.add('copied');
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = orig;
+      btn.classList.remove('copied');
+    }, 1400);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(markCopied).catch(() => fallbackCopy(text, markCopied));
+  } else {
+    fallbackCopy(text, markCopied);
+  }
+}
+
+selPatchFix.addEventListener('change', () => { updatePatchCommands(); });
+rngPatchRadius.addEventListener('input', () => { updatePatchCommands(); requestDraw(); });
+btnCopyCli.addEventListener('click', () => copyText(patchCliEl.textContent, btnCopyCli));
+btnCopyPy.addEventListener('click', () => copyText(patchPyEl.textContent, btnCopyPy));
+btnPatchClose.addEventListener('click', clearPatchSelection);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pickedSpot) {
+    clearPatchSelection();
+  }
+});
+
 let dragMode = null;
 let lastX = 0, lastY = 0;
+let downButton = -1;
+let dragDist = 0;
 canvas.addEventListener('mousedown', (e) => {
   dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+  downButton = e.button;
+  dragDist = 0;
   lastX = e.clientX; lastY = e.clientY;
 });
-window.addEventListener('mouseup', () => { dragMode = null; });
+window.addEventListener('mouseup', (e) => {
+  const wasClick = dragMode !== null && downButton === 0 && dragDist < 4 && e.target === canvas;
+  dragMode = null;
+  downButton = -1;
+  if (wasClick) {
+    const rect = canvas.getBoundingClientRect();
+    pickAtScreen(e.clientX - rect.left, e.clientY - rect.top);
+  }
+});
 window.addEventListener('mousemove', (e) => {
   if (!dragMode) return;
   const dx = e.clientX - lastX;
   const dy = e.clientY - lastY;
+  dragDist += Math.hypot(dx, dy);
   lastX = e.clientX; lastY = e.clientY;
   if (dragMode === 'orbit') {
     cam.yaw -= dx * 0.008;
@@ -802,6 +1043,189 @@ function makeProjector() {
     const sy = halfH - ((dx * ux + dy * uy + dz * uz) / depth) * fovScale;
     return [sx, sy, depth];
   };
+}
+
+function pickAtScreen(mx, my) {
+  const proj = makeProjector();
+  const HIT_RADIUS = 14;
+  const HIT_RADIUS_SQ = HIT_RADIUS * HIT_RADIUS;
+  const CORE_RADIUS_SQ = 25;
+
+  // 1. Check visible verification issue markers first
+  if (chkIssues.checked && DATA.issues.length > 0) {
+    let bestIssIdx = -1;
+    let bestIssDistSq = HIT_RADIUS_SQ;
+    let bestIssDepth = Infinity;
+    for (let i = 0; i < DATA.issues.length; i++) {
+      const iss = DATA.issues[i];
+      if (!iss.xyz) continue;
+      const sp = proj(iss.xyz[0], iss.xyz[1], iss.xyz[2]);
+      if (!sp) continue;
+      const dx = mx - sp[0], dy = my - sp[1];
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= HIT_RADIUS_SQ) {
+        if (bestIssIdx < 0 || d2 < bestIssDistSq - 4 || (Math.abs(d2 - bestIssDistSq) <= 4 && sp[2] < bestIssDepth)) {
+          bestIssIdx = i;
+          bestIssDistSq = d2;
+          bestIssDepth = sp[2];
+        }
+      }
+    }
+    if (bestIssIdx >= 0) {
+      selectedIssueIdx = bestIssIdx;
+      document.querySelectorAll('.issue-item').forEach((n, j) => n.classList.toggle('active', j === bestIssIdx));
+      selectPatchFromIssue(DATA.issues[bestIssIdx]);
+      return;
+    }
+  }
+
+  // 2. Pick closest visible extruded bead segment within current layer & progress
+  const maxLayer = Number(rngLayer.value);
+  const showTravel = chkTravel.checked;
+  const visible = [];
+  for (let i = 0; i < DATA.paths.length; i++) {
+    const p = DATA.paths[i];
+    if (p.layer > maxLayer) continue;
+    if (p.role === 'travel' && !showTravel) continue;
+    visible.push(p);
+  }
+  const limitCount = Math.ceil(visible.length * (Number(rngProg.value) / 1000));
+
+  let best = null;
+  for (let i = 0; i < limitCount; i++) {
+    const path = visible[i];
+    if (path.role === 'travel') continue;
+    const pts = path.pts;
+    const nVerts = Math.floor(pts.length / 3);
+    if (nVerts < 2) continue;
+    const widths = path.widths;
+    let p0 = proj(pts[0], pts[1], pts[2]);
+    for (let s = 0; s < nVerts - 1; s++) {
+      const i1 = (s + 1) * 3;
+      const p1 = proj(pts[i1], pts[i1 + 1], pts[i1 + 2]);
+      if (p0 && p1) {
+        const minX = p0[0] < p1[0] ? p0[0] : p1[0];
+        const maxX = p0[0] > p1[0] ? p0[0] : p1[0];
+        if (mx >= minX - HIT_RADIUS && mx <= maxX + HIT_RADIUS) {
+          const minY = p0[1] < p1[1] ? p0[1] : p1[1];
+          const maxY = p0[1] > p1[1] ? p0[1] : p1[1];
+          if (my >= minY - HIT_RADIUS && my <= maxY + HIT_RADIUS) {
+            const vx = p1[0] - p0[0], vy = p1[1] - p0[1];
+            const lenSq = vx * vx + vy * vy;
+            let t = lenSq > 1e-9 ? ((mx - p0[0]) * vx + (my - p0[1]) * vy) / lenSq : 0;
+            if (t < 0) t = 0;
+            else if (t > 1) t = 1;
+            const cx = p0[0] + t * vx, cy = p0[1] + t * vy;
+            const d2 = (mx - cx) * (mx - cx) + (my - cy) * (my - cy);
+            if (d2 <= HIT_RADIUS_SQ) {
+              const depth = p0[2] + t * (p1[2] - p0[2]);
+              const beats = !best
+                || (d2 <= CORE_RADIUS_SQ && best.d2 <= CORE_RADIUS_SQ && depth < best.depth)
+                || (d2 <= CORE_RADIUS_SQ && best.d2 > CORE_RADIUS_SQ)
+                || (best.d2 > CORE_RADIUS_SQ && d2 < best.d2);
+              if (beats) {
+                const i0 = s * 3;
+                const w = widths && widths.length > 0 ? widths[Math.min(s, widths.length - 1)] : null;
+                best = {
+                  d2,
+                  depth,
+                  xyz: [
+                    pts[i0] + t * (pts[i1] - pts[i0]),
+                    pts[i0 + 1] + t * (pts[i1 + 1] - pts[i0 + 1]),
+                    pts[i0 + 2] + t * (pts[i1 + 2] - pts[i0 + 2])
+                  ],
+                  layer: path.layer,
+                  role: path.role,
+                  feature_id: path.feature_id || null,
+                  width: w
+                };
+              }
+            }
+          }
+        }
+      }
+      p0 = p1;
+    }
+  }
+
+  if (best) {
+    showPatchSpot(best);
+  }
+}
+
+function drawCircle3D(proj, cx, cy, cz, radius, plane, steps) {
+  ctx.beginPath();
+  let started = false;
+  for (let i = 0; i <= steps; i++) {
+    const a = (i / steps) * Math.PI * 2;
+    const ca = Math.cos(a) * radius;
+    const sa = Math.sin(a) * radius;
+    let x = cx, y = cy, z = cz;
+    if (plane === 'xy') { x += ca; y += sa; }
+    else if (plane === 'xz') { x += ca; z += sa; }
+    else { y += ca; z += sa; }
+    const sp = proj(x, y, z);
+    if (!sp) { started = false; continue; }
+    if (!started) { ctx.moveTo(sp[0], sp[1]); started = true; }
+    else { ctx.lineTo(sp[0], sp[1]); }
+  }
+}
+
+function drawPatchOverlay(proj) {
+  if (!pickedSpot) return;
+  const [px, py, pz] = pickedSpot.xyz;
+  const radius = Number(rngPatchRadius.value);
+  const steps = 48;
+
+  ctx.save();
+  // Translucent horizontal patch disk + crisp ring
+  drawCircle3D(proj, px, py, pz, radius, 'xy', steps);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.13)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  // Subtle vertical meridian rings to visualize the 3D spherical patch zone
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+  ctx.lineWidth = 1.1;
+  drawCircle3D(proj, px, py, pz, radius, 'xz', steps);
+  ctx.stroke();
+  drawCircle3D(proj, px, py, pz, radius, 'yz', steps);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 3D crosshair arms
+  const arm = Math.max(1.5, Math.min(radius * 0.45, 5.5));
+  ctx.strokeStyle = 'rgba(125, 211, 252, 0.95)';
+  ctx.lineWidth = 1.6;
+  ctx.shadowColor = '#38bdf8';
+  ctx.shadowBlur = 8;
+  drawLine3D(proj, [px - arm, py, pz], [px + arm, py, pz]);
+  drawLine3D(proj, [px, py - arm, pz], [px, py + arm, pz]);
+  drawLine3D(proj, [px, py, pz - arm], [px, py, pz + arm]);
+
+  // Crisp glowing screen-space center reticle
+  const sp = proj(px, py, pz);
+  if (sp) {
+    ctx.beginPath();
+    ctx.arc(sp[0], sp[1], 7, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(sp[0], sp[1], 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#bae6fd';
+    ctx.fillText(`(${fmtCoord(px)}, ${fmtCoord(py)}, ${fmtCoord(pz)}) R=${radius}mm`, sp[0] + 11, sp[1] - 8);
+  }
+  ctx.restore();
 }
 
 function drawLine3D(proj, a, b) {
@@ -943,6 +1367,8 @@ function draw() {
       }
     }
   }
+  // 4. Click-to-Patch 3D crosshair & spherical radius zone
+  drawPatchOverlay(proj);
 }
 
 resize();

@@ -1215,6 +1215,12 @@ fn format_fan_cmd(firmware: FirmwareType, pwm: u8) -> String {
 /// preserving fine-grained lifted subtypes (`Gap infill`, `Ironing`, `Top surface`, etc.).
 fn path_to_orca_type(path: &ExtrudePath) -> &'static str {
     let feat = path.provenance.feature_id.as_str();
+    if feat == "prime_tower" {
+        return "Prime tower";
+    }
+    if feat == "wipe_tower" {
+        return "Wipe tower";
+    }
     if feat == "gap_infill" {
         return "Gap infill";
     }
@@ -1230,11 +1236,17 @@ fn path_to_orca_type(path: &ExtrudePath) -> &'static str {
     if feat == "internal_solid_infill" || feat == "solid_infill" {
         return "Internal solid infill";
     }
-    if feat == "support_interface" {
+    if feat == "support_interface" || feat == "support_material_interface" {
         return "Support interface";
     }
-    if feat == "support" {
+    if feat == "support_transition" {
+        return "Support transition";
+    }
+    if feat == "support" || feat == "support_material" {
         return "Support";
+    }
+    if feat == "internal_bridge" {
+        return "Internal bridge";
     }
     role_to_orca_type(path.role)
 }
@@ -2304,6 +2316,8 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     let mut cur_layer_z: Option<f64> = None;
     let mut cur_layer_idx: Option<usize> = None;
     let mut cur_orca_type: Option<&'static str> = None;
+    let mut cur_orca_height: Option<f64> = None;
+    let mut cur_orca_width: Option<f64> = None;
     let mut retracted = false;
     // Stores (retract_distance, unretract_extra, unretract_speed) for next unretract.
     let mut pending_unretract: Option<(f64, f64, f64)> = None;
@@ -2333,14 +2347,16 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         format!(";Z:{:.3}", z_rep),
                         prov,
                     );
+                    let layer_h = path.recipe.layer_height.mean();
                     emit(
                         &mut lines,
                         &mut provenance_map,
-                        format!(";HEIGHT:{:.3}", path.recipe.layer_height.mean()),
+                        format!(";HEIGHT:{:.3}", layer_h),
                         prov,
                     );
                     cur_layer_z = Some(z_rep);
                     cur_layer_idx = path.provenance.layer_index;
+                    cur_orca_height = Some(layer_h);
                 }
                 let orc_type = path_to_orca_type(path);
                 if cur_orca_type != Some(orc_type) {
@@ -2637,6 +2653,24 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                                     last_hint_h = Some(h0);
                                 }
                             }
+                            if cur_orca_height.map_or(true, |ch| (h0 - ch).abs() > 0.002) {
+                                emit(
+                                    &mut lines,
+                                    &mut provenance_map,
+                                    format!(";HEIGHT:{:.3}", h0),
+                                    prov,
+                                );
+                                cur_orca_height = Some(h0);
+                            }
+                            if cur_orca_width.map_or(true, |cw| (w0 - cw).abs() > 0.002) {
+                                emit(
+                                    &mut lines,
+                                    &mut provenance_map,
+                                    format!(";WIDTH:{:.3}", w0),
+                                    prov,
+                                );
+                                cur_orca_width = Some(w0);
+                            }
                             emit(&mut lines, &mut provenance_map, line, prov);
                             if need_f || !has_per_seg_wh {
                                 cur_feedrate = Some(f);
@@ -2740,6 +2774,24 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                             last_hint_w = Some(w);
                             last_hint_h = Some(h);
                         }
+                    }
+                    if cur_orca_height.map_or(true, |ch| (h - ch).abs() > 0.002) {
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!(";HEIGHT:{:.3}", h),
+                            prov,
+                        );
+                        cur_orca_height = Some(h);
+                    }
+                    if cur_orca_width.map_or(true, |cw| (w - cw).abs() > 0.002) {
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!(";WIDTH:{:.3}", w),
+                            prov,
+                        );
+                        cur_orca_width = Some(w);
                     }
                     emit(&mut lines, &mut provenance_map, line, prov);
                     if need_f || !has_per_seg_wh {
@@ -2983,6 +3035,17 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         cur_fan_pwm = Some(pwm);
                     }
                     emit(&mut lines, &mut provenance_map, raw_line.clone(), prov);
+                }
+                if label == "ams_toolchange" {
+                    cur_pos = None;
+                    cur_feedrate = None;
+                    cur_nozzle_temp = None;
+                    cur_accel = None;
+                    cur_orca_type = None;
+                    cur_orca_height = None;
+                    cur_orca_width = None;
+                } else if label == "wipe" || label == "unretract" {
+                    cur_feedrate = None;
                 }
             }
         }

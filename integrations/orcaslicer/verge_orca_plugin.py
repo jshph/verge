@@ -1,121 +1,191 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["verge-3d>=0.2.0"]
 #
 # [tool.orcaslicer.plugin]
 # id = "verge_gcode_postprocessor"
 # name = "Verge G-code Verifier & Post-Processor"
-# description = "Verify G-code safety and apply Verge post-processing passes (BrickLayers, overhang reversal, parametric auto-fan) during OrcaSlicer's psGCodePostProcess step."
+# description = "1-click in-process physical G-code safety verifier and post-processor (BrickLayers, overhang reversal, parametric auto-fan) powered by verge-3d."
 # author = "Verge"
-# version = "0.1.0"
+# version = "0.2.0"
 # ///
-"""Native OrcaSlicer 2.5.0+ Python plugin for Verge.
+"""Native OrcaSlicer 2.5.0+ 1-click Python plugin for Verge.
 
-Requires OrcaSlicer 2.5.0 or newer (experimental Slicing Pipeline Plugin API).
+Requires OrcaSlicer 2.5.0 or newer (Slicing Pipeline Plugin API).
+OrcaSlicer's plugin installer reads the PEP 723 metadata above and automatically
+installs `verge-3d>=0.2.0` from PyPI into its embedded Python runtime.
+
+Everything runs **100% in-process** via `import verge as vg`:
+- Zero external `verge` CLI binary download
+- Zero PATH or environment-variable setup
+- Zero CPython audit-hook subprocess prompts
+
 For OrcaSlicer 2.3/2.4, PrusaSlicer, Bambu Studio, Elegoo Slicer, or Creality Print,
 use `verge_postprocess.py` via the classic Post-processing scripts field instead.
 
-Important OrcaSlicer 2.5+ notes:
+Important OrcaSlicer 2.5+ note:
 - Slicing pipeline capabilities execute on the background slicing worker thread.
   This plugin intentionally never calls `orca.host.ui.*` to avoid GUI deadlocks.
-- Spawning the external `verge` binary triggers OrcaSlicer's CPython audit hook
-  permission prompt once; approve subprocess execution for this plugin.
 """
 
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping
 
 import orca  # Provided by OrcaSlicer 2.5.0+ embedded CPython runtime
 
 
-def _find_verge_binary(env: Mapping[str, str] | None = None) -> Path:
-    """Self-contained Verge binary discovery for standalone plugin installs."""
-    env_map = os.environ if env is None else env
-    win = os.name == "nt"
-    bin_name = "verge.exe" if win else "verge"
-
-    env_bin = env_map.get("VERGE_BIN", "").strip()
-    if env_bin:
-        candidate = Path(env_bin).expanduser()
-        if candidate.is_file():
-            return candidate
-        raise FileNotFoundError(f"VERGE_BIN does not exist: {candidate}")
-
-    on_path = shutil.which(bin_name) or (shutil.which("verge") if win else None)
-    if on_path:
-        return Path(on_path)
-
-    candidates: list[Path] = []
-    if win and env_map.get("USERPROFILE"):
-        candidates.append(Path(env_map["USERPROFILE"]) / ".cargo" / "bin" / bin_name)
-    candidates.append(Path.home() / ".cargo" / "bin" / bin_name)
-    candidates.append(Path(__file__).resolve().parent / bin_name)
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-
-    raise FileNotFoundError(
-        "Could not locate 'verge' binary. Install via `cargo install --path .`, "
-        "add it to PATH, or set VERGE_BIN."
-    )
+def _load_verge():
+    """Import `verge` in-process, raising a clear ImportError if unavailable."""
+    try:
+        import verge as vg
+    except ImportError as exc:
+        raise ImportError(
+            "Verge plugin requires the 'verge-3d>=0.2.0' Python package in OrcaSlicer's "
+            "embedded Python environment. Reinstall this plugin via File -> Plugins so "
+            "OrcaSlicer installs its PEP 723 dependency (`verge-3d>=0.2.0`), or run "
+            "`pip install \"verge-3d>=0.2.0\"` in that environment."
+        ) from exc
+    return vg
 
 
-def _run_verge_on_gcode(
-    gcode_path: str,
-    verge_args: Sequence[str],
+def _atomic_write_gcode(target: Path, gcode: str) -> None:
+    """Atomically write `gcode` to `target` without risking partial/corrupt files.
+
+    Supports both plain `.gcode` files and `.gcode.3mf` archives (updating the
+    primary `Metadata/plate_*.gcode` member inside a freshly written zip).
+    """
+    target_dir = target.parent
+    tmp_path: Path | None = None
+    try:
+        if target.suffix.lower() == ".3mf":
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_dir,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+
+            with zipfile.ZipFile(target, "r") as zin:
+                names = zin.namelist()
+                if "Metadata/plate_1.gcode" in names:
+                    plate_member = "Metadata/plate_1.gcode"
+                else:
+                    candidates = sorted(
+                        n
+                        for n in names
+                        if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                    )
+                    if not candidates:
+                        raise ValueError(
+                            f"No Metadata/plate_*.gcode entry found in 3MF archive: {target}"
+                        )
+                    plate_member = candidates[0]
+
+                with zipfile.ZipFile(
+                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+                ) as zout:
+                    for info in zin.infolist():
+                        if info.filename == plate_member:
+                            zout.writestr(info, gcode.encode("utf-8"))
+                        else:
+                            zout.writestr(info, zin.read(info.filename))
+        else:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_dir,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(gcode)
+                tmp_file.flush()
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _format_report_message(
+    label: str,
+    prog: Any,
+    report: Any,
     *,
-    env: Mapping[str, str] | None = None,
-    runner=None,
+    wrote: bool | None = None,
+) -> str:
+    """Format a structured summary for OrcaSlicer's ExecutionResult message."""
+    machine_name = getattr(getattr(prog, "machine", None), "name", "") or "unknown"
+    lines = [f"{label} [{machine_name}]", report.summary()]
+    if wrote is True:
+        lines.append("G-code verified and written atomically.")
+    elif wrote is False:
+        lines.append("Original G-code was left untouched.")
+    return "\n".join(lines)
+
+
+def _run_verge_in_process(
+    gcode_path: str | os.PathLike[str] | None,
+    *,
+    label: str,
+    compile_kwargs: Mapping[str, Any] | None = None,
 ) -> "orca.ExecutionResult":
-    """Execute `verge` on `gcode_path` and convert outcome to `orca.ExecutionResult`."""
-    if not gcode_path or not Path(gcode_path).is_file():
+    """Execute Verge in-process on `gcode_path` and return an `orca.ExecutionResult`."""
+    if not gcode_path:
         return orca.ExecutionResult.failure(
-            f"Verge plugin: G-code file not found: {gcode_path!r}"
+            f"{label}: G-code path was not provided by OrcaSlicer."
+        )
+
+    target = Path(gcode_path)
+    if not target.is_file():
+        return orca.ExecutionResult.failure(
+            f"{label}: G-code file not found: {gcode_path!r}"
         )
 
     try:
-        verge_bin = _find_verge_binary(env=env)
-    except FileNotFoundError as exc:
+        vg = _load_verge()
+    except ImportError as exc:
         return orca.ExecutionResult.failure(str(exc))
 
-    cmd = [str(verge_bin), *verge_args, str(gcode_path)]
-    run_fn = subprocess.run if runner is None else runner
     try:
-        completed = run_fn(
-            cmd,
-            env=dict(os.environ if env is None else env),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        return orca.ExecutionResult.failure(f"Failed to launch '{verge_bin}': {exc}")
+        prog = vg.Program.load(target)
+        if compile_kwargs is None:
+            report = prog.verify()
+            msg = _format_report_message(label, prog, report)
+            if not report.ok:
+                return orca.ExecutionResult.failure(msg)
+            return orca.ExecutionResult.success(msg)
 
-    output_parts = [
-        part.strip()
-        for part in (completed.stderr or "", completed.stdout or "")
-        if part and part.strip()
-    ]
-    summary = "\n".join(output_parts)
+        compiled = prog.compile(**dict(compile_kwargs))
+        report = prog.verify(compiled)
+        if not report.ok:
+            msg = _format_report_message(label, prog, report, wrote=False)
+            return orca.ExecutionResult.failure(msg)
 
-    if completed.returncode != 0:
-        detail = summary or f"verge exited with code {completed.returncode}"
-        return orca.ExecutionResult.failure(f"Verge failed:\n{detail}")
-
-    return orca.ExecutionResult.success(summary or "Verge completed successfully.")
+        _atomic_write_gcode(target, compiled.gcode)
+        msg = _format_report_message(label, prog, report, wrote=True)
+        return orca.ExecutionResult.success(msg)
+    except Exception as exc:
+        return orca.ExecutionResult.failure(f"{label} failed: {exc}")
 
 
 class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase):
     """Shared base for Verge capabilities hooked into `psGCodePostProcess`."""
 
     _display_name: str = "Verge"
-    _verge_args: tuple[str, ...] = ("check",)
+    _compile_kwargs: Mapping[str, Any] | None = None
 
     def get_name(self) -> str:
         return self._display_name
@@ -123,22 +193,30 @@ class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase
     def execute(self, ctx) -> "orca.ExecutionResult":
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
             return orca.ExecutionResult.success()
-        return _run_verge_on_gcode(ctx.gcode_path, self._verge_args)
+        return _run_verge_in_process(
+            ctx.gcode_path,
+            label=self._display_name,
+            compile_kwargs=self._compile_kwargs,
+        )
 
 
 class VergeVerifyCapability(_VergePostProcessCapabilityBase):
-    _display_name = "Verge: Verify G-code Safety"
-    _verge_args = ("check",)
+    _display_name = "Verge: Verify G-code (Pre-Flight Safety)"
+    _compile_kwargs = None
 
 
 class VergeBricklayersCapability(_VergePostProcessCapabilityBase):
     _display_name = "Verge: BrickLayers + Verify"
-    _verge_args = ("postprocess", "--bricklayers")
+    _compile_kwargs = {"bricklayers": True}
 
 
 class VergeOverhangsAutoFanCapability(_VergePostProcessCapabilityBase):
     _display_name = "Verge: Reverse Overhangs + Auto-Fan + Verify"
-    _verge_args = ("postprocess", "--reverse-overhangs", "--auto-fan")
+    _compile_kwargs = {
+        "reverse_overhangs": True,
+        "auto_fan": True,
+        "enable_cooling_pass": True,
+    }
 
 
 @orca.plugin
