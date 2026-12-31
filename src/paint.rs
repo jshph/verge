@@ -15,11 +15,11 @@ use std::str::FromStr;
 
 use crate::compiler::stadium_area_mm2;
 use crate::ir::{
-    ExtrudePath, FunctionalContract, IRNode, Program, Role, SegmentValue, Vec3, dist3,
+    ExtrudePath, FunctionalContract, IRNode, Program, Role, SegmentValue, Vec3, dist3, dist_xy,
 };
 use crate::lifter::{infer_machine_from_gcode, lift_gcode};
 use crate::machine::{MachineProfile, MaterialProfile};
-use crate::patch::DefectKind;
+use crate::patch::{DefectKind, point_to_segment_dist3};
 
 const PAINT_SUFFIX_PREFIX: &str = "__vpaint_";
 
@@ -723,6 +723,15 @@ pub fn apply_texture_to_path(
     kind: TextureKind,
     machine: &MachineProfile,
 ) -> bool {
+    apply_texture_to_path_masked(path, kind, machine, None)
+}
+
+fn apply_texture_to_path_masked(
+    path: &mut ExtrudePath,
+    kind: TextureKind,
+    machine: &MachineProfile,
+    seg_pred: Option<&dyn Fn(Vec3, Vec3) -> bool>,
+) -> bool {
     if path.points.len() < 2 {
         return false;
     }
@@ -744,6 +753,65 @@ pub fn apply_texture_to_path(
 
     let n_pts = pts.len();
     let n_segs = n_pts - 1;
+
+    // Optional per-vertex spatial mask (e.g. for facing / angle_deg / box / at on closed walls).
+    let mut vert_mask = vec![1.0_f64; n_pts];
+    if let Some(pred) = seg_pred {
+        let mut seg_matched = vec![false; n_segs];
+        let mut any_match = false;
+        for k in 0..n_segs {
+            if pred(pts[k], pts[k + 1]) {
+                seg_matched[k] = true;
+                any_match = true;
+            }
+        }
+        if !any_match {
+            return false;
+        }
+        for i in 0..n_pts {
+            let left_m = if i > 0 {
+                seg_matched[i - 1]
+            } else if path.closed {
+                seg_matched[n_segs - 1]
+            } else {
+                false
+            };
+            let right_m = if i < n_segs {
+                seg_matched[i]
+            } else if path.closed {
+                seg_matched[0]
+            } else {
+                false
+            };
+            vert_mask[i] = if left_m || right_m { 1.0 } else { 0.0 };
+        }
+        // Smooth 2 passes so texture feathers cleanly at spatial mask boundaries.
+        for _ in 0..2 {
+            let prev = vert_mask.clone();
+            for i in 0..n_pts {
+                let l = if i > 0 {
+                    prev[i - 1]
+                } else if path.closed && n_pts >= 3 {
+                    prev[n_pts - 2]
+                } else {
+                    prev[i]
+                };
+                let r = if i + 1 < n_pts {
+                    prev[i + 1]
+                } else if path.closed && n_pts >= 3 {
+                    prev[1]
+                } else {
+                    prev[i]
+                };
+                vert_mask[i] = 0.25 * l + 0.50 * prev[i] + 0.25 * r;
+            }
+            if path.closed && n_pts >= 2 {
+                let avg = 0.5 * (vert_mask[0] + vert_mask[n_pts - 1]);
+                vert_mask[0] = avg;
+                vert_mask[n_pts - 1] = avg;
+            }
+        }
+    }
 
     // Cumulative arc length for open-path edge fading.
     let mut arc = vec![0.0_f64; n_pts];
@@ -808,7 +876,7 @@ pub fn apply_texture_to_path(
             let u = (arc[i] / total_len).clamp(0.0, 1.0);
             smoothstep(0.0, 0.15, u) * smoothstep(0.0, 0.15, 1.0 - u)
         };
-        let fade = z_fade * edge_fade;
+        let fade = z_fade * edge_fade * vert_mask[i];
 
         let (dz_norm, dr_norm, w_factor) = evaluate_texture_field(kind, p[0], p[1], p[2]);
         let dz = fade * amp_z * dz_norm;
@@ -1184,6 +1252,106 @@ pub struct PlateGeometrySummary {
     pub layer_count: usize,
     pub top_surface_z_levels: Vec<f64>,
     pub painted_tools: Vec<(u8, String)>,
+    pub objects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExcludeObjectEvent {
+    Define(String),
+    Start(String),
+    End,
+}
+
+fn parse_exclude_object_name_param(rest: &str) -> Option<String> {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        // Scan key=value token (respecting quotes after '=').
+        if rest.len() >= start + 5 && rest[start..start + 5].eq_ignore_ascii_case("NAME=") {
+            let val_start = start + 5;
+            if val_start >= bytes.len() {
+                return None;
+            }
+            let quote = bytes[val_start];
+            if quote == b'"' || quote == b'\'' {
+                let mut j = val_start + 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                let name = rest[val_start + 1..j].trim();
+                return if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
+            } else {
+                let mut j = val_start;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let name = rest[val_start..j].trim();
+                return if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
+            }
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_exclude_object_event(raw_line: &str) -> Option<ExcludeObjectEvent> {
+    let code = match raw_line.find(';') {
+        Some(pos) => &raw_line[..pos],
+        None => raw_line,
+    }
+    .trim();
+    if code.is_empty() {
+        return None;
+    }
+    let mut parts = code.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.trim();
+    let rest = parts.next().unwrap_or("").trim();
+    if cmd.eq_ignore_ascii_case("EXCLUDE_OBJECT_DEFINE") {
+        parse_exclude_object_name_param(rest).map(ExcludeObjectEvent::Define)
+    } else if cmd.eq_ignore_ascii_case("EXCLUDE_OBJECT_START") {
+        parse_exclude_object_name_param(rest).map(ExcludeObjectEvent::Start)
+    } else if cmd.eq_ignore_ascii_case("EXCLUDE_OBJECT_END") {
+        Some(ExcludeObjectEvent::End)
+    } else {
+        None
+    }
+}
+
+fn extract_gcode_objects(gcode: &str) -> Vec<String> {
+    let mut objects: BTreeSet<String> = BTreeSet::new();
+    for line in gcode.lines() {
+        match parse_exclude_object_event(line) {
+            Some(ExcludeObjectEvent::Define(name)) | Some(ExcludeObjectEvent::Start(name)) => {
+                objects.insert(name);
+            }
+            _ => {}
+        }
+    }
+    objects.into_iter().collect()
 }
 
 /// Compute a compact 3D spatial summary of `program` (plus any OrcaSlicer painted tools in `gcode`).
@@ -1245,6 +1413,7 @@ pub fn summarize_plate_geometry(program: &Program, gcode: &str) -> PlateGeometry
         .into_iter()
         .map(|(t, d)| (t, d.label()))
         .collect();
+    let objects = extract_gcode_objects(gcode);
 
     PlateGeometrySummary {
         bounds_min,
@@ -1254,6 +1423,7 @@ pub fn summarize_plate_geometry(program: &Program, gcode: &str) -> PlateGeometry
         layer_count: max_layer,
         top_surface_z_levels,
         painted_tools,
+        objects,
     }
 }
 
@@ -1344,4 +1514,976 @@ pub fn apply_texture_to_program(
     }
 
     modified
+}
+
+// ============================================================================
+// Composable, Verifiable JSON Post-Processing Spec & Placement Engine
+// ============================================================================
+
+/// Global post-processing mod toggles inside a [`PostProcessSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecMods {
+    #[serde(default)]
+    pub bricklayers: bool,
+    #[serde(default)]
+    pub reverse_overhangs: bool,
+    #[serde(default)]
+    pub spiral_z_hop: bool,
+    #[serde(default)]
+    pub auto_fan: bool,
+    #[serde(default)]
+    pub scarf: bool,
+    #[serde(default)]
+    pub cooling: bool,
+    #[serde(default)]
+    pub fan_lookahead: bool,
+    #[serde(default)]
+    pub travel_opt: bool,
+    #[serde(default)]
+    pub apply_painted: bool,
+}
+
+impl SpecMods {
+    /// Returns `true` if any mod flag is enabled.
+    pub fn any_enabled(&self) -> bool {
+        self.bricklayers
+            || self.reverse_overhangs
+            || self.spiral_z_hop
+            || self.auto_fan
+            || self.scarf
+            || self.cooling
+            || self.fan_lookahead
+            || self.travel_opt
+            || self.apply_painted
+    }
+}
+
+/// Z-band bound in either absolute millimeters (`1.5`) or part-relative percentage (`"25%"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ZBound {
+    Mm(f64),
+    Pct(String),
+}
+
+impl ZBound {
+    fn resolve(&self, z_min_part: f64, z_max_part: f64) -> Result<f64, String> {
+        let span = (z_max_part - z_min_part).max(0.0);
+        match self {
+            ZBound::Mm(mm) => {
+                if !mm.is_finite() {
+                    return Err(format!("Non-finite Z bound '{mm}'"));
+                }
+                Ok(*mm)
+            }
+            ZBound::Pct(raw) => {
+                let t = raw.trim();
+                let Some(pct_s) = t.strip_suffix('%') else {
+                    return Err(format!(
+                        "Invalid Z bound '{raw}': expected a number in mm or percentage string like '25%'"
+                    ));
+                };
+                let pct: f64 = pct_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid percentage '{raw}' in z_band"))?;
+                if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                    return Err(format!(
+                        "Percentage '{raw}' in z_band must be within 0%..100%"
+                    ));
+                }
+                Ok(z_min_part + span * (pct / 100.0))
+            }
+        }
+    }
+}
+
+/// Spatial and semantic selector for a [`SpecOperation`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhereSelector {
+    #[serde(default)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    pub z_band: Option<[ZBound; 2]>,
+    #[serde(default)]
+    pub facing: Option<Vec<String>>,
+    #[serde(default)]
+    pub angle_deg: Option<[f64; 2]>,
+    #[serde(default, rename = "box")]
+    pub r#box: Option<[[f64; 3]; 2]>,
+    #[serde(default)]
+    pub at: Option<[f64; 3]>,
+    #[serde(default)]
+    pub radius_mm: Option<f64>,
+    #[serde(default)]
+    pub object: Option<String>,
+    #[serde(default)]
+    pub feature: Option<String>,
+}
+
+/// Regions and features to keep smooth (masked out) during an operation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeepSmoothMask {
+    #[serde(default)]
+    pub holes: bool,
+    #[serde(default)]
+    pub overhangs_deg: Option<f64>,
+    #[serde(default)]
+    pub exclude_box: Option<[[f64; 3]; 2]>,
+}
+
+/// A single composable operation in a [`PostProcessSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecOperation {
+    #[serde(default)]
+    pub texture: Option<String>,
+    #[serde(default)]
+    pub fix: Option<String>,
+    #[serde(default)]
+    pub airtight: bool,
+    #[serde(default, rename = "where")]
+    pub r#where: WhereSelector,
+    #[serde(default)]
+    pub keep_smooth: KeepSmoothMask,
+    #[serde(default)]
+    pub allow_empty: bool,
+}
+
+/// Top-level composable JSON specification for `verge postprocess --spec` and `Program.apply_spec`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostProcessSpec {
+    #[serde(default)]
+    pub mods: SpecMods,
+    #[serde(default)]
+    pub operations: Vec<SpecOperation>,
+}
+
+/// Counts of paths excluded by each `keep_smooth` / safety mask during an operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskedOutCounts {
+    pub holes: usize,
+    pub overhangs: usize,
+    pub exclude_box: usize,
+    pub layer0: usize,
+}
+
+/// Placement audit for a single [`SpecOperation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationAudit {
+    pub index: usize,
+    pub action: String,
+    pub matched_paths: usize,
+    pub textured_area_mm2: f64,
+    pub actual_z_range: Option<[f64; 2]>,
+    pub actual_bounds_min: Option<[f64; 3]>,
+    pub actual_bounds_max: Option<[f64; 3]>,
+    pub facing_breakdown: BTreeMap<String, f64>,
+    pub masked_out: MaskedOutCounts,
+    pub empty_error: bool,
+}
+
+/// Aggregate placement audit returned by [`apply_spec_to_program`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecReport {
+    pub ok: bool,
+    pub operations: Vec<OperationAudit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CardinalFacing {
+    PosX,
+    NegX,
+    PosY,
+    NegY,
+}
+
+impl CardinalFacing {
+    fn from_name(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" | "+x" | "x+" | "east" => Ok(Self::PosX),
+            "left" | "-x" | "x-" | "west" => Ok(Self::NegX),
+            "back" | "+y" | "y+" | "north" | "rear" => Ok(Self::PosY),
+            "front" | "-y" | "y-" | "south" => Ok(Self::NegY),
+            other => Err(format!(
+                "Unknown facing direction '{other}' (expected front/-y, back/+y, left/-x, right/+x)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PosX => "+x",
+            Self::NegX => "-x",
+            Self::PosY => "+y",
+            Self::NegY => "-y",
+        }
+    }
+}
+
+fn segment_cardinal_facing(p0: Vec3, p1: Vec3, center_xy: [f64; 2]) -> CardinalFacing {
+    let mx = 0.5 * (p0[0] + p1[0]);
+    let my = 0.5 * (p0[1] + p1[1]);
+    let rx = mx - center_xy[0];
+    let ry = my - center_xy[1];
+
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    let (ox, oy) = if len > 1e-6 {
+        let nx = -dy / len;
+        let ny = dx / len;
+        let dot = nx * rx + ny * ry;
+        if dot.abs() > 1e-6 {
+            if dot >= 0.0 {
+                (nx, ny)
+            } else {
+                (-nx, -ny)
+            }
+        } else {
+            (rx, ry)
+        }
+    } else {
+        (rx, ry)
+    };
+
+    if ox.abs() >= oy.abs() {
+        if ox >= 0.0 {
+            CardinalFacing::PosX
+        } else {
+            CardinalFacing::NegX
+        }
+    } else if oy >= 0.0 {
+        CardinalFacing::PosY
+    } else {
+        CardinalFacing::NegY
+    }
+}
+
+fn normalize_angle_deg(a: f64) -> f64 {
+    let mut x = a;
+    while x > 180.0 {
+        x -= 360.0;
+    }
+    while x < -180.0 {
+        x += 360.0;
+    }
+    x
+}
+
+fn angle_in_range(ang: f64, min_deg: f64, max_deg: f64) -> bool {
+    if (max_deg - min_deg).abs() >= 360.0 - 1e-6 {
+        return true;
+    }
+    let lo = normalize_angle_deg(min_deg);
+    let hi = normalize_angle_deg(max_deg);
+    if lo <= hi {
+        ang >= lo - 1e-6 && ang <= hi + 1e-6
+    } else {
+        // Wrap-around across +/-180 deg.
+        ang >= lo - 1e-6 || ang <= hi + 1e-6
+    }
+}
+
+fn normalize_aabb(b: [[f64; 3]; 2]) -> Result<(Vec3, Vec3), String> {
+    if !b[0].iter().all(|v| v.is_finite()) || !b[1].iter().all(|v| v.is_finite()) {
+        return Err("Non-finite coordinate in 3D box".to_string());
+    }
+    let lo = [
+        b[0][0].min(b[1][0]),
+        b[0][1].min(b[1][1]),
+        b[0][2].min(b[1][2]),
+    ];
+    let hi = [
+        b[0][0].max(b[1][0]),
+        b[0][1].max(b[1][1]),
+        b[0][2].max(b[1][2]),
+    ];
+    Ok((lo, hi))
+}
+
+fn segment_intersects_box(a: Vec3, b: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let lo_e = [lo[0] - 1e-6, lo[1] - 1e-6, lo[2] - 1e-6];
+    let hi_e = [hi[0] + 1e-6, hi[1] + 1e-6, hi[2] + 1e-6];
+    let mut t_min = 0.0_f64;
+    let mut t_max = 1.0_f64;
+    for axis in 0..3 {
+        let d = b[axis] - a[axis];
+        if d.abs() <= 1e-12 {
+            if a[axis] < lo_e[axis] || a[axis] > hi_e[axis] {
+                return false;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t0 = (lo_e[axis] - a[axis]) * inv_d;
+            let mut t1 = (hi_e[axis] - a[axis]) * inv_d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_min > t_max {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_intersects_box(points: &[Vec3], lo: Vec3, hi: Vec3) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    if points.len() == 1 {
+        let p = points[0];
+        return p[0] >= lo[0] - 1e-6
+            && p[0] <= hi[0] + 1e-6
+            && p[1] >= lo[1] - 1e-6
+            && p[1] <= hi[1] + 1e-6
+            && p[2] >= lo[2] - 1e-6
+            && p[2] <= hi[2] + 1e-6;
+    }
+    points
+        .windows(2)
+        .any(|w| segment_intersects_box(w[0], w[1], lo, hi))
+}
+
+fn is_top_surface_path(path: &ExtrudePath) -> bool {
+    let feat = path.provenance.feature_id.to_ascii_lowercase();
+    feat.contains("top_surface") || feat.contains("top_solid") || feat == "top" || feat.contains("top")
+}
+
+fn is_wall_surface_path(path: &ExtrudePath) -> bool {
+    matches!(path.role, Role::OuterWall | Role::Texture | Role::Overhang) && !is_top_surface_path(path)
+}
+
+fn is_overhang_path(path: &ExtrudePath) -> bool {
+    if matches!(path.role, Role::Overhang | Role::Bridge) {
+        return true;
+    }
+    let feat = path.provenance.feature_id.to_ascii_lowercase();
+    feat.contains("overhang") || feat.contains("bridge")
+}
+
+fn compute_program_center_and_z(program: &Program) -> ([f64; 2], [f64; 2]) {
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    let mut has_any = false;
+    for node in &program.nodes {
+        if let IRNode::Extrude(path) = node {
+            for pt in &path.points {
+                has_any = true;
+                for d in 0..3 {
+                    if pt[d] < min_p[d] {
+                        min_p[d] = pt[d];
+                    }
+                    if pt[d] > max_p[d] {
+                        max_p[d] = pt[d];
+                    }
+                }
+            }
+        }
+    }
+    if !has_any {
+        return ([0.0, 0.0], [0.0, 0.0]);
+    }
+    (
+        [0.5 * (min_p[0] + max_p[0]), 0.5 * (min_p[1] + max_p[1])],
+        [min_p[2], max_p[2]],
+    )
+}
+
+fn compute_hole_node_flags(program: &Program) -> Vec<bool> {
+    let mut is_hole = vec![false; program.nodes.len()];
+
+    // Group closed exterior wall loops by (active_object, layer_key) so we can detect inner bores
+    // contained inside a larger same-layer outer wall as well as small closed loops (< 10 mm).
+    #[derive(Clone, Copy)]
+    struct LoopBox {
+        node_idx: usize,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        is_wall_role: bool,
+    }
+
+    let mut groups: BTreeMap<(Option<String>, i64), Vec<LoopBox>> = BTreeMap::new();
+    let mut active_obj: Option<String> = None;
+
+    for (idx, node) in program.nodes.iter().enumerate() {
+        match node {
+            IRNode::RawPassthrough { label, lines } if label == "exclude_object" => {
+                for line in lines {
+                    match parse_exclude_object_event(line) {
+                        Some(ExcludeObjectEvent::Start(name)) => active_obj = Some(name),
+                        Some(ExcludeObjectEvent::End) => active_obj = None,
+                        _ => {}
+                    }
+                }
+            }
+            IRNode::Extrude(path) => {
+                if path.points.len() < 3 {
+                    continue;
+                }
+                let first = path.points[0];
+                let last = path.points[path.points.len() - 1];
+                let closed_loop = path.closed || dist_xy(first, last) < 0.2;
+                if !closed_loop {
+                    continue;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut z_sum = 0.0;
+                for pt in &path.points {
+                    min_x = min_x.min(pt[0]);
+                    min_y = min_y.min(pt[1]);
+                    max_x = max_x.max(pt[0]);
+                    max_y = max_y.max(pt[1]);
+                    z_sum += pt[2];
+                }
+                let dx = max_x - min_x;
+                let dy = max_y - min_y;
+                if dx.max(dy) < 10.0 {
+                    is_hole[idx] = true;
+                }
+                let layer_key = match path.provenance.layer_index {
+                    Some(li) => li as i64,
+                    None => ((z_sum / path.points.len() as f64) * 100.0).round() as i64,
+                };
+                let is_wall_role =
+                    matches!(path.role, Role::OuterWall | Role::Texture | Role::Overhang);
+                groups
+                    .entry((active_obj.clone(), layer_key))
+                    .or_default()
+                    .push(LoopBox {
+                        node_idx: idx,
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        is_wall_role,
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    for loops in groups.values() {
+        for a in loops {
+            if !a.is_wall_role || is_hole[a.node_idx] {
+                continue;
+            }
+            for b in loops {
+                if a.node_idx == b.node_idx || !b.is_wall_role {
+                    continue;
+                }
+                if b.min_x < a.min_x - 0.1
+                    && b.max_x > a.max_x + 0.1
+                    && b.min_y < a.min_y - 0.1
+                    && b.max_y > a.max_y + 0.1
+                {
+                    is_hole[a.node_idx] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    is_hole
+}
+
+enum ResolvedAction {
+    Texture(TextureKind),
+    Fix(String),
+    Airtight,
+}
+
+impl ResolvedAction {
+    fn label(&self) -> String {
+        match self {
+            Self::Texture(k) => format!("texture:{}", k.as_str()),
+            Self::Fix(d) => format!("fix:{d}"),
+            Self::Airtight => "airtight".to_string(),
+        }
+    }
+}
+
+struct ResolvedOp {
+    action: ResolvedAction,
+    surface: Option<TextureSurface>,
+    z_band: Option<(f64, f64)>,
+    facing: Option<Vec<CardinalFacing>>,
+    angle_deg: Option<[f64; 2]>,
+    box3d: Option<(Vec3, Vec3)>,
+    at: Option<(Vec3, f64)>,
+    object: Option<String>,
+    feature: Option<String>,
+    keep_smooth_holes: bool,
+    keep_smooth_overhangs: bool,
+    exclude_box: Option<(Vec3, Vec3)>,
+    allow_empty: bool,
+}
+
+impl ResolvedOp {
+    fn has_segment_spatial_filter(&self) -> bool {
+        self.facing.is_some()
+            || self.angle_deg.is_some()
+            || self.box3d.is_some()
+            || self.at.is_some()
+    }
+
+    fn segment_matches(&self, p0: Vec3, p1: Vec3, center_xy: [f64; 2]) -> bool {
+        if let Some(ref dirs) = self.facing {
+            let f = segment_cardinal_facing(p0, p1, center_xy);
+            if !dirs.contains(&f) {
+                return false;
+            }
+        }
+        if let Some([min_a, max_a]) = self.angle_deg {
+            let mx = 0.5 * (p0[0] + p1[0]);
+            let my = 0.5 * (p0[1] + p1[1]);
+            let ang = (my - center_xy[1]).atan2(mx - center_xy[0]).to_degrees();
+            if !angle_in_range(ang, min_a, max_a) {
+                return false;
+            }
+        }
+        if let Some((lo, hi)) = self.box3d {
+            if !segment_intersects_box(p0, p1, lo, hi) {
+                return false;
+            }
+        }
+        if let Some((xyz, r)) = self.at {
+            if point_to_segment_dist3(xyz, p0, p1) > r + 1e-9 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks whether any sub-segment along `points` satisfies the segment spatial filters.
+    fn polyline_has_matching_segment(&self, points: &[Vec3], center_xy: [f64; 2]) -> bool {
+        if points.len() < 2 {
+            return false;
+        }
+        if !self.has_segment_spatial_filter() {
+            return true;
+        }
+        for w in points.windows(2) {
+            let p0 = w[0];
+            let p1 = w[1];
+            let seg_len = dist3(p0, p1);
+            let n_sub = ((seg_len / 1.0).ceil() as usize).max(1);
+            for k in 0..n_sub {
+                let t0 = k as f64 / n_sub as f64;
+                let t1 = (k + 1) as f64 / n_sub as f64;
+                let a = [
+                    p0[0] + t0 * (p1[0] - p0[0]),
+                    p0[1] + t0 * (p1[1] - p0[1]),
+                    p0[2] + t0 * (p1[2] - p0[2]),
+                ];
+                let b = [
+                    p0[0] + t1 * (p1[0] - p0[0]),
+                    p0[1] + t1 * (p1[1] - p0[1]),
+                    p0[2] + t1 * (p1[2] - p0[2]),
+                ];
+                if self.segment_matches(a, b, center_xy) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Applies a composable [`PostProcessSpec`] to `program` in-place and returns a structured
+/// [`SpecReport`] auditing every operation's actual placement, facing breakdown, and masked-out counts.
+pub fn apply_spec_to_program(
+    program: &mut Program,
+    spec: &PostProcessSpec,
+) -> Result<SpecReport, String> {
+    let (center_xy, [z_min_part, z_max_part]) = compute_program_center_and_z(program);
+
+    // 1. Validate and resolve all operations upfront so invalid specs fail cleanly without partial mutation.
+    let mut resolved_ops: Vec<ResolvedOp> = Vec::with_capacity(spec.operations.len());
+    for (op_idx, op) in spec.operations.iter().enumerate() {
+        let action_count = usize::from(op.texture.is_some())
+            + usize::from(op.fix.is_some())
+            + usize::from(op.airtight);
+        if action_count != 1 {
+            return Err(format!(
+                "Operation #{op_idx}: must specify exactly one of 'texture', 'fix', or 'airtight: true' (got {action_count})"
+            ));
+        }
+        let action = if let Some(ref tex_name) = op.texture {
+            let kind = TextureKind::from_name(tex_name).ok_or_else(|| {
+                format!(
+                    "Operation #{op_idx}: unknown texture '{tex_name}' (expected oak|knurl|scales|ripple)"
+                )
+            })?;
+            ResolvedAction::Texture(kind)
+        } else if let Some(ref fix_name) = op.fix {
+            let defect = DefectKind::from_str(fix_name)
+                .map_err(|e| format!("Operation #{op_idx}: {e}"))?;
+            ResolvedAction::Fix(defect.as_str().to_string())
+        } else {
+            ResolvedAction::Airtight
+        };
+
+        let surface = match op.r#where.surface.as_deref() {
+            Some(s) => Some(TextureSurface::from_name(s).ok_or_else(|| {
+                format!("Operation #{op_idx}: unknown surface '{s}' (expected all|walls|top)")
+            })?),
+            None => None,
+        };
+
+        let z_band = match &op.r#where.z_band {
+            Some([lo_b, hi_b]) => {
+                let lo = lo_b
+                    .resolve(z_min_part, z_max_part)
+                    .map_err(|e| format!("Operation #{op_idx}: {e}"))?;
+                let hi = hi_b
+                    .resolve(z_min_part, z_max_part)
+                    .map_err(|e| format!("Operation #{op_idx}: {e}"))?;
+                if hi < lo {
+                    return Err(format!(
+                        "Operation #{op_idx}: z_band upper bound ({hi:.2}) < lower bound ({lo:.2})"
+                    ));
+                }
+                Some((lo, hi))
+            }
+            None => None,
+        };
+
+        let facing = match &op.r#where.facing {
+            Some(list) => {
+                if list.is_empty() {
+                    return Err(format!(
+                        "Operation #{op_idx}: 'facing' must not be empty when specified"
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(list.len());
+                for item in list {
+                    let f = CardinalFacing::from_name(item)
+                        .map_err(|e| format!("Operation #{op_idx}: {e}"))?;
+                    if !parsed.contains(&f) {
+                        parsed.push(f);
+                    }
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let angle_deg = match op.r#where.angle_deg {
+            Some([a, b]) => {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(format!(
+                        "Operation #{op_idx}: non-finite angle_deg [{a}, {b}]"
+                    ));
+                }
+                Some([a, b])
+            }
+            None => None,
+        };
+
+        let box3d = match op.r#where.r#box {
+            Some(b) => Some(normalize_aabb(b).map_err(|e| format!("Operation #{op_idx}: {e}"))?),
+            None => None,
+        };
+
+        let at = match op.r#where.at {
+            Some(xyz) => {
+                if !xyz.iter().all(|v| v.is_finite()) {
+                    return Err(format!("Operation #{op_idx}: non-finite 'at' coordinate"));
+                }
+                let r = op.r#where.radius_mm.unwrap_or(10.0);
+                if !r.is_finite() || r < 0.0 {
+                    return Err(format!(
+                        "Operation #{op_idx}: invalid radius_mm '{r}' (must be finite and >= 0)"
+                    ));
+                }
+                Some((xyz, r))
+            }
+            None => {
+                if let Some(r) = op.r#where.radius_mm {
+                    if !r.is_finite() || r < 0.0 {
+                        return Err(format!(
+                            "Operation #{op_idx}: invalid radius_mm '{r}' (must be finite and >= 0)"
+                        ));
+                    }
+                }
+                None
+            }
+        };
+
+        if let Some(deg) = op.keep_smooth.overhangs_deg {
+            if !deg.is_finite() || !(0.0..=90.0).contains(&deg) {
+                return Err(format!(
+                    "Operation #{op_idx}: keep_smooth.overhangs_deg must be within 0..=90"
+                ));
+            }
+        }
+
+        let exclude_box = match op.keep_smooth.exclude_box {
+            Some(b) => Some(
+                normalize_aabb(b)
+                    .map_err(|e| format!("Operation #{op_idx} keep_smooth.exclude_box: {e}"))?,
+            ),
+            None => None,
+        };
+
+        resolved_ops.push(ResolvedOp {
+            action,
+            surface,
+            z_band,
+            facing,
+            angle_deg,
+            box3d,
+            at,
+            object: op.r#where.object.clone(),
+            feature: op.r#where.feature.as_ref().map(|s| s.to_ascii_lowercase()),
+            keep_smooth_holes: op.keep_smooth.holes,
+            keep_smooth_overhangs: op.keep_smooth.overhangs_deg.is_some(),
+            exclude_box,
+            allow_empty: op.allow_empty,
+        });
+    }
+
+    // 2. Precompute hole flags once from program geometry.
+    let hole_flags = compute_hole_node_flags(program);
+    let machine = program.machine.clone();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let mut audits: Vec<OperationAudit> = Vec::with_capacity(resolved_ops.len());
+
+    // 3. Execute each operation in order and collect placement audit metrics.
+    for (op_idx, rop) in resolved_ops.iter().enumerate() {
+        let mut active_obj: Option<String> = None;
+        let mut matched_paths = 0usize;
+        let mut textured_area_mm2 = 0.0_f64;
+        let mut min_b = [f64::INFINITY; 3];
+        let mut max_b = [f64::NEG_INFINITY; 3];
+        let mut has_bounds = false;
+        let mut facing_lengths: [f64; 4] = [0.0; 4]; // +x, -x, +y, -y
+        let mut total_matched_len = 0.0_f64;
+        let mut masked_out = MaskedOutCounts::default();
+
+        let is_texture = matches!(rop.action, ResolvedAction::Texture(_));
+        let effective_surface = if is_texture {
+            Some(rop.surface.unwrap_or(TextureSurface::All))
+        } else {
+            rop.surface
+        };
+
+        for (node_idx, node) in program.nodes.iter_mut().enumerate() {
+            match node {
+                IRNode::RawPassthrough { label, lines } if label == "exclude_object" => {
+                    for line in lines {
+                        match parse_exclude_object_event(line) {
+                            Some(ExcludeObjectEvent::Start(name)) => active_obj = Some(name),
+                            Some(ExcludeObjectEvent::End) => active_obj = None,
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                IRNode::Extrude(path) => {
+                    if path.points.len() < 2 {
+                        continue;
+                    }
+
+                    // Object filter
+                    if let Some(ref target_obj) = rop.object {
+                        if !active_obj
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(target_obj))
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Feature substring filter
+                    if let Some(ref feat_sub) = rop.feature {
+                        if !path
+                            .provenance
+                            .feature_id
+                            .to_ascii_lowercase()
+                            .contains(feat_sub)
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Surface filter
+                    if let Some(surf) = effective_surface {
+                        let surf_ok = match surf {
+                            TextureSurface::All => {
+                                is_wall_surface_path(path) || is_top_surface_path(path)
+                            }
+                            TextureSurface::Walls => is_wall_surface_path(path),
+                            TextureSurface::Top => is_top_surface_path(path),
+                        };
+                        if !surf_ok {
+                            continue;
+                        }
+                    }
+
+                    // Z-band filter
+                    if let Some((z_lo, z_hi)) = rop.z_band {
+                        let z_avg = path.points.iter().map(|p| p[2]).sum::<f64>()
+                            / (path.points.len() as f64);
+                        if z_avg < z_lo - 1e-6 || z_avg > z_hi + 1e-6 {
+                            continue;
+                        }
+                    }
+
+                    // Spatial segment filters (facing / angle_deg / box / at)
+                    if !rop.polyline_has_matching_segment(&path.points, center_xy) {
+                        continue;
+                    }
+
+                    // Keep-smooth & safety masks (evaluated only after `where` matched)
+                    if is_texture && is_layer_zero(path) {
+                        masked_out.layer0 += 1;
+                        continue;
+                    }
+                    if rop.keep_smooth_holes && hole_flags.get(node_idx).copied().unwrap_or(false) {
+                        masked_out.holes += 1;
+                        continue;
+                    }
+                    if rop.keep_smooth_overhangs && is_overhang_path(path) {
+                        masked_out.overhangs += 1;
+                        continue;
+                    }
+                    if let Some((ex_lo, ex_hi)) = rop.exclude_box {
+                        if path_intersects_box(&path.points, ex_lo, ex_hi) {
+                            masked_out.exclude_box += 1;
+                            continue;
+                        }
+                    }
+
+                    // Apply operation
+                    let applied = match &rop.action {
+                        ResolvedAction::Texture(kind) => {
+                            let use_mask = rop.has_segment_spatial_filter();
+                            let ok = if use_mask {
+                                let pred = |a: Vec3, b: Vec3| rop.segment_matches(a, b, center_xy);
+                                apply_texture_to_path_masked(path, *kind, &machine, Some(&pred))
+                            } else {
+                                apply_texture_to_path(path, *kind, &machine)
+                            };
+                            if ok {
+                                path.provenance.source_tag =
+                                    format!("verge_spec:texture:{}", kind.as_str());
+                            }
+                            ok
+                        }
+                        ResolvedAction::Fix(defect) => {
+                            let canonical = apply_fix_to_path(path, defect, &machine)?;
+                            path.provenance.source_tag = format!("verge_spec:fix:{canonical}");
+                            true
+                        }
+                        ResolvedAction::Airtight => {
+                            apply_airtight_to_path(path);
+                            path.provenance.source_tag = "verge_spec:airtight".to_string();
+                            true
+                        }
+                    };
+
+                    if !applied {
+                        continue;
+                    }
+
+                    matched_paths += 1;
+                    let use_seg_filter = rop.has_segment_spatial_filter();
+                    let n_segs = path.points.len().saturating_sub(1);
+                    for k in 0..n_segs {
+                        let p0 = path.points[k];
+                        let p1 = path.points[k + 1];
+                        if use_seg_filter && !rop.segment_matches(p0, p1, center_xy) {
+                            continue;
+                        }
+                        let seg_len = dist3(p0, p1);
+                        let lh = path.recipe.layer_height.at(k);
+                        textured_area_mm2 += seg_len * lh;
+                        total_matched_len += seg_len;
+                        has_bounds = true;
+                        for pt in [p0, p1] {
+                            for d in 0..3 {
+                                if pt[d] < min_b[d] {
+                                    min_b[d] = pt[d];
+                                }
+                                if pt[d] > max_b[d] {
+                                    max_b[d] = pt[d];
+                                }
+                            }
+                        }
+                        let f_idx = match segment_cardinal_facing(p0, p1, center_xy) {
+                            CardinalFacing::PosX => 0,
+                            CardinalFacing::NegX => 1,
+                            CardinalFacing::PosY => 2,
+                            CardinalFacing::NegY => 3,
+                        };
+                        facing_lengths[f_idx] += seg_len;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut facing_breakdown: BTreeMap<String, f64> = BTreeMap::new();
+        if total_matched_len > 1e-9 {
+            let dirs = [
+                CardinalFacing::PosX,
+                CardinalFacing::NegX,
+                CardinalFacing::PosY,
+                CardinalFacing::NegY,
+            ];
+            for (idx, dir) in dirs.iter().enumerate() {
+                if facing_lengths[idx] > 1e-9 {
+                    let frac = r2(facing_lengths[idx] / total_matched_len);
+                    if frac > 0.0 {
+                        facing_breakdown.insert(dir.as_str().to_string(), frac);
+                    }
+                }
+            }
+        }
+
+        let (actual_z_range, actual_bounds_min, actual_bounds_max) = if has_bounds {
+            (
+                Some([r2(min_b[2]), r2(max_b[2])]),
+                Some([r2(min_b[0]), r2(min_b[1]), r2(min_b[2])]),
+                Some([r2(max_b[0]), r2(max_b[1]), r2(max_b[2])]),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let empty_error = matched_paths == 0 && !rop.allow_empty;
+        audits.push(OperationAudit {
+            index: op_idx,
+            action: rop.action.label(),
+            matched_paths,
+            textured_area_mm2: r2(textured_area_mm2),
+            actual_z_range,
+            actual_bounds_min,
+            actual_bounds_max,
+            facing_breakdown,
+            masked_out,
+            empty_error,
+        });
+    }
+
+    let ok = audits.iter().all(|a| !a.empty_error);
+    Ok(SpecReport {
+        ok,
+        operations: audits,
+    })
 }

@@ -112,17 +112,6 @@ def find_verge_binary(
     )
 
 
-def default_preview_path(gcode_path: Path) -> Path:
-    """Derive a default HTML5 3D preview path beside the input G-code file."""
-    name = gcode_path.name
-    lower = name.lower()
-    for suffix in (".gcode.3mf", ".gcode", ".bgcode", ".gco", ".g"):
-        if lower.endswith(suffix):
-            stem = name[: -len(suffix)]
-            return gcode_path.with_name(f"{stem}.verge.html")
-    return gcode_path.with_name(f"{name}.verge.html")
-
-
 def _print_help(stream=None) -> None:
     out = sys.stdout if stream is None else stream
     out.write(
@@ -133,17 +122,15 @@ USAGE:
     python3 verge_postprocess.py [OPTIONS] <file.gcode|file.bgcode|file.gcode.3mf>
 
 PRESET MODES:
-    --verify-only           Audit G-code with `verge check` without modifying the file.
-                            (If combined with --preview, runs `verge postprocess --preview`
-                            with no transforms so the file is verified and previewed in-place
-                            without modification.)
+    --verify-only           Audit G-code with `verge check` without modifying the file
     --apply-painted         Apply OrcaSlicer painted textures/fixes (; VERGE:TEXTURE=... / Verge: Oak)
+    --spec <path>           Apply a Verge patch/recipe spec file
+    --texture <name>        Apply a built-in texture directly (oak|knurl|scales|ripple)
+    --surface <kind>        Surface target for --texture (all|walls|top)
+    --z-band <min..max>     Optional Z range for --texture in mm or % (e.g. 10..40 or 25%..75%)
     --bricklayers           Stagger alternating intermediate inner walls (BrickLayers)
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --auto-fan              Enable parametric feature-aware cooling fan control
-    --preview               Write a 3D HTML5 preview beside the input (<stem>.verge.html)
-    --preview=<path.html>   Write a 3D HTML5 preview to an explicit path
-    --preview-path <path>   Write a 3D HTML5 preview to an explicit path
 
 ADDITIONAL VERGE OPTIONS:
     --scarf                 Enable volume-conserving scarf seams on closed outer walls
@@ -185,8 +172,10 @@ def parse_wrapper_args(argv: Sequence[str]) -> dict:
         "travel_opt": False,
         "spiral_zhop": False,
         "no_verify": False,
-        "preview": False,
-        "preview_path": None,
+        "spec": None,
+        "texture": None,
+        "surface": None,
+        "z_band": None,
         "machine": None,
         "material": None,
         "report": None,
@@ -235,23 +224,34 @@ def parse_wrapper_args(argv: Sequence[str]) -> dict:
             opts["no_verify"] = True
         elif arg == "--verify":
             opts["no_verify"] = False
-        elif arg == "--preview":
-            opts["preview"] = True
-        elif arg.startswith("--preview="):
+        elif arg == "--spec":
+            opts["spec"] = next_value("--spec")
+        elif arg.startswith("--spec="):
             val = arg.split("=", 1)[1].strip()
             if not val:
-                raise UsageError("--preview= requires a non-empty file path")
-            opts["preview"] = True
-            opts["preview_path"] = val
-        elif arg == "--preview-path":
-            opts["preview"] = True
-            opts["preview_path"] = next_value("--preview-path")
-        elif arg.startswith("--preview-path="):
+                raise UsageError("--spec= requires a non-empty path")
+            opts["spec"] = val
+        elif arg == "--texture":
+            opts["texture"] = next_value("--texture")
+        elif arg.startswith("--texture="):
             val = arg.split("=", 1)[1].strip()
             if not val:
-                raise UsageError("--preview-path= requires a non-empty file path")
-            opts["preview"] = True
-            opts["preview_path"] = val
+                raise UsageError("--texture= requires a non-empty texture name")
+            opts["texture"] = val
+        elif arg == "--surface":
+            opts["surface"] = next_value("--surface")
+        elif arg.startswith("--surface="):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                raise UsageError("--surface= requires a non-empty surface kind")
+            opts["surface"] = val
+        elif arg == "--z-band":
+            opts["z_band"] = next_value("--z-band")
+        elif arg.startswith("--z-band="):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                raise UsageError("--z-band= requires a non-empty Z band")
+            opts["z_band"] = val
         elif arg in ("--machine", "-m"):
             opts["machine"] = next_value("--machine")
         elif arg.startswith("--machine="):
@@ -319,12 +319,21 @@ def _validate_wrapper_opts(opts: dict) -> list[str]:
         if opts.get(key)
     ]
     has_pauses = bool(opts.get("pause_at_z"))
-    has_transforms = bool(transform_flags) or has_pauses
+    has_spec = bool(opts.get("spec"))
+    has_texture = bool(opts.get("texture"))
+    has_transforms = bool(transform_flags) or has_pauses or has_spec or has_texture
 
     if opts.get("verify_only") and has_transforms:
+        active = list(transform_flags)
+        if has_spec:
+            active.append("--spec")
+        if has_texture:
+            active.append("--texture")
+        if has_pauses:
+            active.append("--pause-at-z")
         raise UsageError(
             "--verify-only cannot be combined with transform flags "
-            f"({', '.join(transform_flags + (['--pause-at-z'] if has_pauses else []))})."
+            f"({', '.join(active)})."
         )
     if opts.get("verify_only") and opts.get("no_verify"):
         raise UsageError("--verify-only cannot be combined with --no-verify.")
@@ -339,9 +348,9 @@ def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
     transform_flags = _validate_wrapper_opts(opts)
     gcode_path = opts["gcode_path"]
 
-    # Pure --verify-only without --preview or --report runs `verge check`
+    # Pure --verify-only without --report runs `verge check`
     # (which executes both IR verification and raw G-code safety auditing).
-    if opts.get("verify_only") and not opts.get("preview") and not opts.get("report"):
+    if opts.get("verify_only") and not opts.get("report"):
         cmd = [str(verge_bin), "check"]
         if opts.get("machine"):
             cmd.extend(["--machine", opts["machine"]])
@@ -355,6 +364,15 @@ def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
         cmd.append("--no-verify")
     cmd.extend(transform_flags)
 
+    if opts.get("spec"):
+        cmd.extend(["--spec", opts["spec"]])
+    if opts.get("texture"):
+        cmd.extend(["--texture", opts["texture"]])
+    if opts.get("surface"):
+        cmd.extend(["--surface", opts["surface"]])
+    if opts.get("z_band"):
+        cmd.extend(["--z-band", opts["z_band"]])
+
     for z_val in opts.get("pause_at_z", []):
         cmd.extend(["--pause-at-z", str(z_val)])
     if opts.get("pause_message"):
@@ -365,13 +383,6 @@ def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
         cmd.extend(["--material", opts["material"]])
     if opts.get("report"):
         cmd.extend(["--report", opts["report"]])
-    if opts.get("preview"):
-        preview_target = (
-            Path(opts["preview_path"])
-            if opts.get("preview_path")
-            else default_preview_path(Path(gcode_path))
-        )
-        cmd.extend(["--preview", str(preview_target)])
     if opts.get("output"):
         cmd.extend(["--output", opts["output"]])
 
@@ -452,6 +463,37 @@ def _atomic_write_gcode(target: Path, gcode: str, source_3mf: Path | None = None
                 pass
 
 
+def _parse_z_band(
+    spec: str, z_range: tuple[float, float] | None = None
+) -> tuple[float, float]:
+    """Parse a `--z-band <min..max>` spec (mm or %) into `(z_min_mm, z_max_mm)`."""
+    parts = spec.split("..")
+    if len(parts) != 2:
+        raise ValueError(
+            f"Invalid --z-band '{spec}'. Expected '<min>..<max>' (e.g. '10..40' or '25%..75%')."
+        )
+
+    def _parse_bound(raw: str) -> float:
+        token = raw.strip()
+        if not token:
+            raise ValueError(f"Empty bound in --z-band '{spec}'")
+        if token.endswith("%"):
+            pct = float(token[:-1].strip())
+            if z_range is None:
+                raise ValueError(
+                    f"Cannot resolve percentage --z-band '{spec}' without program Z range"
+                )
+            z_lo, z_hi = z_range
+            return z_lo + (z_hi - z_lo) * (pct / 100.0)
+        return float(token)
+
+    z0 = _parse_bound(parts[0])
+    z1 = _parse_bound(parts[1])
+    if z0 > z1:
+        raise ValueError(f"Invalid --z-band '{spec}': min ({z0}) exceeds max ({z1})")
+    return (z0, z1)
+
+
 def _run_in_process_verge(
     vg: Any,
     opts: dict,
@@ -467,11 +509,6 @@ def _run_in_process_verge(
         return 2
 
     gcode_path = Path(opts["gcode_path"])
-    preview_target = (
-        Path(opts["preview_path"])
-        if opts.get("preview_path")
-        else (default_preview_path(gcode_path) if opts.get("preview") else None)
-    )
 
     try:
         machine = None
@@ -506,6 +543,30 @@ def _run_in_process_verge(
                 return 1
             out.write(summary)
             return 0
+
+        if opts.get("spec"):
+            apply_spec_fn = getattr(prog, "apply_spec", None)
+            if apply_spec_fn is None:
+                raise RuntimeError(
+                    "--spec requires the `verge` CLI binary or a `verge-3d` version with Program.apply_spec"
+                )
+            res = apply_spec_fn(opts["spec"])
+            prog = res[0] if isinstance(res, tuple) else res
+
+        if opts.get("texture"):
+            apply_texture_fn = getattr(prog, "apply_texture", None)
+            if apply_texture_fn is None:
+                raise RuntimeError(
+                    "--texture requires the `verge` CLI binary or a `verge-3d` version with Program.apply_texture"
+                )
+            z_band = None
+            if opts.get("z_band"):
+                z_range_fn = getattr(prog, "z_range", None)
+                z_range = z_range_fn() if callable(z_range_fn) else None
+                z_band = _parse_z_band(opts["z_band"], z_range=z_range)
+            surface = opts.get("surface") or "all"
+            res = apply_texture_fn(opts["texture"], surface=surface, z_band=z_band)
+            prog = res[0] if isinstance(res, tuple) else res
 
         for z_val in opts.get("pause_at_z", []):
             prog = prog.insert_pause(float(z_val), message=opts.get("pause_message"))

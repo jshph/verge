@@ -266,3 +266,70 @@ def test_program_splice_z_accepts_path_list() -> None:
     assert "base_layer_3" in feature_ids
     assert spliced.preamble_raw == base.preamble_raw
     assert spliced.epilogue_raw == base.epilogue_raw
+
+
+def test_program_apply_spec() -> None:
+    box = pc.Region.rect(30.0, 30.0, cx=0.0, cy=0.0)
+    hole = pc.Region.circle(3.0, n=16, cx=0.0, cy=0.0)
+    nodes = []
+    for layer in range(8):
+        z = (layer + 1) * 0.20
+        nodes.append(
+            box.to_path(
+                z=z,
+                role="outer_wall",
+                recipe=pc.Recipe(print_speed=45.0, fan_speed=0.0 if layer == 0 else 100.0),
+                feature_id="outer_wall",
+                layer=layer,
+                closed=True,
+            )
+        )
+        nodes.append(
+            hole.to_path(
+                z=z,
+                role="outer_wall",
+                recipe=pc.Recipe(print_speed=45.0, fan_speed=0.0 if layer == 0 else 100.0),
+                feature_id="outer_wall",
+                layer=layer,
+                closed=True,
+            )
+        )
+
+    prog = pc.Program(nodes, machine=pc.Machine.p1s())
+    spec = {
+        "operations": [
+            {
+                "texture": "knurl",
+                "where": {
+                    "surface": "walls",
+                    "z_band": ["25%", "75%"],
+                    "facing": ["+x", "-x"],
+                },
+                "keep_smooth": {"holes": True},
+            },
+            {
+                "airtight": True,
+                "where": {"z_band": [0.2, 0.6]},
+                "keep_smooth": {"holes": True},
+            },
+        ]
+    }
+
+    updated, report = prog.apply_spec(spec)
+    assert report["ok"] is True
+    assert len(report["operations"]) == 2
+    op0 = report["operations"][0]
+    assert op0["action"] == "texture:knurl"
+    assert op0["matched_paths"] > 0
+    assert op0["textured_area_mm2"] > 0.0
+    assert op0["masked_out"]["holes"] > 0
+    assert "+x" in op0["facing_breakdown"] and "-x" in op0["facing_breakdown"]
+    assert "+y" not in op0["facing_breakdown"] and "-y" not in op0["facing_breakdown"]
+
+    compiled = updated.compile()
+    verify = updated.verify(compiled)
+    assert verify.ok, f"verify failed: {verify.errors}"
+
+    # Unknown field must fail loudly via deny_unknown_fields
+    with pytest.raises(ValueError):
+        prog.apply_spec({"unknown_field": 123})

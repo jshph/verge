@@ -18,7 +18,8 @@ use verge::ir::{Program, StressField, TargetGeometry};
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
 use verge::machine::{MachineProfile, MaterialProfile};
 use verge::paint::{
-    TextureKind, TextureSurface, apply_texture_to_program, lift_and_apply_painted,
+    PostProcessSpec, TextureKind, TextureSurface, apply_spec_to_program, apply_texture_to_program,
+    lift_and_apply_painted,
 };
 use verge::patch::{PatchSpec, RegionSelector, patch_program};
 use verge::verifier::{
@@ -330,6 +331,16 @@ fn apply_texture_program_json(
     Ok((out_json, n))
 }
 
+#[pyfunction]
+fn apply_spec_program_json(program_json: &str, spec_json: &str) -> PyResult<(String, String)> {
+    let mut prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let spec: PostProcessSpec = serde_json::from_str(spec_json).map_err(json_err)?;
+    let report = apply_spec_to_program(&mut prog, &spec).map_err(PyValueError::new_err)?;
+    let out_json = serde_json::to_string(&prog).map_err(json_err)?;
+    let rep_json = serde_json::to_string(&report).map_err(json_err)?;
+    Ok((out_json, rep_json))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_preset_json, m)?)?;
@@ -342,6 +353,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(patch_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(apply_painted_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(apply_texture_program_json, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_spec_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
     m.add_function(wrap_pyfunction!(offset_polygon_native, m)?)?;

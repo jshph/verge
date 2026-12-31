@@ -37,8 +37,10 @@ struct PostprocessPlateReport {
     machine: String,
     inference_notes: Vec<String>,
     lift_stats: LiftStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_report: Option<verge::paint::SpecReport>,
     compile_stats: CompileStats,
-    report: Option<VerificationReport>,
+    verification: Option<VerificationReport>,
 }
 
 #[derive(Serialize)]
@@ -141,9 +143,11 @@ OPTIONS (postprocess):
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
     --pause-message <text>  Message for --pause-at-z (default: \"Insert hardware and resume\")
+    --spec <file.json|->    Apply a composable JSON post-process spec (use '-' to read from stdin)
     --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<path.json>)
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     --report <path.json>    Write JSON verification & compilation report to <path.json>
+    --json                  Emit machine-readable JSON report (including spec_report + verification) to stdout
     -o, --output <file>     Write output to <file> instead of modifying input in-place
 
 OPTIONS (check):
@@ -1078,6 +1082,8 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut machine_opt: Option<String> = None;
     let mut material_opt: Option<String> = None;
     let mut report_path: Option<String> = None;
+    let mut spec_path: Option<String> = None;
+    let mut as_json = false;
     let mut opt_verify = true;
     let mut opt_scarf = false;
     let mut opt_fan_lookahead = false;
@@ -1103,6 +1109,18 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             }
             "--verify" => opt_verify = true,
             "--no-verify" => opt_verify = false,
+            "--json" => as_json = true,
+            "--spec" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --spec requires a JSON file path or '-' for stdin");
+                    return ExitCode::from(2);
+                }
+                spec_path = Some(args[i].clone());
+            }
+            arg if arg.starts_with("--spec=") => {
+                spec_path = Some(arg.trim_start_matches("--spec=").to_string());
+            }
             "--scarf" => opt_scarf = true,
             "--fan-lookahead" => opt_fan_lookahead = true,
             "--cooling" => opt_cooling = true,
@@ -1259,6 +1277,46 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    let opt_spec: Option<verge::paint::PostProcessSpec> = if let Some(ref sp_path) = spec_path {
+        let raw_json = if sp_path == "-" {
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("Error: failed to read --spec from stdin: {err}");
+                return ExitCode::from(1);
+            }
+            buf
+        } else {
+            match fs::read_to_string(sp_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Error: failed to read --spec '{sp_path}': {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        };
+        match serde_json::from_str::<verge::paint::PostProcessSpec>(&raw_json) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                eprintln!("Error: invalid postprocess spec JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref sp) = opt_spec {
+        opt_bricklayers |= sp.mods.bricklayers;
+        opt_reverse_overhangs |= sp.mods.reverse_overhangs;
+        opt_spiral_zhop |= sp.mods.spiral_z_hop;
+        opt_auto_fan |= sp.mods.auto_fan;
+        opt_scarf |= sp.mods.scarf;
+        opt_cooling |= sp.mods.cooling;
+        opt_fan_lookahead |= sp.mods.fan_lookahead;
+        opt_travel |= sp.mods.travel_opt;
+        opt_apply_painted |= sp.mods.apply_painted;
+    }
+
     let has_transforms = opt_scarf
         || opt_fan_lookahead
         || opt_cooling
@@ -1267,6 +1325,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         || opt_bricklayers
         || opt_apply_painted
         || opt_texture.is_some()
+        || opt_spec.is_some()
         || opt_reverse_overhangs
         || opt_spiral_zhop
         || !pause_at_zs.is_empty();
@@ -1309,6 +1368,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
     let mut plate_reports: Vec<PostprocessPlateReport> = Vec::with_capacity(plates.len());
     let mut all_ok = true;
+    let mut spec_failed = false;
 
     for (plate_name, gcode_text) in plates {
         let (machine, notes) = match resolve_machine(
@@ -1393,6 +1453,24 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             );
         }
 
+        let spec_report = if let Some(ref sp) = opt_spec {
+            match verge::paint::apply_spec_to_program(&mut prog, sp) {
+                Ok(sr) => {
+                    if !sr.ok {
+                        all_ok = false;
+                        spec_failed = true;
+                    }
+                    Some(sr)
+                }
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
+
         if opt_scarf {
             for node in &mut prog.nodes {
                 if let IRNode::Extrude(p) = node {
@@ -1418,7 +1496,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
         let compiled = compile_program(&prog, &compile_opts);
 
-        let report = if opt_verify || report_path.is_some() {
+        let verification = if opt_verify || report_path.is_some() || as_json {
             let rep = verify_program(&prog, Some(&compiled), None);
             if !rep.ok {
                 all_ok = false;
@@ -1428,15 +1506,17 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             None
         };
 
-        if let Some(ref rep) = report {
-            eprintln!("[verge] {plate_name}: {}", rep.summary());
-        } else {
-            eprintln!(
-                "[verge] {plate_name}: compiled {} lines ({} scarf seams, {} fan preramps)",
-                compiled.lines.len(),
-                compiled.stats.scarf_seams,
-                compiled.stats.fan_preramps
-            );
+        if !as_json {
+            if let Some(ref rep) = verification {
+                eprintln!("[verge] {plate_name}: {}", rep.summary());
+            } else {
+                eprintln!(
+                    "[verge] {plate_name}: compiled {} lines ({} scarf seams, {} fan preramps)",
+                    compiled.lines.len(),
+                    compiled.stats.scarf_seams,
+                    compiled.stats.fan_preramps
+                );
+            }
         }
 
         plate_reports.push(PostprocessPlateReport {
@@ -1444,20 +1524,22 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             machine: prog.machine.name.clone(),
             inference_notes: notes,
             lift_stats,
+            spec_report,
             compile_stats: compiled.stats,
-            report,
+            verification,
         });
 
         updated_plates.push((plate_name, compiled.gcode));
     }
 
+    let json_report = PostprocessJsonReport {
+        input: in_path.clone(),
+        output: out_path.clone(),
+        ok: all_ok,
+        plates: plate_reports,
+    };
+
     if let Some(ref rp) = report_path {
-        let json_report = PostprocessJsonReport {
-            input: in_path.clone(),
-            output: out_path.clone(),
-            ok: all_ok,
-            plates: plate_reports,
-        };
         match serde_json::to_string_pretty(&json_report) {
             Ok(s) => {
                 if let Err(err) = fs::write(rp, s) {
@@ -1473,8 +1555,22 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         }
     }
 
-    if opt_verify && !all_ok {
-        eprintln!("Error: verification failed; '{out_path}' was NOT modified.");
+    if as_json {
+        match serde_json::to_string_pretty(&json_report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("Error: failed to serialize JSON report: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if spec_failed || (opt_verify && !all_ok) {
+        if spec_failed {
+            eprintln!("Error: spec operation matched 0 paths (empty_error); '{out_path}' was NOT modified.");
+        } else {
+            eprintln!("Error: verification failed; '{out_path}' was NOT modified.");
+        }
         return ExitCode::from(1);
     }
 

@@ -58,21 +58,23 @@ compiled.save("knob_textured.gcode")       # open in OrcaSlicer's 60 FPS Preview
 
 ## 2. Paint-to-Texture, Patch & Mod in OrcaSlicer (CLI & 1-Click Plugin)
 
-Press **`N`** (Color Painting) in OrcaSlicer, paint any face with a virtual Verge filament ([`integrations/orcaslicer/presets/`](integrations/orcaslicer/presets/) — `Verge: Oak`, `Verge: Knurl`, `Verge: Scales`, `Verge: Ripple`, `Verge: Fix Overhang`, `Verge: Airtight`), and click **Slice**—Verge strips the virtual toolchange, applies the non-planar/variable-width texture or fix, verifies 3D collision & flow, and renders straight in OrcaSlicer's 60 FPS Preview tab:
+Drag [`integrations/orcaslicer/presets/verge_brushes.orca_filament`](integrations/orcaslicer/presets/verge_brushes.orca_filament) into OrcaSlicer for a 1-drag import of all virtual Verge brushes (`Verge: Oak`, `Verge: Knurl`, `Verge: Scales`, `Verge: Ripple`, `Verge: Fix Overhang`, `Verge: Airtight`). Press **`N`** (Color Painting) to paint any face and click **Slice**—Verge strips the virtual toolchange, applies the non-planar/variable-width texture or fix, verifies 3D collision & flow, and renders straight in OrcaSlicer's 60 FPS Preview tab:
 
 ```bash
 # Drop into OrcaSlicer / PrusaSlicer → Post-processing scripts (or use the 1-click Orca 2.5+ plugin)
 verge postprocess --apply-painted --auto-fan
 verge postprocess --bricklayers --reverse-overhangs --auto-fan
 
-# Pre-flight safety audit on .gcode, .bgcode, or .gcode.3mf (--json for CI & agents)
-verge check plate.gcode.3mf
+# Target textures/fixes without painting via CLI flags or a composable JSON spec (--spec - for stdin)
+verge postprocess --texture knurl --surface walls --z-band 25%..75% plate.gcode.3mf -o out.gcode.3mf
+verge postprocess --spec plan.json --json plate.gcode.3mf -o out.gcode.3mf
 
-# Surgically fix one bad overhang or seam at (x, y, z) without re-slicing
+# Pre-flight safety audit (--json returns geometry + errors) & surgical 3D patch
+verge check plate.gcode.3mf --json
 verge patch plate.gcode.3mf --at 128,128,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
 ```
 
-Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **1-click OrcaSlicer 2.5+ Python plugin** (zero CLI install required) and ready-to-import paint presets.
+Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **1-click OrcaSlicer 2.5+ Python plugin** (zero CLI install required) and `verge_brushes.orca_filament`.
 
 ---
 

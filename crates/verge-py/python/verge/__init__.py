@@ -1604,6 +1604,22 @@ class Program:
         )
         return Program._from_dict(json.loads(out_json)), int(count)
 
+    def apply_spec(
+        self,
+        spec: dict[str, Any] | str,
+    ) -> tuple[Program, dict[str, Any]]:
+        """Apply a composable JSON ``PostProcessSpec`` (dict or JSON string) to this ``Program``.
+
+        Supports multi-region textures, defect fixes, airtight sealing, spatial selectors
+        (``surface``, ``z_band``, ``facing``, ``angle_deg``, ``box``, ``at``, ``object``,
+        ``feature``), and ``keep_smooth`` masks (``holes``, ``overhangs_deg``, ``exclude_box``).
+
+        Returns ``(modified_program, spec_report_dict)`` without mutating ``self``.
+        """
+        spec_json = spec if isinstance(spec, str) else json.dumps(spec)
+        out_json, rep_json = _native.apply_spec_program_json(self.to_json(), spec_json)
+        return Program._from_dict(json.loads(out_json)), json.loads(rep_json)
+
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """Axis-aligned 3D bounding box ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""

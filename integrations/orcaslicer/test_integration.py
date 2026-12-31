@@ -142,23 +142,10 @@ def test_build_command_verify_only_uses_verge_check(tmp_path: Path) -> None:
     assert cmd == ["/bin/verge", "check", "--machine", "p1s", "--material", "pla", str(gcode)]
 
 
-def test_build_command_verify_only_with_preview_uses_postprocess_no_transforms(tmp_path: Path) -> None:
-    gcode = tmp_path / "benchy.gcode"
-    opts = vp.parse_wrapper_args(["--verify-only", "--preview", str(gcode)])
-    cmd = vp.build_verge_command(Path("/bin/verge"), opts)
-    assert cmd == [
-        "/bin/verge",
-        "postprocess",
-        "--preview",
-        str(tmp_path / "benchy.verge.html"),
-        str(gcode),
-    ]
-
-
 def test_build_command_presets_forwarded(tmp_path: Path) -> None:
     gcode = tmp_path / "plate_1.gcode.3mf"
     opts = vp.parse_wrapper_args(
-        ["--bricklayers", "--reverse-overhangs", "--auto-fan", "--preview", str(gcode)]
+        ["--bricklayers", "--reverse-overhangs", "--auto-fan", str(gcode)]
     )
     cmd = vp.build_verge_command(Path("/bin/verge"), opts)
     assert cmd == [
@@ -167,29 +154,88 @@ def test_build_command_presets_forwarded(tmp_path: Path) -> None:
         "--bricklayers",
         "--reverse-overhangs",
         "--auto-fan",
-        "--preview",
-        str(tmp_path / "plate_1.verge.html"),
         str(gcode),
     ]
 
 
-def test_build_command_explicit_preview_equals_and_path(tmp_path: Path) -> None:
+def test_build_command_apply_painted_forwarded(tmp_path: Path) -> None:
+    gcode = tmp_path / "painted.gcode"
+    opts = vp.parse_wrapper_args(["--apply-painted", "--auto-fan", str(gcode)])
+    cmd = vp.build_verge_command(Path("/bin/verge"), opts)
+    assert cmd == [
+        "/bin/verge",
+        "postprocess",
+        "--apply-painted",
+        "--auto-fan",
+        str(gcode),
+    ]
+
+
+def test_build_command_texture_surface_and_z_band_forwarded(tmp_path: Path) -> None:
     gcode = tmp_path / "part.gcode"
-    custom_html = tmp_path / "custom.html"
-
-    opts1 = vp.parse_wrapper_args([f"--preview={custom_html}", str(gcode)])
+    opts1 = vp.parse_wrapper_args(
+        ["--texture", "oak", "--surface", "walls", "--z-band", "10..40", str(gcode)]
+    )
     cmd1 = vp.build_verge_command(Path("/bin/verge"), opts1)
-    assert cmd1 == ["/bin/verge", "postprocess", "--preview", str(custom_html), str(gcode)]
+    assert cmd1 == [
+        "/bin/verge",
+        "postprocess",
+        "--texture",
+        "oak",
+        "--surface",
+        "walls",
+        "--z-band",
+        "10..40",
+        str(gcode),
+    ]
 
-    opts2 = vp.parse_wrapper_args(["--preview-path", str(custom_html), str(gcode)])
+    opts2 = vp.parse_wrapper_args(
+        ["--texture=knurl", "--surface=top", "--z-band=25%..75%", str(gcode)]
+    )
     cmd2 = vp.build_verge_command(Path("/bin/verge"), opts2)
-    assert cmd2 == ["/bin/verge", "postprocess", "--preview", str(custom_html), str(gcode)]
+    assert cmd2 == [
+        "/bin/verge",
+        "postprocess",
+        "--texture",
+        "knurl",
+        "--surface",
+        "top",
+        "--z-band",
+        "25%..75%",
+        str(gcode),
+    ]
+
+
+def test_build_command_spec_forwarded(tmp_path: Path) -> None:
+    gcode = tmp_path / "part.gcode"
+    spec = tmp_path / "patch.json"
+
+    opts1 = vp.parse_wrapper_args(["--spec", str(spec), str(gcode)])
+    cmd1 = vp.build_verge_command(Path("/bin/verge"), opts1)
+    assert cmd1 == ["/bin/verge", "postprocess", "--spec", str(spec), str(gcode)]
+
+    opts2 = vp.parse_wrapper_args([f"--spec={spec}", str(gcode)])
+    cmd2 = vp.build_verge_command(Path("/bin/verge"), opts2)
+    assert cmd2 == ["/bin/verge", "postprocess", "--spec", str(spec), str(gcode)]
+
+
+def test_parse_rejects_removed_preview_flags(tmp_path: Path) -> None:
+    gcode = tmp_path / "part.gcode"
+    for flag in ("--preview", "--preview=out.html", "--preview-path", "--preview-path=out.html"):
+        with pytest.raises(vp.UsageError, match="Unknown option"):
+            vp.parse_wrapper_args([flag, str(gcode)])
 
 
 def test_build_command_rejects_verify_only_with_transforms(tmp_path: Path) -> None:
-    opts = vp.parse_wrapper_args(["--verify-only", "--bricklayers", str(tmp_path / "a.gcode")])
-    with pytest.raises(vp.UsageError, match="--verify-only cannot be combined"):
-        vp.build_verge_command(Path("/bin/verge"), opts)
+    for extra in (
+        ["--bricklayers"],
+        ["--apply-painted"],
+        ["--texture", "oak"],
+        ["--spec", str(tmp_path / "spec.json")],
+    ):
+        opts = vp.parse_wrapper_args(["--verify-only", *extra, str(tmp_path / "a.gcode")])
+        with pytest.raises(vp.UsageError, match="--verify-only cannot be combined"):
+            vp.build_verge_command(Path("/bin/verge"), opts)
 
 
 # ---------------------------------------------------------------------------
@@ -705,3 +751,84 @@ def test_run_postprocess_reports_both_cli_and_pypi_when_neither_available(
         )
     assert rc == 1
     assert "verge-3d" in err_buf.getvalue()
+
+
+def test_run_postprocess_in_process_texture_with_surface_and_z_band(
+    tmp_path: Path,
+) -> None:
+    gcode = tmp_path / "textured.gcode"
+    gcode.write_text(SAMPLE_VALID_GCODE, encoding="utf-8")
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with mock.patch.object(
+        vp, "find_verge_binary", side_effect=FileNotFoundError("no cli binary")
+    ):
+        rc = vp.run_postprocess(
+            ["--texture", "oak", "--surface", "walls", "--z-band", "0.1..0.5", str(gcode)],
+            env={},
+            stdout_stream=out_buf,
+            stderr_stream=err_buf,
+        )
+    assert rc == 0, err_buf.getvalue()
+    assert "Verification: PASS" in out_buf.getvalue()
+    assert gcode.read_text(encoding="utf-8") != SAMPLE_VALID_GCODE
+
+
+def test_run_postprocess_in_process_spec_invokes_apply_spec_when_available(
+    tmp_path: Path,
+) -> None:
+    gcode = tmp_path / "part.gcode"
+    gcode.write_text(SAMPLE_VALID_GCODE, encoding="utf-8")
+    spec = tmp_path / "spec.json"
+    spec.write_text("{}", encoding="utf-8")
+
+    called: list[str] = []
+
+    class FakeReport:
+        ok = True
+
+        def summary(self) -> str:
+            return "Verification: PASS"
+
+        def to_dict(self) -> dict:
+            return {"ok": True}
+
+    class FakeCompiled:
+        gcode = "G1 X10 Y10 E0.5\n"
+
+    class FakeProgram:
+        machine = types.SimpleNamespace(name="FakeMachine")
+
+        @classmethod
+        def load(cls, path, machine=None):
+            return cls()
+
+        def apply_spec(self, spec_path: str):
+            called.append(spec_path)
+            return self
+
+        def compile(self, **kwargs):
+            return FakeCompiled()
+
+        def verify(self, compiled=None):
+            return FakeReport()
+
+    fake_vg = types.SimpleNamespace(Program=FakeProgram)
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with (
+        mock.patch.object(
+            vp, "find_verge_binary", side_effect=FileNotFoundError("no cli binary")
+        ),
+        mock.patch.object(vp, "_try_import_verge", return_value=fake_vg),
+    ):
+        rc = vp.run_postprocess(
+            ["--spec", str(spec), str(gcode)],
+            env={},
+            stdout_stream=out_buf,
+            stderr_stream=err_buf,
+        )
+    assert rc == 0, err_buf.getvalue()
+    assert called == [str(spec)]
+    assert gcode.read_text(encoding="utf-8") == "G1 X10 Y10 E0.5\n"

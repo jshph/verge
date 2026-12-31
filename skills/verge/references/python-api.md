@@ -47,9 +47,11 @@ p = p.modulate_width(lambda x, y, z: 0.42 + 0.12 * math.sin(x * 0.2))
 p = p.modulate_flow(lambda x, y, z: 0.5 if x > 0 else 1.0)
 p = p.modulate_speed(lambda x, y, z: 30.0)
 
-# 4. Hybrid loading, Paint-to-Texture/Fix, surgical patching & Z-band splicing
+# 4. Hybrid loading, Paint-to-Texture/Fix, composable specs, surgical patching & Z-band splicing
 base = vg.Program.load("bracket.gcode.3mf")       # or Program.from_gcode(gcode_str, machine=None)
 painted, paint_rep = vg.Program.apply_painted("bracket.gcode.3mf")  # apply OrcaSlicer painted textures/fixes & strip virtual T<n>
+prog, spec_report = base.apply_spec(spec_dict)    # apply composable JSON spec -> (Program, spec_report dict)
+prog, count = base.apply_texture("knurl", surface="walls", z_band=(1.4, 3.6))
 cx, cy = base.center_xy
 z0, z1 = base.z_range                             # also base.bounds -> ((min_x,min_y,min_z),(max_x,max_y,max_z))
 
@@ -96,6 +98,13 @@ audit = vg.check_gcode(compiled.gcode, machine=m)
 
 ### Defect Presets (`fix=` in `patch_at` / `patch_z` and `--fix` in `verge patch`)
 `overhang` | `stringing` | `seam` | `bridge` | `ringing` | `weak-layer` | `under-extrusion` | `over-extrusion` (hyphens or underscores accepted).
+
+### Composable JSON Spec (`verge postprocess --spec <file.json|-> --json` & `base.apply_spec(spec_dict)`)
+- **`mods`**: `{ bricklayers, reverse_overhangs, spiral_z_hop, auto_fan, scarf, cooling, fan_lookahead, travel_opt, apply_painted }`
+- **`operations`**: list of `{ texture | fix | airtight, where, keep_smooth, allow_empty }`
+  - **`where`**: `{ surface ("all"|"walls"|"top"), z_band ([min, max] in mm or "%"), facing (["front"|"back"|"left"|"right"|"+x"|"-x"|"+y"|"-y"]), angle_deg ([min, max]), box ([[x0,y0,z0],[x1,y1,z1]]), at ([x,y,z]), radius_mm, object, feature }`
+  - **`keep_smooth`**: `{ holes (bool), overhangs_deg (float), exclude_box ([[x0,y0,z0],[x1,y1,z1]]) }`
+- **Output audit (`spec_report`)**: `{ ok, operations: [{ index, action, matched_paths, textured_area_mm2, actual_z_range, actual_bounds_min, actual_bounds_max, facing_breakdown, masked_out, empty_error }] }`
 
 ## Verification Codes → Concrete Fix
 

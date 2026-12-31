@@ -9,50 +9,46 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
 
 ## Pick the right workflow
 
-1. **Lint & inspect plate geometry (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with `verge check --json`:
+1. **2-command agent workflow (inspect geometry → pipe composable JSON spec)** — start with `verge check --json` (returns `geometry`: `bounds_min`, `bounds_max`, `center_xy`, `z_range`, `layer_count`, `top_surface_z_levels`, `objects`, `painted_tools`), then pipe a JSON spec into `verge postprocess --spec - --json`:
    ```sh
-   verge check plate.gcode.3mf --json   # returns geometry (bounds_min/max, center_xy, z_range, top_surface_z_levels, painted_tools) + errors/warnings
-   verge machine list
-   verge machine dump cc2-cosmos --material petg > my_machine.json
+   verge check plate.gcode.3mf --json
+   verge postprocess --spec - --json plate.gcode.3mf -o out.gcode.3mf <<'JSON'
+   {
+     "mods": { "auto_fan": true, "bricklayers": true },
+     "operations": [
+       {
+         "texture": "knurl",
+         "where": { "surface": "walls", "z_band": ["25%", "75%"], "facing": ["front", "right"] },
+         "keep_smooth": { "holes": true, "overhangs_deg": 45.0 }
+       }
+     ]
+   }
+   JSON
    ```
-   - `verge check` auto-infers the printer and material from slicer headers / `SLIC3R_*` env vars and exits `0` on pass, `1` on physical errors.
-   - **With existing OrcaSlicer CLI (2-command workflow):**
-     ```sh
-     orca-slicer --slice 0 --export-3mf plate.gcode.3mf project.3mf
-     verge postprocess --texture oak --surface walls --z-band 25%..75% --auto-fan plate.gcode.3mf -o textured.gcode.3mf
-     ```
-     *(On headless Linux wrap with `xvfb-run -a`; on macOS binary is `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`.)*
+   - Also accepts `--spec plan.json`; `--json` returns a `spec_report` audit (`ok`, per-operation `matched_paths`, `textured_area_mm2`, `actual_z_range`, `facing_breakdown`, `masked_out`, `empty_error`). See [references/python-api.md](references/python-api.md) for the full `mods`/`where`/`keep_smooth` schema.
+   - `verge check` auto-infers printer/material and exits `0` on pass, `1` on physical errors. Machine profiles: `verge machine list`, `verge machine dump cc2-cosmos --material petg > my_machine.json`.
+   - **With OrcaSlicer CLI:** `orca-slicer --slice 0 --export-3mf plate.gcode.3mf project.3mf` *(wrap headless Linux with `xvfb-run -a`; macOS: `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`)*.
 
-2. **Apply OrcaSlicer painted textures/fixes, unpainted `--texture`, surgical `verge patch`, or slicer passes (`verge postprocess`)** — all support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
+2. **Paint-to-Texture/Fix, unpainted `--texture`, surgical `verge patch`, or single-flag passes** — all support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default (`--no-verify` to opt out), and preserve start/end G-code verbatim:
    ```sh
-   # Paint-to-Texture & Paint-to-Fix (OrcaSlicer virtual filaments like "Verge: Oak" or "; VERGE:TEXTURE=oak"):
+   # Paint-to-Texture/Fix (1-drag verge_brushes.orca_filament into OrcaSlicer, paint with N):
    verge postprocess --apply-painted --auto-fan plate.gcode.3mf -o textured.gcode.3mf
-
-   # Unpainted texture targeting (check `verge check --json` geometry first; --z-band accepts mm or %):
-   verge postprocess --texture knurl --surface walls --z-band 25%..75% plate.gcode.3mf -o knurled.gcode.3mf
+   # Quick unpainted texture or surgical repair (--at/--radius, --z-band, --box, --feature):
    verge postprocess --texture oak --surface top plate.gcode.3mf -o oak_top.gcode.3mf
-
-   # Localized repair by 3D point (--at/--radius), --z-band, --box, or --feature:
    verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
-   verge patch part.gcode.3mf --z-band 4.0..8.0 --fix weak-layer --temp-delta 5 -o fixed.gcode.3mf
-
-   # Whole-file post-processing passes:
-   verge postprocess --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop \
-     --auto-fan --pause-at-z 12.4 --pause-message "Insert M3 nut" plate.gcode.3mf -o out.gcode.3mf
+   # Whole-file passes: --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop --auto-fan --pause-at-z 12.4
    ```
    - `--fix` presets: `overhang`, `stringing`, `seam`, `bridge`, `ringing`, `weak-layer`, `under-extrusion`, `over-extrusion` (combinable with `--speed-scale`, `--fan`, `--fan-lead`, `--flow-scale`, `--wipe`, `--scarf`, `--z-hop`, `--accel`, `--temp-delta`).
 
-3. **Modify part of a real sliced print (hybrid slicing — prefer this over coding a whole part from scratch)** — load the slicer file in Python (or `vg.Program.apply_painted("part.gcode.3mf")`), script only the custom region, splice or patch it, verify, and save:
+3. **Modify part of a real sliced print (hybrid slicing — prefer over coding from scratch)** — load the slicer file in Python, run `base.apply_spec(spec_dict)` / `base.apply_texture(...)` / `vg.Program.apply_painted(...)`, or script and splice only the custom region:
    ```python
    import verge as vg
 
    base = vg.Program.load("part.gcode.3mf")
-   cx, cy = base.center_xy
-   recipe = base.machine.default_recipe(scarf_seam_length=4.0, print_speed=45.0)
-   # Build only the custom Z band around (cx, cy), then splice (or use base.patch_at / base.patch_z):
-   hybrid = base.splice_z(z_min, z_max, custom_paths)
-   compiled = hybrid.compile()
-   report = hybrid.verify(compiled)
+   prog, spec_report = base.apply_spec(spec_dict)   # or base.apply_texture("knurl", surface="walls", z_band=(1.4, 3.6))
+   # Or build a custom Z band around base.center_xy and splice: hybrid = base.splice_z(z_min, z_max, custom_paths)
+   compiled = prog.compile()
+   report = prog.verify(compiled)
    ```
    Read [references/python-api.md](references/python-api.md) before writing Python scripts.
 
