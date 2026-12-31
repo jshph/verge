@@ -78,17 +78,15 @@ Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `-
 
 ---
 
-## 3. Closed-Loop AI / Coding Agent Printing
+## 3. Using with Coding Agents
 
-Raw LLM-generated G-code is one hallucinated coordinate away from gouging a build plate. `verge` ships a compact [Agent Skill](skills/verge/SKILL.md) (plus a lazy-loaded [API & error-fix reference](skills/verge/references/python-api.md)) so coding agents (bb, Claude Code, Codex, Cursor, Antigravity) author, splice, or patch toolpaths in a deterministic `compile → verify → self-repair → preview` loop:
-
-```bash
-cp -r skills/verge ~/.bb/skills/verge
-```
+Clone the repo and open it in your coding agent—the built-in [Agent Skill](skills/verge/SKILL.md) (with [API & error reference](skills/verge/references/python-api.md)) lives in `skills/verge/` so agents pick up the CLI, Python API, and physical verifier automatically.
 
 ---
 
 ## Install & Docs
+
+Download a prebuilt single binary from [GitHub Releases](https://github.com/jshph/verge/releases), or build from source:
 
 ```bash
 # CLI single binary (pure Rust, zero external runtime dependencies—including .gcode.3mf)
@@ -97,8 +95,6 @@ cargo install --path .
 # Python extension (PyO3 abi3-py310 wheel; PyPI package name: verge-3d, import: verge)
 cd crates/verge-py && maturin develop --release
 ```
-
-Prebuilt Linux/macOS/Windows binaries and `abi3` wheels are automated via [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tags.
 
 - [`docs/machine-abstractions.md`](docs/machine-abstractions.md) — Declarative machine limits, IR boundaries, and the static `MacroEvent` audit contract.
 - [`docs/innovation-precedents.md`](docs/innovation-precedents.md) — Mathematical derivations for scarf seams, PCHIP SAFC, Nophead polyholes, sloped/spiral Z-hop, and fan look-ahead.
