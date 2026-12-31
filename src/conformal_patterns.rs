@@ -320,31 +320,56 @@ fn global_structure_tensor(
     (jxx, jxy, jyy)
 }
 
-/// Dominant gradient angle (radians): principal eigenvector of `J = sum(grad * grad^T)`.
+/// Dominant gradient angle (radians) and global anisotropy `[0, 1]` from the
+/// structure tensor `J = sum(grad * grad^T)`.
 ///
-/// This direction is **perpendicular to the dominant ridge axis**, so scanlines oriented
-/// along this angle step across adjacent lines with `dz_perp ≈ 0`.
-fn dominant_gradient_angle(grid: &PatternGrid<'_>) -> f64 {
+/// The returned angle is **perpendicular to the dominant ridge axis**.
+pub(crate) fn dominant_gradient_angle_and_anisotropy(grid: &PatternGrid<'_>) -> (f64, f64) {
     let (gx, gy, has_grad) = compute_smoothed_gradients(grid);
     let (jxx, jxy, jyy) = global_structure_tensor(grid, &gx, &gy, &has_grad);
-    if jxx + jyy <= 1e-8 {
-        return 0.0;
+    let tr = jxx + jyy;
+    if tr <= 1e-8 {
+        return (0.0, 0.0);
     }
-    0.5 * (2.0 * jxy).atan2(jxx - jyy)
+    let diff = jxx - jyy;
+    let disc = (diff * diff + 4.0 * jxy * jxy).sqrt();
+    let l1 = 0.5 * (tr + disc);
+    let l2 = (0.5 * (tr - disc)).max(0.0);
+    let aniso = ((l1 - l2) / (l1 + l2)).clamp(0.0, 1.0);
+    (0.5 * (2.0 * jxy).atan2(diff), aniso)
+}
+
+/// Preferred serpentine scanline angle (radians) for a surface:
+/// - High-anisotropy 1D waves/ramps (`aniso >= 0.75`): scan along the gradient so every bead
+///   climbs and descends the wave continuously (`dZ != 0`) with `dz_perp ≈ 0`.
+/// - 2D domes, hills, and smooth 2D waves (`aniso < 0.75`): scan perpendicular to the dominant
+///   gradient (`theta + 90°`) so every bead still curves across the 2D relief (`dZ != 0`) while
+///   row-to-row steps climb uphill along the steeper axis (preventing diagonal tip self-trapping).
+pub(crate) fn preferred_serpentine_angle(grid: &PatternGrid<'_>) -> f64 {
+    let (theta_grad, aniso) = dominant_gradient_angle_and_anisotropy(grid);
+    if aniso >= 0.75 {
+        theta_grad
+    } else {
+        theta_grad + std::f64::consts::FRAC_PI_2
+    }
 }
 
 // ============================================================================
 // Pattern 1: Continuous 3D Serpentine Ribbons
 // ============================================================================
 
-/// Generate continuous 3D serpentine ribbons clipped to `grid.interior_mask`.
+/// Generate crest-aware, uphill-ordered continuous 3D serpentine ribbons clipped to
+/// `grid.interior_mask`.
 ///
 /// - When `angle_rad` is `None`, scans perpendicular to the dominant ridge axis (along the
 ///   principal gradient direction of the structure tensor) so adjacent lines sit at nearly
 ///   identical Z (`Δz_⊥ ≈ 0`), eliminating tip collisions and Z-band chopping on 1D waves/ramps.
-/// - Consecutive adjacent scanlines are stitched into long continuous serpentine polylines
-///   whenever the turnaround link is `<= 2.2 * line_spacing`, stays inside `grid.interior_mask`,
-///   and has a safe Z step (`|z1 - z0| <= 0.55 * h_skin` or uphill `z1 >= z0`).
+/// - Rows are grouped into maximal monotonically uphill chains (scanning from the lowest
+///   unclaimed row either forward or backward while every overlapping sample stays within
+///   `0.35 * h_skin` of the chain's running Z maximum). On a dome, this produces ~2 continuous
+///   uphill 3D serpentine ribbons meeting at the crest instead of a self-trapping downhill ribbon.
+/// - Any row that cannot be stitched uphill is emitted as its own continuous straight-across 3D
+///   stroke so the scheduler orders it valley-to-peak.
 pub fn generate_serpentine_ribbons(
     grid: &PatternGrid<'_>,
     line_spacing: f64,
@@ -360,7 +385,14 @@ pub fn generate_serpentine_ribbons(
         return Vec::new();
     }
 
-    let angle = angle_rad.unwrap_or_else(|| dominant_gradient_angle(grid));
+    let (theta_grad, aniso) = dominant_gradient_angle_and_anisotropy(grid);
+    let angle = angle_rad.unwrap_or_else(|| {
+        if aniso >= 0.75 {
+            theta_grad
+        } else {
+            theta_grad + std::f64::consts::FRAC_PI_2
+        }
+    });
     let cos_a = angle.cos();
     let sin_a = angle.sin();
 
@@ -391,10 +423,10 @@ pub fn generate_serpentine_ribbons(
     let du = (grid.step * 0.5).min(0.5 * line_spacing).clamp(0.04, 0.20);
     let min_run_len = (0.75 * line_spacing).max(0.5 * grid.step);
     let max_turnaround_len = 2.2 * line_spacing;
-    let safe_down_dz = (0.55 * h_skin.max(0.05)).max(0.03);
+    let uphill_tol = (0.35 * h_skin.max(0.05)).max(0.025);
 
     // Check whether a turnaround link `a -> b` is short, stays inside `interior_mask`,
-    // and has a safe Z step (`|z1 - z0| <= 0.55 * h_skin` or uphill).
+    // and does not step downhill by more than `0.35 * h_skin`.
     let can_stitch = |a: [f64; 2], b: [f64; 2]| -> bool {
         let len = dist2(a, b);
         if len > max_turnaround_len {
@@ -417,20 +449,27 @@ pub fn generate_serpentine_ribbons(
         let (Some(z0), Some(z1)) = (grid.sample_z(a[0], a[1]), grid.sample_z(b[0], b[1])) else {
             return false;
         };
-        let dz = z1 - z0;
-        dz.abs() <= safe_down_dz || dz >= 0.0
+        z1 - z0 >= -uphill_tol
     };
 
     // Extract scanline rows evenly centered in [v_min, v_max] so neither edge
     // is left with an uncovered > 1.0 * line_spacing gap.
-    let mut rows: Vec<Vec<[[f64; 2]; 2]>> = Vec::new();
     let v_span = (v_max - v_min).max(0.0);
     let n_rows = (v_span / line_spacing).round().max(1.0) as usize;
     let v_step = v_span / n_rows as f64;
 
+    // Uniform `u` profile grid for crest-aware uphill chain detection.
+    let du_bin = grid.step.max(0.25);
+    let n_bins = (((u_max - u_min) / du_bin).ceil() as usize).max(1) + 1;
+
+    let mut rows: Vec<Vec<[[f64; 2]; 2]>> = Vec::with_capacity(n_rows);
+    let mut row_profiles: Vec<Vec<f64>> = Vec::with_capacity(n_rows);
+    let mut row_mean_z: Vec<f64> = Vec::with_capacity(n_rows);
+
     for row_idx in 0..n_rows {
         let v = v_min + (row_idx as f64 + 0.5) * v_step;
         let mut row_segs: Vec<[[f64; 2]; 2]> = Vec::new();
+        let mut row_u_runs: Vec<(f64, f64)> = Vec::new();
         let mut run_start: Option<f64> = None;
         let mut last_in = u_min;
 
@@ -448,6 +487,7 @@ pub fn generate_serpentine_ribbons(
                     let p0 = [us * cos_a - v * sin_a, us * sin_a + v * cos_a];
                     let p1 = [last_in * cos_a - v * sin_a, last_in * sin_a + v * cos_a];
                     row_segs.push([p0, p1]);
+                    row_u_runs.push((us, last_in));
                 }
             }
             u += du;
@@ -457,78 +497,211 @@ pub fn generate_serpentine_ribbons(
                 let p0 = [us * cos_a - v * sin_a, us * sin_a + v * cos_a];
                 let p1 = [last_in * cos_a - v * sin_a, last_in * sin_a + v * cos_a];
                 row_segs.push([p0, p1]);
+                row_u_runs.push((us, last_in));
             }
         }
+
+        // Sample Z profile along active runs of this row.
+        let mut profile = vec![f64::NAN; n_bins];
+        let mut z_sum = 0.0_f64;
+        let mut z_cnt = 0usize;
+        for &(us, ue) in &row_u_runs {
+            let b0 = ((us - u_min) / du_bin).floor().max(0.0) as usize;
+            let b1 = (((ue - u_min) / du_bin).ceil() as usize).min(n_bins - 1);
+            for b in b0..=b1 {
+                let ub = (u_min + b as f64 * du_bin).clamp(us, ue);
+                let x = ub * cos_a - v * sin_a;
+                let y = ub * sin_a + v * cos_a;
+                if let Some(zv) = grid.sample_z(x, y) {
+                    profile[b] = if profile[b].is_finite() {
+                        profile[b].max(zv)
+                    } else {
+                        zv
+                    };
+                    z_sum += zv;
+                    z_cnt += 1;
+                }
+            }
+        }
+        row_mean_z.push(if z_cnt > 0 {
+            z_sum / z_cnt as f64
+        } else {
+            f64::INFINITY
+        });
+        row_profiles.push(profile);
         rows.push(row_segs);
     }
 
-    // Hole-aware serpentine stitching: greedily match each active ribbon from row `r-1`
-    // to the nearest valid segment endpoint on row `r`.
-    let mut finished: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut active: Vec<Vec<[f64; 2]>> = Vec::new();
-
-    for (row_idx, row_segs) in rows.into_iter().enumerate() {
-        let mut seg_used = vec![false; row_segs.len()];
-        let mut next_active: Vec<Vec<[f64; 2]>> = Vec::new();
-
-        for mut ribbon in active {
-            let prev_end = *ribbon.last().unwrap();
-            let mut best: Option<(usize, bool, f64)> = None; // (seg_idx, reversed, dist)
-
-            for (si, seg) in row_segs.iter().enumerate() {
-                if seg_used[si] {
+    // Build maximal monotonically uphill chains starting from the lowest unclaimed row.
+    // On a dome, this produces continuous uphill flank ribbons meeting near the crest; on a
+    // 1D wave/ramp, 1 continuous uphill chain. For 2D reliefs (`aniso < 0.75`), also enforce
+    // lateral nozzle-tip clearance (`~1.0 mm` along `u`) so a steep crest row never poisons
+    // an entire uphill flank ribbon into self-trapping.
+    let lat_bins = if aniso < 0.75 {
+        (1.0 / du_bin).ceil() as usize
+    } else {
+        0usize
+    };
+    let try_extend = |start_r: usize, step: isize, claimed: &[bool]| -> Vec<usize> {
+        let mut chain = vec![start_r];
+        let mut chain_max_z = row_profiles[start_r].clone();
+        let mut cur = start_r as isize;
+        loop {
+            let nxt_i = cur + step;
+            if nxt_i < 0 || nxt_i >= n_rows as isize {
+                break;
+            }
+            let nxt = nxt_i as usize;
+            if claimed[nxt] {
+                break;
+            }
+            let nxt_prof = &row_profiles[nxt];
+            let mut has_overlap = false;
+            let mut uphill_ok = true;
+            'bin_check: for b in 0..n_bins {
+                let z_nxt = nxt_prof[b];
+                if !z_nxt.is_finite() {
                     continue;
                 }
-                let d0 = dist2(prev_end, seg[0]);
-                if d0 <= max_turnaround_len && can_stitch(prev_end, seg[0]) {
-                    if best.is_none_or(|(_, _, bd)| d0 < bd) {
-                        best = Some((si, false, d0));
+                if chain_max_z[b].is_finite() {
+                    has_overlap = true;
+                }
+                let lo = b.saturating_sub(lat_bins);
+                let hi = (b + lat_bins).min(n_bins - 1);
+                for bp in lo..=hi {
+                    let z_prev = chain_max_z[bp];
+                    if z_prev.is_finite() && z_prev > z_nxt + uphill_tol {
+                        uphill_ok = false;
+                        break 'bin_check;
                     }
                 }
-                let d1 = dist2(prev_end, seg[1]);
-                if d1 <= max_turnaround_len && can_stitch(prev_end, seg[1]) {
-                    if best.is_none_or(|(_, _, bd)| d1 < bd) {
-                        best = Some((si, true, d1));
-                    }
+            }
+            if !has_overlap || !uphill_ok {
+                break;
+            }
+            for b in 0..n_bins {
+                let z_nxt = nxt_prof[b];
+                if z_nxt.is_finite() {
+                    chain_max_z[b] = if chain_max_z[b].is_finite() {
+                        chain_max_z[b].max(z_nxt)
+                    } else {
+                        z_nxt
+                    };
                 }
             }
+            chain.push(nxt);
+            cur = nxt_i;
+        }
+        chain
+    };
 
-            if let Some((si, reversed, _)) = best {
-                seg_used[si] = true;
-                let (enter, exit) = if reversed {
-                    (row_segs[si][1], row_segs[si][0])
-                } else {
-                    (row_segs[si][0], row_segs[si][1])
-                };
-                if dist2(prev_end, enter) > 1e-6 {
-                    ribbon.push(enter);
-                }
-                if dist2(*ribbon.last().unwrap(), exit) > 1e-6 {
-                    ribbon.push(exit);
-                }
-                next_active.push(ribbon);
-            } else if ribbon.len() >= 2 {
-                finished.push(ribbon);
+    let mut claimed: Vec<bool> = rows.iter().map(|r| r.is_empty()).collect();
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+
+    loop {
+        // Pick the unclaimed row with minimum mean Z; tie-break by outer-edge proximity so
+        // flat/1D-wave surfaces start cleanly at row 0 and domes start at both outer flanks.
+        let mut best_r: Option<usize> = None;
+        let mut best_z = f64::INFINITY;
+        let mut best_edge = usize::MAX;
+        for r in 0..n_rows {
+            if claimed[r] {
+                continue;
+            }
+            let mz = row_mean_z[r];
+            let edge_d = r.min(n_rows - 1 - r);
+            if mz < best_z - 1e-4
+                || ((mz - best_z).abs() <= 1e-4
+                    && (edge_d < best_edge || (edge_d == best_edge && best_r.is_none_or(|br| r < br))))
+            {
+                best_z = mz;
+                best_edge = edge_d;
+                best_r = Some(r);
             }
         }
+        let Some(r_start) = best_r else {
+            break;
+        };
 
-        // Start new active ribbons for any unconsumed segments on this row.
-        for (si, seg) in row_segs.into_iter().enumerate() {
-            if !seg_used[si] {
-                if row_idx % 2 == 1 {
-                    next_active.push(vec![seg[1], seg[0]]);
-                } else {
-                    next_active.push(vec![seg[0], seg[1]]);
-                }
-            }
+        let fwd = try_extend(r_start, 1, &claimed);
+        let bwd = try_extend(r_start, -1, &claimed);
+        let chosen = if bwd.len() > fwd.len() { bwd } else { fwd };
+        for &r in &chosen {
+            claimed[r] = true;
         }
-
-        active = next_active;
+        chains.push(chosen);
     }
 
-    for ribbon in active {
-        if ribbon.len() >= 2 {
-            finished.push(ribbon);
+    // Hole-aware serpentine stitching within each uphill chain.
+    let mut finished: Vec<Vec<[f64; 2]>> = Vec::new();
+
+    for chain in chains {
+        let mut active: Vec<Vec<[f64; 2]>> = Vec::new();
+
+        for (step_idx, row_idx) in chain.into_iter().enumerate() {
+            let row_segs = &rows[row_idx];
+            let mut seg_used = vec![false; row_segs.len()];
+            let mut next_active: Vec<Vec<[f64; 2]>> = Vec::new();
+
+            for mut ribbon in active {
+                let prev_end = *ribbon.last().unwrap();
+                let mut best: Option<(usize, bool, f64)> = None; // (seg_idx, reversed, dist)
+
+                for (si, seg) in row_segs.iter().enumerate() {
+                    if seg_used[si] {
+                        continue;
+                    }
+                    let d0 = dist2(prev_end, seg[0]);
+                    if d0 <= max_turnaround_len && can_stitch(prev_end, seg[0]) {
+                        if best.is_none_or(|(_, _, bd)| d0 < bd) {
+                            best = Some((si, false, d0));
+                        }
+                    }
+                    let d1 = dist2(prev_end, seg[1]);
+                    if d1 <= max_turnaround_len && can_stitch(prev_end, seg[1]) {
+                        if best.is_none_or(|(_, _, bd)| d1 < bd) {
+                            best = Some((si, true, d1));
+                        }
+                    }
+                }
+
+                if let Some((si, reversed, _)) = best {
+                    seg_used[si] = true;
+                    let (enter, exit) = if reversed {
+                        (row_segs[si][1], row_segs[si][0])
+                    } else {
+                        (row_segs[si][0], row_segs[si][1])
+                    };
+                    if dist2(prev_end, enter) > 1e-6 {
+                        ribbon.push(enter);
+                    }
+                    if dist2(*ribbon.last().unwrap(), exit) > 1e-6 {
+                        ribbon.push(exit);
+                    }
+                    next_active.push(ribbon);
+                } else if ribbon.len() >= 2 {
+                    finished.push(ribbon);
+                }
+            }
+
+            // Start new active ribbons for any unconsumed segments on this row.
+            for (si, seg) in row_segs.iter().enumerate() {
+                if !seg_used[si] {
+                    if step_idx % 2 == 1 {
+                        next_active.push(vec![seg[1], seg[0]]);
+                    } else {
+                        next_active.push(vec![seg[0], seg[1]]);
+                    }
+                }
+            }
+
+            active = next_active;
+        }
+
+        for ribbon in active {
+            if ribbon.len() >= 2 {
+                finished.push(ribbon);
+            }
         }
     }
 
@@ -1644,12 +1817,12 @@ pub fn choose_auto_pattern(grid: &PatternGrid<'_>) -> AutoPatternChoice {
     };
     let radial_score = radial_about(peak_xy).max(radial_about(centroid_xy));
 
-    // Radial domes (including elliptical domes with high anisotropy) -> Topo.
+    // Radial domes (including elliptical domes with high anisotropy) -> true 3D uphill Serpentine.
     if radial_score >= 0.55 {
-        return AutoPatternChoice::Topo;
+        return AutoPatternChoice::Serpentine;
     }
 
-    // Directional ridges / Bark / curved wood grain.
+    // Directional ridges / Bark / curved wood grain -> Flow.
     if global_anisotropy >= 0.32 {
         return AutoPatternChoice::Flow;
     }
@@ -1660,8 +1833,9 @@ pub fn choose_auto_pattern(grid: &PatternGrid<'_>) -> AutoPatternChoice {
         return AutoPatternChoice::Flow;
     }
 
-    // Isotropic domes, multi-peak scales, organic hills.
-    AutoPatternChoice::Topo
+    // Isotropic domes, multi-peak scales, organic hills -> true 3D uphill Serpentine
+    // (explicit `--conformal-pattern contour` remains available for planar iso-Z Topo rings).
+    AutoPatternChoice::Serpentine
 }
 
 // ============================================================================
@@ -1979,7 +2153,7 @@ mod tests {
         };
         assert_eq!(choose_auto_pattern(&g_flat), AutoPatternChoice::Serpentine);
 
-        // 3. Dome -> Topo
+        // 3. Dome -> Serpentine (true 3D non-planar uphill serpentine)
         let (z_dome, m_dome) = make_grid(
             nx,
             ny,
@@ -2003,7 +2177,7 @@ mod tests {
             z_printable: &z_dome,
             interior_mask: &m_dome,
         };
-        assert_eq!(choose_auto_pattern(&g_dome), AutoPatternChoice::Topo);
+        assert_eq!(choose_auto_pattern(&g_dome), AutoPatternChoice::Serpentine);
 
         // 4. Bark / multi-ridge -> Flow
         let (z_bark, m_bark) = make_grid(
@@ -2027,7 +2201,7 @@ mod tests {
         };
         assert_eq!(choose_auto_pattern(&g_bark), AutoPatternChoice::Flow);
 
-        // 5. 2:1 elliptical dome (high radial score AND high anisotropy) -> Topo
+        // 5. 2:1 elliptical dome (high radial score AND high anisotropy) -> Serpentine
         let (z_ellip, m_ellip) = make_grid(
             nx,
             ny,
@@ -2051,7 +2225,7 @@ mod tests {
             z_printable: &z_ellip,
             interior_mask: &m_ellip,
         };
-        assert_eq!(choose_auto_pattern(&g_ellip), AutoPatternChoice::Topo);
+        assert_eq!(choose_auto_pattern(&g_ellip), AutoPatternChoice::Serpentine);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::f64::consts::PI;
 use crate::compiler::stadium_area_mm2;
 use crate::conformal_patterns::{
     AutoPatternChoice, PatternGrid, choose_auto_pattern, generate_serpentine_ribbons,
-    generate_topo_contours, generate_uphill_streamlines,
+    generate_topo_contours, generate_uphill_streamlines, preferred_serpentine_angle,
 };
 use crate::geometry::{compute_wipe_points, point_in_polygon, polygon_signed_area};
 use crate::ir::{
@@ -3579,10 +3579,22 @@ fn schedule_conformal_layer(
         let mut newly_added: Vec<SchedStroke> = Vec::new();
         if split_guard < 512 {
             split_guard += 1;
+            // Only split strokes at the lowest layer_index among strokes crossing `z_cut`,
+            // so a cycle in the bridge/sub-bridge layer never prematurely Z-slices intact
+            // 3D top-skin ribbons that are simply waiting for the bridge below them to finish.
+            let min_split_layer = active
+                .iter()
+                .flatten()
+                .filter(|st| st.z_min < z_cut - 1e-4 && st.z_max > z_cut + 1e-4)
+                .map(|st| st.ep.provenance.layer_index.unwrap_or(0))
+                .min();
             for slot in &mut active {
-                let needs_split = slot
-                    .as_ref()
-                    .is_some_and(|st| st.z_min < z_cut - 1e-4 && st.z_max > z_cut + 1e-4);
+                let needs_split = slot.as_ref().is_some_and(|st| {
+                    st.z_min < z_cut - 1e-4
+                        && st.z_max > z_cut + 1e-4
+                        && min_split_layer
+                            .is_none_or(|ml| st.ep.provenance.layer_index.unwrap_or(0) <= ml)
+                });
                 if needs_split {
                     let st = slot.take().unwrap();
                     remaining_count -= 1;
@@ -5092,10 +5104,10 @@ pub fn apply_conformal_top_skin(
             }
 
             // Layer 1: Adaptive Conformal Bridge at `z_bridge(x, y) = z_printable(x, y) - h_skin`.
-            // Choose a Z-coherent bridge fill to avoid Z-band chopping on deep 3D relief:
-            // - Deep 2D relief (domes, scales, multi-peak): constant-Z topographic contours
-            // - Deep directional ridges (bark, wood grain): serpentine ribbons along ridge axis
-            // - Shallow relief: fast continuous 3D serpentine ribbons
+            // Use crest-aware uphill 3D serpentine ribbons (cross-hatched 90° from the top skin)
+            // for smooth domes/waves/Aligned skins and shallow reliefs; keep topo contours for
+            // deep multi-ridge Streamline/Contour reliefs (e.g. deep bark, woven scales) where
+            // steep bidirectional ridges need constant-Z bridge support.
             max_layer_index += 1;
             let bridge_mask: Vec<bool> = (0..valid_mask.len())
                 .map(|i| valid_mask[i] && sdf_2d[i] >= boundary_off + fill_inset + 0.35 * w0)
@@ -5105,14 +5117,21 @@ pub fn apply_conformal_top_skin(
             } else {
                 pgrid
             };
-            let bridge_polylines: Vec<(Vec<[f64; 2]>, bool)> = if region.relief > 0.45 {
-                generate_topo_contours(&bridge_pgrid, w0, options.max_seg_len_mm, h_skin)
-            } else {
-                generate_serpentine_ribbons(&bridge_pgrid, line_spacing, None, h_skin)
+            let bridge_polylines: Vec<(Vec<[f64; 2]>, bool)> =
+                if selected_pattern != ConformalPattern::Aligned && region.relief > 0.45 {
+                    generate_topo_contours(&bridge_pgrid, w0, options.max_seg_len_mm, h_skin)
+                } else {
+                    let bridge_angle = preferred_serpentine_angle(&bridge_pgrid) + 0.5 * PI;
+                    generate_serpentine_ribbons(
+                        &bridge_pgrid,
+                        line_spacing,
+                        Some(bridge_angle),
+                        h_skin,
+                    )
                     .into_iter()
                     .map(|r| (r, false))
                     .collect()
-            };
+                };
             let z_sub_ref = &z_sub_grid;
             let bridge_z_fn = |x: f64, y: f64, z_top: f64| -> (f64, f64) {
                 let zb = z_top - h_skin;
@@ -5354,29 +5373,121 @@ pub fn apply_conformal_top_skin(
             }
         }
 
-        all_shell_cands.extend(top_cands);
-        let scheduled_shell = schedule_conformal_layer(
-            all_shell_cands,
-            &mut dep_grid,
-            &grid,
-            &region.z_printable,
-            fill_inset,
-            tip_r_eff,
-            &machine,
-            w0,
-            h_min,
-            h_max,
-            default_lh,
-            min_v,
-            &kept_interleave_zs,
-        );
-        let added_shell = splice_ordered_paths(
-            &mut retained,
-            scheduled_shell,
-            max_layer_index,
-            &mut min_conformal_ins_idx,
-        );
-        report.conformal_paths_added += added_shell;
+        // Compute maximum smoothed local surface slope (central difference over 2*step) to
+        // decide whether bridge and top-skin can be scheduled sequentially (smooth domes/waves
+        // where `bridge` at `z_top - h_skin` clears `top_skin`'s nozzle tip) or must be
+        // scheduled together in one unified valley-to-peak pass (steep cliffs / deep bark).
+        let mut max_local_slope = 0.0_f64;
+        if grid.nx >= 3 && grid.ny >= 3 && grid.step > 0.0 {
+            let two_step = 2.0 * grid.step;
+            for iy in 1..(grid.ny - 1) {
+                for ix in 1..(grid.nx - 1) {
+                    let idx = iy * grid.nx + ix;
+                    if !interior_mask[idx] || !region.z_printable[idx].is_finite() {
+                        continue;
+                    }
+                    let gx = if interior_mask[idx - 1]
+                        && interior_mask[idx + 1]
+                        && region.z_printable[idx - 1].is_finite()
+                        && region.z_printable[idx + 1].is_finite()
+                    {
+                        (region.z_printable[idx + 1] - region.z_printable[idx - 1]) / two_step
+                    } else {
+                        0.0
+                    };
+                    let gy = if interior_mask[idx - grid.nx]
+                        && interior_mask[idx + grid.nx]
+                        && region.z_printable[idx - grid.nx].is_finite()
+                        && region.z_printable[idx + grid.nx].is_finite()
+                    {
+                        (region.z_printable[idx + grid.nx] - region.z_printable[idx - grid.nx])
+                            / two_step
+                    } else {
+                        0.0
+                    };
+                    max_local_slope = max_local_slope.max(gx.hypot(gy));
+                }
+            }
+        }
+        // Safe sequential threshold: within physical tip+bead reach (`tip_radius + 0.35 mm`),
+        // `bridge` at `z_top - h_skin` stays below `top_skin`'s tip clearance ceiling.
+        let phys_tip_r = machine.printhead.tip_radius.max(d * 1.1) + 0.35;
+        let safe_seq_slope = ((1.5 * h_skin - 0.02) / phys_tip_r).max(0.0);
+        let schedule_sequentially =
+            selected_pattern == ConformalPattern::Aligned && max_local_slope <= safe_seq_slope;
+
+        if schedule_sequentially {
+            if !all_shell_cands.is_empty() {
+                let scheduled_bridge = schedule_conformal_layer(
+                    all_shell_cands,
+                    &mut dep_grid,
+                    &grid,
+                    &region.z_printable,
+                    fill_inset,
+                    tip_r_eff,
+                    &machine,
+                    w0,
+                    h_min,
+                    h_max,
+                    default_lh,
+                    min_v,
+                    &kept_interleave_zs,
+                );
+                let added_bridge = splice_ordered_paths(
+                    &mut retained,
+                    scheduled_bridge,
+                    max_layer_index,
+                    &mut min_conformal_ins_idx,
+                );
+                report.conformal_paths_added += added_bridge;
+            }
+            let scheduled_top = schedule_conformal_layer(
+                top_cands,
+                &mut dep_grid,
+                &grid,
+                &region.z_printable,
+                fill_inset,
+                tip_r_eff,
+                &machine,
+                w0,
+                h_min,
+                h_max,
+                default_lh,
+                min_v,
+                &kept_interleave_zs,
+            );
+            let added_top = splice_ordered_paths(
+                &mut retained,
+                scheduled_top,
+                max_layer_index,
+                &mut min_conformal_ins_idx,
+            );
+            report.conformal_paths_added += added_top;
+        } else {
+            all_shell_cands.extend(top_cands);
+            let scheduled_shell = schedule_conformal_layer(
+                all_shell_cands,
+                &mut dep_grid,
+                &grid,
+                &region.z_printable,
+                fill_inset,
+                tip_r_eff,
+                &machine,
+                w0,
+                h_min,
+                h_max,
+                default_lh,
+                min_v,
+                &kept_interleave_zs,
+            );
+            let added_shell = splice_ordered_paths(
+                &mut retained,
+                scheduled_shell,
+                max_layer_index,
+                &mut min_conformal_ins_idx,
+            );
+            report.conformal_paths_added += added_shell;
+        }
 
         program.nodes = retained;
     }

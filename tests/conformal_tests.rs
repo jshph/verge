@@ -922,14 +922,15 @@ fn test_auto_selects_contour_for_radial_dome_with_perimeters() {
         4.0 + 1.2 * (0.5 * (1.0 + (PI * r).cos()))
     };
     let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 48, 48, 0.0, z_dome);
-    let mut program = build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 5.2, 0.20, 0.0);
+    let mut program =
+        build_planar_block_program(machine.clone(), -12.0, 12.0, -12.0, 12.0, 5.2, 0.20, 0.0);
 
     let report = apply_conformal_top_skin(&mut program, &mesh, &ConformalOptions::default())
         .expect("Radial dome conformal top should succeed");
 
     assert_eq!(
-        report.pattern_selected, "contour",
-        "Expected Auto to select 'contour' for radial dome, got '{}'",
+        report.pattern_selected, "aligned",
+        "Expected Auto to select 'aligned' (true 3D uphill serpentine) for radial dome, got '{}'",
         report.pattern_selected
     );
     assert!(
@@ -938,12 +939,51 @@ fn test_auto_selects_contour_for_radial_dome_with_perimeters() {
     );
     assert!(report.conformal_paths_added > 0);
 
+    // Verify top-skin paths genuinely vary in Z along single continuous beads (dZ != 0).
+    let mut max_bead_dz = 0.0_f64;
+    for node in &program.nodes {
+        if let IRNode::Extrude(ep) = node {
+            if ep.provenance.feature_id == "conformal_top_skin" && ep.points.len() >= 2 {
+                let mut z_lo = f64::INFINITY;
+                let mut z_hi = f64::NEG_INFINITY;
+                for &p in &ep.points {
+                    z_lo = z_lo.min(p[2]);
+                    z_hi = z_hi.max(p[2]);
+                }
+                max_bead_dz = max_bead_dz.max(z_hi - z_lo);
+            }
+        }
+    }
+    assert!(
+        max_bead_dz > 0.35,
+        "Expected true 3D non-planar top-skin beads with dZ > 0.35 mm, got max dZ = {:.3} mm",
+        max_bead_dz
+    );
+
     let compiled = compile_program(&program, &CompileOptions::default());
     let ver = verify_program(&program, Some(&compiled), None);
     assert!(
         ver.ok && ver.errors.is_empty(),
-        "Radial dome Contour conformal top failed verification:\n{}",
+        "Radial dome Auto Serpentine conformal top failed verification:\n{}",
         ver.summary()
+    );
+
+    // Also verify explicit ConformalPattern::Contour ("contour") passes with 0 errors.
+    let mut prog_contour =
+        build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 5.2, 0.20, 0.0);
+    let mut opts_contour = ConformalOptions::default();
+    opts_contour.pattern = ConformalPattern::Contour;
+    let rep_contour = apply_conformal_top_skin(&mut prog_contour, &mesh, &opts_contour)
+        .expect("Radial dome explicit Contour conformal top should succeed");
+    assert_eq!(rep_contour.pattern_selected, "contour");
+    assert!(rep_contour.conformal_paths_added > 0);
+
+    let compiled_contour = compile_program(&prog_contour, &CompileOptions::default());
+    let ver_contour = verify_program(&prog_contour, Some(&compiled_contour), None);
+    assert!(
+        ver_contour.ok && ver_contour.errors.is_empty(),
+        "Radial dome explicit Contour conformal top failed verification:\n{}",
+        ver_contour.summary()
     );
 }
 
