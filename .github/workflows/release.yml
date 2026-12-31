@@ -207,6 +207,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download CLI archives
         uses: actions/download-artifact@v4
         with:
@@ -214,10 +216,15 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Stage OrcaSlicer plugin & brush presets
+        run: |
+          cp integrations/orcaslicer/verge_orca_plugin.py release-assets/
+          cp integrations/orcaslicer/presets/verge_brushes.orca_filament release-assets/
+
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum verge-*.tar.gz verge-*.zip > SHA256SUMS.txt
+          sha256sum verge-*.tar.gz verge-*.zip verge_orca_plugin.py verge_brushes.orca_filament > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -228,6 +235,8 @@ jobs:
           files: |
             release-assets/verge-*.tar.gz
             release-assets/verge-*.zip
+            release-assets/verge_orca_plugin.py
+            release-assets/verge_brushes.orca_filament
             release-assets/SHA256SUMS.txt
 
   publish-pypi:
