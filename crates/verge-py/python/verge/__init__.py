@@ -7,6 +7,7 @@ Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
 from __future__ import annotations
 
 import copy
+from importlib import metadata as _metadata
 import json
 import math
 import zipfile
@@ -16,7 +17,13 @@ from typing import Any, Callable, Iterable, Sequence
 
 from . import _native
 
+try:
+    __version__: str = _metadata.version("verge-3d")
+except _metadata.PackageNotFoundError:
+    __version__ = "0.0.0"
+
 __all__ = [
+    "__version__",
     "Machine",
     "Recipe",
     "Contract",
@@ -1630,7 +1637,7 @@ class Program:
 
     def conformal_top(
         self,
-        mesh_path: str | _FsPath,
+        mesh_path: str | _FsPath | bytes | bytearray | memoryview,
         *,
         max_slope_deg: float = 35.0,
         max_relief_mm: float = 4.0,
@@ -1641,9 +1648,9 @@ class Program:
         """Replace planar-terraced top layers over curved/displaced surfaces with conformal toolpaths.
 
         Reads the 3D surface mesh from a ``.3mf`` / ``.gcode.3mf`` archive (extracting
-        ``3D/3dmodel.model`` and any ``3D/Objects/*.model`` entries via stdlib ``zipfile``)
-        or a binary/ASCII ``.stl`` file, then applies Verge's non-planar conformal top-skin
-        engine.
+        ``3D/3dmodel.model`` and any ``3D/Objects/*.model`` entries via stdlib ``zipfile``),
+        a binary/ASCII ``.stl`` file, or raw binary/ASCII STL ``bytes``, then applies
+        Verge's non-planar conformal top-skin engine.
 
         ``pattern`` selects the top-skin fill strategy: ``"auto"``, ``"aligned"``,
         ``"contour"``, ``"streamline"``, or ``"fermat"``.
@@ -1652,10 +1659,6 @@ class Program:
 
         Returns ``(new_program, report_dict)`` without mutating ``self``.
         """
-        p = _FsPath(mesh_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"Mesh file not found: {p}")
-
         options_json = json.dumps(
             {
                 "max_slope_deg": float(max_slope_deg),
@@ -1665,6 +1668,18 @@ class Program:
                 "conformal_perimeters": int(conformal_perimeters),
             }
         )
+        if isinstance(mesh_path, (bytes, bytearray, memoryview)):
+            new_prog_json, report_json = _native.conformal_top_stl_json(
+                self.to_json(),
+                bytes(mesh_path),
+                options_json,
+            )
+            return Program._from_dict(json.loads(new_prog_json)), json.loads(report_json)
+
+        p = _FsPath(mesh_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Mesh file not found: {p}")
+
         suffix = p.suffix.lower()
         if suffix == ".3mf":
             with zipfile.ZipFile(p, "r") as zf:
