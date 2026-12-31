@@ -333,3 +333,152 @@ def test_program_apply_spec() -> None:
     # Unknown field must fail loudly via deny_unknown_fields
     with pytest.raises(ValueError):
         prog.apply_spec({"unknown_field": 123})
+
+
+def _build_curved_dome_triangles(
+    xmin: float, xmax: float, ymin: float, ymax: float, nx: int = 12, ny: int = 12
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]]:
+    cx = 0.5 * (xmin + xmax)
+    cy = 0.5 * (ymin + ymax)
+    hx = 0.5 * (xmax - xmin)
+    hy = 0.5 * (ymax - ymin)
+
+    def z_top(x: float, y: float) -> float:
+        ux = (x - cx) / hx
+        uy = (y - cy) / hy
+        return 1.6 + 1.2 * math.cos(0.5 * math.pi * ux) * math.cos(0.5 * math.pi * uy)
+
+    tris: list[
+        tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]
+    ] = []
+    dx = (xmax - xmin) / nx
+    dy = (ymax - ymin) / ny
+    for iy in range(ny):
+        y0 = ymin + iy * dy
+        y1 = y0 + dy
+        for ix in range(nx):
+            x0 = xmin + ix * dx
+            x1 = x0 + dx
+            z00 = z_top(x0, y0)
+            z10 = z_top(x1, y0)
+            z11 = z_top(x1, y1)
+            z01 = z_top(x0, y1)
+            # Top upward-facing triangles (CCW from +Z)
+            tris.append(((x0, y0, z00), (x1, y0, z10), (x1, y1, z11)))
+            tris.append(((x0, y0, z00), (x1, y1, z11), (x0, y1, z01)))
+            # Bottom downward-facing triangles
+            tris.append(((x0, y0, 0.0), (x1, y1, 0.0), (x1, y0, 0.0)))
+            tris.append(((x0, y0, 0.0), (x0, y1, 0.0), (x1, y1, 0.0)))
+
+    for ix in range(nx):
+        x0 = xmin + ix * dx
+        x1 = x0 + dx
+        zb0, zb1 = z_top(x0, ymin), z_top(x1, ymin)
+        tris.append(((x0, ymin, 0.0), (x1, ymin, 0.0), (x1, ymin, zb1)))
+        tris.append(((x0, ymin, 0.0), (x1, ymin, zb1), (x0, ymin, zb0)))
+        zt0, zt1 = z_top(x0, ymax), z_top(x1, ymax)
+        tris.append(((x1, ymax, 0.0), (x0, ymax, 0.0), (x0, ymax, zt0)))
+        tris.append(((x1, ymax, 0.0), (x0, ymax, zt0), (x1, ymax, zt1)))
+
+    for iy in range(ny):
+        y0 = ymin + iy * dy
+        y1 = y0 + dy
+        zl0, zl1 = z_top(xmin, y0), z_top(xmin, y1)
+        tris.append(((xmin, y1, 0.0), (xmin, y0, 0.0), (xmin, y0, zl0)))
+        tris.append(((xmin, y1, 0.0), (xmin, y0, zl0), (xmin, y1, zl1)))
+        zr0, zr1 = z_top(xmax, y0), z_top(xmax, y1)
+        tris.append(((xmax, y0, 0.0), (xmax, y1, 0.0), (xmax, y1, zr1)))
+        tris.append(((xmax, y0, 0.0), (xmax, y1, zr1), (xmax, y0, zr0)))
+
+    return tris
+
+
+def _triangles_to_3mf_xml(
+    tris: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]]
+) -> str:
+    verts: list[str] = []
+    faces: list[str] = []
+    idx = 0
+    for a, b, c in tris:
+        for x, y, z in (a, b, c):
+            verts.append(f'<vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}" />')
+        faces.append(f'<triangle v1="{idx}" v2="{idx + 1}" v3="{idx + 2}" />')
+        idx += 3
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+        '  <resources>\n'
+        '    <object id="1" type="model">\n'
+        '      <mesh>\n'
+        '        <vertices>\n          ' + "\n          ".join(verts) + "\n        </vertices>\n"
+        '        <triangles>\n          ' + "\n          ".join(faces) + "\n        </triangles>\n"
+        '      </mesh>\n'
+        '    </object>\n'
+        '  </resources>\n'
+        '  <build><item objectid="1" /></build>\n'
+        '</model>\n'
+    )
+
+
+def _triangles_to_ascii_stl(
+    tris: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]]
+) -> bytes:
+    lines = ["solid dome"]
+    for a, b, c in tris:
+        lines.append("  facet normal 0 0 1")
+        lines.append("    outer loop")
+        for x, y, z in (a, b, c):
+            lines.append(f"      vertex {x:.4f} {y:.4f} {z:.4f}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append("endsolid dome")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def test_program_conformal_top_3mf_and_stl(tmp_path: FsPath) -> None:
+    box = pc.Region.rect(20.0, 20.0, cx=0.0, cy=0.0)
+    nodes = []
+    for layer in range(14):
+        z = (layer + 1) * 0.20
+        recipe = pc.Recipe(
+            line_width=0.42,
+            layer_height=0.20,
+            print_speed=50.0,
+            fan_speed=0.0 if layer == 0 else 100.0,
+            wipe_distance=1.0,
+        )
+        nodes.append(
+            box.to_path(
+                z=z,
+                role="outer_wall",
+                recipe=recipe,
+                feature_id=f"wall_{layer}",
+                layer=layer,
+                closed=True,
+            )
+        )
+
+    prog = pc.Program(nodes, machine=pc.Machine.a1_mini())
+    tris = _build_curved_dome_triangles(-10.0, 10.0, -10.0, 10.0, nx=12, ny=12)
+
+    # 1. Test .3mf archive with 3D/3dmodel.model
+    threemf_path = tmp_path / "dome.3mf"
+    with zipfile.ZipFile(threemf_path, "w") as zf:
+        zf.writestr("3D/3dmodel.model", _triangles_to_3mf_xml(tris))
+
+    new_prog_3mf, report_3mf = prog.conformal_top(threemf_path)
+    assert report_3mf["mesh_triangles"] == len(tris)
+    assert report_3mf["conformal_paths_added"] > 0
+    assert report_3mf["relief_depth_mm"] > 0.5
+    ver_3mf = new_prog_3mf.verify()
+    assert ver_3mf.ok is True, f"3MF conformal verify failed: {ver_3mf.errors}"
+
+    # 2. Test .stl file
+    stl_path = tmp_path / "dome.stl"
+    stl_path.write_bytes(_triangles_to_ascii_stl(tris))
+
+    new_prog_stl, report_stl = prog.conformal_top(stl_path)
+    assert report_stl["mesh_triangles"] == len(tris)
+    assert report_stl["conformal_paths_added"] > 0
+    ver_stl = new_prog_stl.verify()
+    assert ver_stl.ok is True, f"STL conformal verify failed: {ver_stl.errors}"

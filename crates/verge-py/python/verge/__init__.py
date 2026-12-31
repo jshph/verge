@@ -1628,6 +1628,73 @@ class Program:
         out_json, rep_json = _native.apply_spec_program_json(self.to_json(), spec_json)
         return Program._from_dict(json.loads(out_json)), json.loads(rep_json)
 
+    def conformal_top(
+        self,
+        mesh_path: str | _FsPath,
+        *,
+        max_slope_deg: float = 35.0,
+        max_relief_mm: float = 4.0,
+        skin_layers: int = 2,
+    ) -> tuple[Program, dict[str, Any]]:
+        """Replace planar-terraced top layers over curved/displaced surfaces with conformal toolpaths.
+
+        Reads the 3D surface mesh from a ``.3mf`` / ``.gcode.3mf`` archive (extracting
+        ``3D/3dmodel.model`` and any ``3D/Objects/*.model`` entries via stdlib ``zipfile``)
+        or a binary/ASCII ``.stl`` file, then applies Verge's non-planar conformal top-skin
+        engine.
+
+        Returns ``(new_program, report_dict)`` without mutating ``self``.
+        """
+        p = _FsPath(mesh_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Mesh file not found: {p}")
+
+        options_json = json.dumps(
+            {
+                "max_slope_deg": float(max_slope_deg),
+                "max_relief_mm": float(max_relief_mm),
+                "skin_layers": int(skin_layers),
+            }
+        )
+        suffix = p.suffix.lower()
+        if suffix == ".3mf":
+            with zipfile.ZipFile(p, "r") as zf:
+                names = zf.namelist()
+                root_member: str | None = None
+                for n in names:
+                    if n.lstrip("/").lower() == "3d/3dmodel.model":
+                        root_member = n
+                        break
+                if root_member is None:
+                    raise ValueError(
+                        f"No 3D/3dmodel.model entry found in 3MF archive: {p}"
+                    )
+                root_model_xml = zf.read(root_member).decode("utf-8", errors="replace")
+                object_models: dict[str, str] = {}
+                for n in names:
+                    norm = n.lstrip("/")
+                    norm_lower = norm.lower()
+                    if norm_lower.startswith("3d/objects/") and norm_lower.endswith(".model"):
+                        object_models[norm] = zf.read(n).decode("utf-8", errors="replace")
+            new_prog_json, report_json = _native.conformal_top_3mf_json(
+                self.to_json(),
+                root_model_xml,
+                json.dumps(object_models),
+                options_json,
+            )
+        elif suffix == ".stl":
+            stl_bytes = p.read_bytes()
+            new_prog_json, report_json = _native.conformal_top_stl_json(
+                self.to_json(),
+                stl_bytes,
+                options_json,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported mesh format {p.suffix!r} for {p} (expected .3mf, .gcode.3mf, or .stl)"
+            )
+        return Program._from_dict(json.loads(new_prog_json)), json.loads(report_json)
+
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """Axis-aligned 3D bounding box ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""

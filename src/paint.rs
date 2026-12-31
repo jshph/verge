@@ -1521,7 +1521,7 @@ pub fn apply_texture_to_program(
 // ============================================================================
 
 /// Global post-processing mod toggles inside a [`PostProcessSpec`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecMods {
     #[serde(default)]
@@ -1542,6 +1542,10 @@ pub struct SpecMods {
     pub travel_opt: bool,
     #[serde(default)]
     pub apply_painted: bool,
+    #[serde(default)]
+    pub conformal_top: bool,
+    #[serde(default)]
+    pub conformal_max_slope_deg: Option<f64>,
 }
 
 impl SpecMods {
@@ -1556,6 +1560,7 @@ impl SpecMods {
             || self.fan_lookahead
             || self.travel_opt
             || self.apply_painted
+            || self.conformal_top
     }
 }
 

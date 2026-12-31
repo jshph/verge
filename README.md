@@ -69,6 +69,9 @@ verge postprocess --bricklayers --reverse-overhangs --auto-fan
 verge postprocess --texture knurl --surface walls --z-band 25%..75% plate.gcode.3mf -o out.gcode.3mf
 verge postprocess --spec plan.json --json plate.gcode.3mf -o out.gcode.3mf
 
+# Turn OrcaSlicer Texture Displacement or sculpted .gcode.3mf / --mesh model.stl tops into non-planar skins
+verge postprocess --conformal-top plate.gcode.3mf -o smooth_top.gcode.3mf
+
 # Pre-flight safety audit (--json returns geometry + errors) & surgical 3D patch
 verge check plate.gcode.3mf --json
 verge patch plate.gcode.3mf --at 128,128,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf

@@ -2,7 +2,7 @@
 
 use md5::{Digest, Md5};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -39,6 +39,8 @@ struct PostprocessPlateReport {
     lift_stats: LiftStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     spec_report: Option<verge::paint::SpecReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conformal: Option<verge::conformal::ConformalReport>,
     compile_stats: CompileStats,
     verification: Option<VerificationReport>,
 }
@@ -141,6 +143,9 @@ OPTIONS (postprocess):
     --z-band <min..max>     Optional Z range for --texture in mm or % (e.g. 10..40 or 25%..75%)
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
+    --conformal-top         Replace stepped top-surface terraces with a collision-verified non-planar conformal skin
+    --mesh <path>           Optional .3mf, .gcode.3mf, or .stl mesh for --conformal-top (auto-extracted from .gcode.3mf if omitted)
+    --max-slope <deg>       Maximum non-planar slope angle in degrees for --conformal-top (default: 35.0)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
     --pause-message <text>  Message for --pause-at-z (default: \"Insert hardware and resume\")
     --spec <file.json|->    Apply a composable JSON post-process spec (use '-' to read from stdin)
@@ -392,6 +397,58 @@ fn read_input_plates(path: &str) -> Result<(bool, Vec<(String, String)>), String
         let text = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read '{path}': {e}"))?;
         Ok((false, vec![(path.to_string(), text)]))
+    }
+}
+
+fn load_mesh_from_3mf_archive(path: &str) -> Result<verge::conformal::TriangleMesh, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open 3MF archive '{path}': {e}"))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed to read 3MF archive '{path}': {e}"))?;
+
+    let mut root_model_xml: Option<String> = None;
+    let mut object_models: BTreeMap<String, String> = BTreeMap::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read entry #{i} in '{path}': {e}"))?;
+        let norm = entry.name().trim().trim_start_matches('/').replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        let is_root = lower == "3d/3dmodel.model";
+        let is_object = lower.starts_with("3d/objects/") && lower.ends_with(".model");
+        if !is_root && !is_object {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to decompress entry '{norm}' in '{path}': {e}"))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        if is_root {
+            root_model_xml = Some(text);
+        } else {
+            object_models.insert(norm, text);
+        }
+    }
+
+    let root_xml = root_model_xml.ok_or_else(|| {
+        format!("3MF archive '{path}' does not contain a 3D/3dmodel.model entry")
+    })?;
+    verge::conformal::load_mesh_from_3mf_xml(&root_xml, &object_models)
+}
+
+fn load_mesh_from_path(path: &str) -> Result<verge::conformal::TriangleMesh, String> {
+    if is_3mf_archive(path) {
+        load_mesh_from_3mf_archive(path)
+    } else {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed to read mesh file '{path}': {e}"))?;
+        verge::conformal::load_mesh_from_stl_bytes(&bytes)
+            .map_err(|e| format!("Failed to parse STL mesh '{path}': {e}"))
     }
 }
 
@@ -1097,6 +1154,9 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_z_band: Option<String> = None;
     let mut opt_reverse_overhangs = false;
     let mut opt_spiral_zhop = false;
+    let mut opt_conformal_top = false;
+    let mut opt_mesh: Option<String> = None;
+    let mut opt_max_slope: Option<f64> = None;
     let mut pause_at_zs: Vec<f64> = Vec::new();
     let mut pause_message: Option<String> = None;
 
@@ -1172,6 +1232,49 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             }
             "--reverse-overhangs" => opt_reverse_overhangs = true,
             "--spiral-zhop" => opt_spiral_zhop = true,
+            "--conformal-top" => opt_conformal_top = true,
+            "--mesh" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --mesh requires a .3mf, .gcode.3mf, or .stl file path");
+                    return ExitCode::from(2);
+                }
+                opt_mesh = Some(args[i].clone());
+            }
+            arg if arg.starts_with("--mesh=") => {
+                opt_mesh = Some(arg.trim_start_matches("--mesh=").to_string());
+            }
+            "--max-slope" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --max-slope requires a numeric angle in degrees (0..90)");
+                    return ExitCode::from(2);
+                }
+                match parse_f64_flag(&args[i], "--max-slope") {
+                    Ok(deg) if deg > 0.0 && deg < 90.0 => opt_max_slope = Some(deg),
+                    Ok(_) => {
+                        eprintln!("Error: --max-slope must be between 0 and 90 degrees");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--max-slope=") => {
+                match parse_f64_flag(arg.trim_start_matches("--max-slope="), "--max-slope") {
+                    Ok(deg) if deg > 0.0 && deg < 90.0 => opt_max_slope = Some(deg),
+                    Ok(_) => {
+                        eprintln!("Error: --max-slope must be between 0 and 90 degrees");
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--pause-at-z" => {
                 i += 1;
                 if i >= args.len() {
@@ -1315,6 +1418,16 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         opt_fan_lookahead |= sp.mods.fan_lookahead;
         opt_travel |= sp.mods.travel_opt;
         opt_apply_painted |= sp.mods.apply_painted;
+        opt_conformal_top |= sp.mods.conformal_top;
+        if opt_max_slope.is_none() {
+            if let Some(deg) = sp.mods.conformal_max_slope_deg {
+                if !deg.is_finite() || deg <= 0.0 || deg >= 90.0 {
+                    eprintln!("Error: spec.mods.conformal_max_slope_deg must be a finite angle in (0, 90)");
+                    return ExitCode::from(2);
+                }
+                opt_max_slope = Some(deg);
+            }
+        }
     }
 
     let has_transforms = opt_scarf
@@ -1328,6 +1441,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         || opt_spec.is_some()
         || opt_reverse_overhangs
         || opt_spiral_zhop
+        || opt_conformal_top
         || !pause_at_zs.is_empty();
     let should_write = has_transforms || output_path.is_some();
     if output_path.is_none() && has_transforms && verge::bgcode::is_bgcode(&in_path) {
@@ -1347,6 +1461,33 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             eprintln!("Error: {msg}");
             return ExitCode::from(1);
         }
+    };
+
+    let conformal_mesh: Option<verge::conformal::TriangleMesh> = if opt_conformal_top {
+        let mesh_res = if let Some(ref mesh_path) = opt_mesh {
+            load_mesh_from_path(mesh_path)
+        } else if is_3mf {
+            load_mesh_from_3mf_archive(&in_path)
+        } else {
+            eprintln!(
+                "Error: --conformal-top requires a 3D mesh; pass --mesh <file.3mf|file.stl> when post-processing plain G-code."
+            );
+            return ExitCode::from(2);
+        };
+        match mesh_res {
+            Ok(m) => Some(m),
+            Err(msg) => {
+                eprintln!("Error: {msg}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let conformal_opts = verge::conformal::ConformalOptions {
+        max_slope_deg: opt_max_slope.unwrap_or(35.0),
+        ..verge::conformal::ConformalOptions::default()
     };
 
     let compile_opts = CompileOptions {
@@ -1484,6 +1625,30 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             }
         }
 
+        let conformal = if let Some(ref mesh) = conformal_mesh {
+            match verge::conformal::apply_conformal_top_skin(&mut prog, mesh, &conformal_opts) {
+                Ok(rep) => {
+                    if !as_json {
+                        eprintln!(
+                            "[verge] {plate_name}: conformal top skin — {} path(s) added, {} terrace(s) replaced, relief {:.2} mm, angle {:.1}° (anisotropy {:.2})",
+                            rep.conformal_paths_added,
+                            rep.terrace_paths_replaced,
+                            rep.relief_depth_mm,
+                            rep.dominant_angle_deg,
+                            rep.anisotropy,
+                        );
+                    }
+                    Some(rep)
+                }
+                Err(msg) => {
+                    eprintln!("Error applying conformal top skin to '{plate_name}': {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
+
         for &z_mm in &pause_at_zs {
             match insert_pause_at_z(&prog, z_mm, pause_message.clone()) {
                 Ok((updated, _idx)) => prog = updated,
@@ -1525,6 +1690,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             inference_notes: notes,
             lift_stats,
             spec_report,
+            conformal,
             compile_stats: compiled.stats,
             verification,
         });

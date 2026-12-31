@@ -1,14 +1,17 @@
 //! PyO3 native extension module `verge._native` exposing Verge's Rust compiler,
 //! physical verifier, G-code lifter, RL environment, and geometry kernels to Python.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use verge::compiler::{
     CompileOptions, CompileStats, CompiledProgram, compile_program, insert_pause_at_z,
+};
+use verge::conformal::{
+    ConformalOptions, apply_conformal_top_skin, load_mesh_from_3mf_xml, load_mesh_from_stl_bytes,
 };
 use verge::env::{DefectReport, TaskSpec, ToolpathEnv};
 use verge::geometry::{
@@ -341,6 +344,81 @@ fn apply_spec_program_json(program_json: &str, spec_json: &str) -> PyResult<(Str
     Ok((out_json, rep_json))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialConformalOptions {
+    max_slope_deg: Option<f64>,
+    max_relief_mm: Option<f64>,
+    grid_step_mm: Option<f64>,
+    max_seg_len_mm: Option<f64>,
+    skin_layers: Option<usize>,
+    allow_xy_auto_align: Option<bool>,
+}
+
+fn parse_conformal_options(options_json: &str) -> PyResult<ConformalOptions> {
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() {
+        return Ok(ConformalOptions::default());
+    }
+    let partial: PartialConformalOptions = serde_json::from_str(trimmed).map_err(json_err)?;
+    let mut opts = ConformalOptions::default();
+    if let Some(v) = partial.max_slope_deg {
+        opts.max_slope_deg = v;
+    }
+    if let Some(v) = partial.max_relief_mm {
+        opts.max_relief_mm = v;
+    }
+    if let Some(v) = partial.grid_step_mm {
+        opts.grid_step_mm = v;
+    }
+    if let Some(v) = partial.max_seg_len_mm {
+        opts.max_seg_len_mm = v;
+    }
+    if let Some(v) = partial.skin_layers {
+        opts.skin_layers = v;
+    }
+    if let Some(v) = partial.allow_xy_auto_align {
+        opts.allow_xy_auto_align = v;
+    }
+    Ok(opts)
+}
+
+#[pyfunction]
+fn conformal_top_3mf_json(
+    program_json: &str,
+    root_model_xml: &str,
+    object_models_json: &str,
+    options_json: &str,
+) -> PyResult<(String, String)> {
+    let mut prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let object_models: BTreeMap<String, String> =
+        serde_json::from_str(object_models_json).map_err(json_err)?;
+    let options = parse_conformal_options(options_json)?;
+    let mesh =
+        load_mesh_from_3mf_xml(root_model_xml, &object_models).map_err(PyValueError::new_err)?;
+    let report =
+        apply_conformal_top_skin(&mut prog, &mesh, &options).map_err(PyValueError::new_err)?;
+    let out_json = serde_json::to_string(&prog).map_err(json_err)?;
+    let rep_json = serde_json::to_string(&report).map_err(json_err)?;
+    Ok((out_json, rep_json))
+}
+
+#[pyfunction]
+fn conformal_top_stl_json(
+    program_json: &str,
+    stl_bytes: &[u8],
+    options_json: &str,
+) -> PyResult<(String, String)> {
+    let mut prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let options = parse_conformal_options(options_json)?;
+    let mesh = load_mesh_from_stl_bytes(stl_bytes).map_err(PyValueError::new_err)?;
+    let report =
+        apply_conformal_top_skin(&mut prog, &mesh, &options).map_err(PyValueError::new_err)?;
+    let out_json = serde_json::to_string(&prog).map_err(json_err)?;
+    let rep_json = serde_json::to_string(&report).map_err(json_err)?;
+    Ok((out_json, rep_json))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_preset_json, m)?)?;
@@ -354,6 +432,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_painted_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(apply_texture_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(apply_spec_program_json, m)?)?;
+    m.add_function(wrap_pyfunction!(conformal_top_3mf_json, m)?)?;
+    m.add_function(wrap_pyfunction!(conformal_top_stl_json, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
     m.add_function(wrap_pyfunction!(offset_polygon_native, m)?)?;

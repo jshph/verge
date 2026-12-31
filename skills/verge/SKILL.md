@@ -25,7 +25,7 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
    }
    JSON
    ```
-   - Also accepts `--spec plan.json`; `--json` returns a `spec_report` audit (`ok`, per-operation `matched_paths`, `textured_area_mm2`, `actual_z_range`, `facing_breakdown`, `masked_out`, `empty_error`). See [references/python-api.md](references/python-api.md) for the full `mods`/`where`/`keep_smooth` schema.
+   - Also accepts `--spec plan.json`; `--json` returns a `spec_report` audit (`ok`, per-operation `matched_paths`, `textured_area_mm2`, `actual_z_range`, `facing_breakdown`, `masked_out`, `empty_error`). See [references/python-api.md](references/python-api.md) for the full `mods` (including `conformal_top`)/`where`/`keep_smooth` schema.
    - `verge check` auto-infers printer/material and exits `0` on pass, `1` on physical errors. Machine profiles: `verge machine list`, `verge machine dump cc2-cosmos --material petg > my_machine.json`.
    - **With OrcaSlicer CLI:** `orca-slicer --slice 0 --export-3mf plate.gcode.3mf project.3mf` *(wrap headless Linux with `xvfb-run -a`; macOS: `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`)*.
 
@@ -36,11 +36,13 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
    # Quick unpainted texture or surgical repair (--at/--radius, --z-band, --box, --feature):
    verge postprocess --texture oak --surface top plate.gcode.3mf -o oak_top.gcode.3mf
    verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
+   # Non-planar conformal top skin from embedded .gcode.3mf mesh (optional --mesh <file.3mf|file.stl> --max-slope <deg>):
+   verge postprocess --conformal-top plate.gcode.3mf -o smooth_top.gcode.3mf
    # Whole-file passes: --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop --auto-fan --pause-at-z 12.4
    ```
    - `--fix` presets: `overhang`, `stringing`, `seam`, `bridge`, `ringing`, `weak-layer`, `under-extrusion`, `over-extrusion` (combinable with `--speed-scale`, `--fan`, `--fan-lead`, `--flow-scale`, `--wipe`, `--scarf`, `--z-hop`, `--accel`, `--temp-delta`).
 
-3. **Modify part of a real sliced print (hybrid slicing — prefer over coding from scratch)** — load the slicer file in Python, run `base.apply_spec(spec_dict)` / `base.apply_texture(...)` / `vg.Program.apply_painted(...)`, or script and splice only the custom region:
+3. **Modify part of a real sliced print (hybrid slicing — prefer over coding from scratch)** — load the slicer file in Python, run `base.apply_spec(spec_dict)` / `base.apply_texture(...)` / `base.conformal_top("plate.gcode.3mf")` / `vg.Program.apply_painted(...)`, or script and splice only the custom region:
    ```python
    import verge as vg
 

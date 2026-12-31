@@ -236,6 +236,95 @@ class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase
         return res
 
 
+def _find_mesh_for_target(target: Path) -> Path | None:
+    """Locate an embedded 3MF mesh inside `target` or a sibling `.3mf` file."""
+    if target.suffix.lower() == ".3mf":
+        try:
+            with zipfile.ZipFile(str(target), "r") as zf:
+                if any(n.lstrip("/").lower() == "3d/3dmodel.model" for n in zf.namelist()):
+                    return target
+        except (OSError, zipfile.BadZipFile):
+            return None
+        return None
+
+    for candidate in (target.with_suffix(".3mf"), target.with_suffix(".gcode.3mf")):
+        if candidate.is_file():
+            try:
+                with zipfile.ZipFile(str(candidate), "r") as zf:
+                    if any(
+                        n.lstrip("/").lower() == "3d/3dmodel.model"
+                        for n in zf.namelist()
+                    ):
+                        return candidate
+            except (OSError, zipfile.BadZipFile):
+                continue
+    return None
+
+
+def _run_conformal_in_process(
+    gcode_path: str | os.PathLike[str] | None,
+    *,
+    label: str,
+) -> "orca.ExecutionResult":
+    """Apply non-planar conformal top skin in-process when a 3D mesh is available."""
+    if not gcode_path:
+        return _failure(f"{label}: G-code path was not provided by OrcaSlicer.")
+
+    target = Path(gcode_path)
+    if not target.is_file():
+        return _failure(f"{label}: G-code file not found: {gcode_path!r}")
+
+    mesh_path = _find_mesh_for_target(target)
+    if mesh_path is None:
+        return orca.ExecutionResult.success(
+            f"{label}: skipped — no embedded 3D mesh found for '{target.name}'. "
+            "Export as .gcode.3mf (or keep a sibling .3mf, or use CLI `verge conformal --mesh <file>`) "
+            "so Verge can read the baked 3D surface mesh. Original G-code was left untouched."
+        )
+
+    try:
+        vg = _load_verge()
+    except ImportError as exc:
+        return _failure(str(exc))
+
+    try:
+        prog = vg.Program.load(str(target))
+        new_prog, conf_report = prog.conformal_top(mesh_path)
+        compiled = new_prog.compile()
+        report = new_prog.verify(compiled)
+        conf_summary = (
+            f"Conformal top skin: {conf_report.get('conformal_paths_added', 0)} path(s) added, "
+            f"{conf_report.get('terrace_paths_replaced', 0)} terrace path(s) replaced, "
+            f"relief {conf_report.get('relief_depth_mm', 0.0):.2f} mm"
+        )
+        if not report.ok:
+            msg = f"{conf_summary}\n{_format_report_message(label, new_prog, report, wrote=False)}"
+            return _failure(msg)
+
+        _atomic_write_gcode(target, compiled.gcode)
+        msg = f"{conf_summary}\n{_format_report_message(label, new_prog, report, wrote=True)}"
+        return orca.ExecutionResult.success(msg)
+    except Exception as exc:
+        return _failure(f"{label} failed: {exc}")
+
+
+class VergeConformalTopCapability(_VergePostProcessCapabilityBase):
+    """Non-planar conformal top skin from the baked 3MF mesh + physical verification."""
+
+    _display_name = "Verge: Non-Planar Conformal Top Skin (from Mesh)"
+
+    def execute(self, ctx) -> "orca.ExecutionResult":
+        pos_perimeters = getattr(orca.slicing.Step, "posPerimeters", None)
+        if pos_perimeters is not None and ctx.step == pos_perimeters:
+            self._inspect_live_slicing_graph(ctx)
+            return orca.ExecutionResult.success()
+        if ctx.step != orca.slicing.Step.psGCodePostProcess:
+            return orca.ExecutionResult.success()
+        res = _run_conformal_in_process(ctx.gcode_path, label=self._display_name)
+        self._live_objects.clear()
+        return res
+
+
 class VergePaintCapability(_VergePostProcessCapabilityBase):
     _display_name = "Verge: Apply Painted Textures & Fixes + Verify"
     _compile_kwargs = {"enable_cooling_pass": True, "auto_fan": True}
@@ -273,6 +362,7 @@ class VergePlugin(orca.base):
     def register_capabilities(self):
         orca.register_capability(VergePaintCapability)
         orca.register_capability(VergeDisplacedSafetyCapability)
+        orca.register_capability(VergeConformalTopCapability)
         orca.register_capability(VergeVerifyCapability)
         orca.register_capability(VergeBricklayersCapability)
         orca.register_capability(VergeOverhangsAutoFanCapability)

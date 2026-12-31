@@ -2,6 +2,7 @@
 
 pub mod bgcode;
 pub mod compiler;
+pub mod conformal;
 #[cfg(feature = "gym")]
 pub mod env;
 pub mod geometry;

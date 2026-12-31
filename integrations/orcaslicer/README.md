@@ -69,6 +69,7 @@ OrcaSlicer **2.5.0+** includes an embedded CPython runtime and PEP 723 plugin de
 | **Verge: Verify G-code (Pre-Flight Safety)** | Loads G-code, runs physical safety verification (`prog.verify()`), and fails slicing cleanly with a structured diagnostic if unsafe. Never modifies G-code. |
 | **Verge: BrickLayers + Verify** | Compiles with `bricklayers=True`, verifies (`prog.verify(compiled)`), and atomically writes back on pass. |
 | **Verge: Reverse Overhangs + Auto-Fan + Verify** | Compiles with `reverse_overhangs=True, auto_fan=True, enable_cooling_pass=True`, verifies, and atomically writes back on pass. |
+| **Verge: Non-Planar Conformal Top Skin (from Mesh)** (`VergeConformalTopCapability`) | Reads the baked mesh directly from `.gcode.3mf` (including OrcaSlicer's Texture Displacement), turns stepped top terraces into collision-verified smooth non-planar skins, and atomically writes back on pass. |
 
 ### 1-Click Install in OrcaSlicer 2.5.0+
 
@@ -144,7 +145,7 @@ With BrickLayers + overhang reversal + auto-fan:
 | `--machine <preset>` | Optional override (`a1-mini`, `p1s`, `voron`, `prusa-mk4`, `cc2-cosmos`, or `.json`). |
 | `--material <mat>` | Optional override (`pla`, `petg`, `abs`, `tpu`). |
 
-Additional `verge postprocess` flags (`--scarf`, `--fan-lookahead`, `--cooling`, `--travel-opt`, `--spiral-zhop`, `--pause-at-z <mm>`, `--pause-message <text>`, `--report <path.json>`, `--no-verify`) are also supported.
+Additional `verge postprocess` flags (`--conformal-top`, `--mesh <file.3mf|file.stl>`, `--max-slope <deg>`, `--scarf`, `--fan-lookahead`, `--cooling`, `--travel-opt`, `--spiral-zhop`, `--pause-at-z <mm>`, `--pause-message <text>`, `--report <path.json>`, `--no-verify`) are also supported.
 
 ---
 
