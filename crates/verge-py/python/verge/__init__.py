@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 from . import _native
 
-__version__: str = _native.version()
+__version__: str = _native.version() if hasattr(_native, "version") else "0.0.0"
 
 __all__ = [
     "__version__",

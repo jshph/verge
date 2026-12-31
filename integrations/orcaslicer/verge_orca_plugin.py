@@ -41,13 +41,6 @@ from typing import Any, Mapping
 
 import orca  # Provided by OrcaSlicer 2.5.0+ embedded CPython runtime
 
-# Eagerly import `verge` at plugin-load time so it is already cached in `sys.modules`
-# and never triggers CPython import `open` audit prompts during `execute(ctx)`.
-try:
-    import verge as _verge_preloaded  # noqa: F401
-except ImportError:
-    pass
-
 
 def _load_verge():
     """Return `verge` from `sys.modules` / in-process, raising a clear ImportError if unavailable."""
