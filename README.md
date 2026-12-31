@@ -37,14 +37,14 @@ grip = vg.Program(layers, machine=prog.machine).deform_z(
     auto_layer_height=True,
 )
 
-# Splice into the plate, surgically clean up a seam hotspot, verify physics, and preview
+# Splice into the plate, surgically clean up a seam hotspot, verify physics, and save
 spliced = prog.splice_z(1.55, 2.65, grip)
 patched, _ = spliced.patch_at(cx + 14.0, cy, 3.0, radius=5.0, fix="seam")
 
 compiled = patched.compile(enable_cooling_pass=True, auto_fan=True)
 report = patched.verify(compiled)          # 3D nozzle/shroud clearance, flow, thermal, bounds
 assert report.ok, report.summary()
-compiled.preview("knob.html", report=report)
+compiled.save("knob_textured.gcode")       # open in OrcaSlicer's 60 FPS Preview tab to inspect
 ```
 
 ### Runnable Examples *(stdlib + `verge` only)*
@@ -56,25 +56,23 @@ compiled.preview("knob.html", report=report)
 
 ---
 
-## 2. Verify, Patch & Mod Real Slicer Files (CLI)
+## 2. Paint-to-Texture, Patch & Mod in OrcaSlicer (CLI & 1-Click Plugin)
 
-Every mutating command verifies output against machine physics before writing back (`--no-verify` to opt out) and auto-infers the printer profile (`a1-mini`, `p1s`, `voron`, `prusa-mk4`, `cc2-cosmos`, or custom JSON):
+Press **`N`** (Color Painting) in OrcaSlicer, paint any face with a virtual Verge filament ([`integrations/orcaslicer/presets/`](integrations/orcaslicer/presets/) — `Verge: Oak`, `Verge: Knurl`, `Verge: Scales`, `Verge: Ripple`, `Verge: Fix Overhang`, `Verge: Airtight`), and click **Slice**—Verge strips the virtual toolchange, applies the non-planar/variable-width texture or fix, verifies 3D collision & flow, and renders straight in OrcaSlicer's 60 FPS Preview tab:
 
 ```bash
+# Drop into OrcaSlicer / PrusaSlicer → Post-processing scripts (or use the 1-click Orca 2.5+ plugin)
+verge postprocess --apply-painted --auto-fan
+verge postprocess --bricklayers --reverse-overhangs --auto-fan
+
 # Pre-flight safety audit on .gcode, .bgcode, or .gcode.3mf (--json for CI & agents)
 verge check plate.gcode.3mf
 
 # Surgically fix one bad overhang or seam at (x, y, z) without re-slicing
 verge patch plate.gcode.3mf --at 128,128,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
-
-# Drop into OrcaSlicer / PrusaSlicer → Post-processing scripts (verified before writing)
-verge postprocess --bricklayers --reverse-overhangs --auto-fan
-
-# Offline 3D HTML5 viewer with click-to-patch (click any bead → copy patch command)
-verge preview plate.gcode.3mf -o preview.html
 ```
 
-Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **1-click OrcaSlicer 2.5+ Python plugin** (zero CLI install required) and cross-slicer post-processing wrapper.
+Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **1-click OrcaSlicer 2.5+ Python plugin** (zero CLI install required) and ready-to-import paint presets.
 
 ---
 

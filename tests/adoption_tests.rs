@@ -502,7 +502,7 @@ fn test_safe_standalone_defaults_and_dialects() {
 }
 
 #[test]
-fn test_cli_postprocess_preview_and_machine_dump() {
+fn test_cli_postprocess_and_machine_dump() {
     let bin = env!("CARGO_BIN_EXE_verge");
     let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
         "verge_adoption_cli_{}",
@@ -589,29 +589,7 @@ fn test_cli_postprocess_preview_and_machine_dump() {
         "postprocessed G-code should contain verge header"
     );
 
-    // 3. `verge preview <temp.gcode> -o <preview.html>`
-    let preview_path = tmp_dir.join("preview.html");
-    let prev_out = Command::new(bin)
-        .args([
-            "preview",
-            gcode_path.to_str().unwrap(),
-            "-o",
-            preview_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run verge preview");
-    assert!(
-        prev_out.status.success(),
-        "preview failed: {}",
-        String::from_utf8_lossy(&prev_out.stderr)
-    );
-    let preview_html = fs::read_to_string(&preview_path).expect("read preview.html");
-    assert!(
-        preview_html.contains("<canvas"),
-        "preview HTML must contain a <canvas element"
-    );
-
-    // 4. `.gcode.3mf` round-trip with `verge postprocess --scarf <temp.gcode.3mf>`
+    // 3. `.gcode.3mf` round-trip with `verge postprocess --scarf <temp.gcode.3mf>`
     let threemf_path = tmp_dir.join("sample_plate.gcode.3mf");
     let py_create = "\
 import sys, zipfile, hashlib

@@ -12,7 +12,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-verge = { path = "../..", features = ["gym", "preview"] }
+verge = { path = "../..", features = ["gym"] }
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

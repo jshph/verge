@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#4A6FA5"
+  ],
+  "filament_settings_id": [
+    "Verge: Knurl"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:TEXTURE=knurl\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Knurl",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

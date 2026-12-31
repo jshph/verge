@@ -3,8 +3,8 @@
 
 Invoke from a slicer's "Post-processing scripts" field:
     python3 /path/to/verge_postprocess.py --verify-only
+    python3 /path/to/verge_postprocess.py --apply-painted --auto-fan
     python3 /path/to/verge_postprocess.py --bricklayers --reverse-overhangs --auto-fan
-    python3 /path/to/verge_postprocess.py --auto-fan --preview
 
 The slicer automatically appends the exported G-code (or .gcode.3mf / .bgcode)
 file path as the final positional argument and passes SLIC3R_* environment
@@ -137,6 +137,7 @@ PRESET MODES:
                             (If combined with --preview, runs `verge postprocess --preview`
                             with no transforms so the file is verified and previewed in-place
                             without modification.)
+    --apply-painted         Apply OrcaSlicer painted textures/fixes (; VERGE:TEXTURE=... / Verge: Oak)
     --bricklayers           Stagger alternating intermediate inner walls (BrickLayers)
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --auto-fan              Enable parametric feature-aware cooling fan control
@@ -174,6 +175,7 @@ def parse_wrapper_args(argv: Sequence[str]) -> dict:
     opts: dict = {
         "help": False,
         "verify_only": False,
+        "apply_painted": False,
         "bricklayers": False,
         "reverse_overhangs": False,
         "auto_fan": False,
@@ -211,6 +213,8 @@ def parse_wrapper_args(argv: Sequence[str]) -> dict:
             opts["help"] = True
         elif arg == "--verify-only":
             opts["verify_only"] = True
+        elif arg == "--apply-painted":
+            opts["apply_painted"] = True
         elif arg == "--bricklayers":
             opts["bricklayers"] = True
         elif arg == "--reverse-overhangs":
@@ -302,6 +306,7 @@ def _validate_wrapper_opts(opts: dict) -> list[str]:
     transform_flags = [
         flag
         for key, flag in (
+            ("apply_painted", "--apply-painted"),
             ("bricklayers", "--bricklayers"),
             ("reverse_overhangs", "--reverse-overhangs"),
             ("auto_fan", "--auto-fan"),
@@ -479,9 +484,14 @@ def _run_in_process_verge(
                 else vg.Machine.preset(m_arg)
             )
 
-        prog = vg.Program.load(gcode_path, machine=machine)
-        if opts.get("material"):
-            prog.machine = prog.machine.with_material(opts["material"])
+        if opts.get("apply_painted"):
+            prog, _paint_rep = vg.Program.apply_painted(
+                gcode_path, machine=machine, material=opts.get("material")
+            )
+        else:
+            prog = vg.Program.load(gcode_path, machine=machine)
+            if opts.get("material"):
+                prog.machine = prog.machine.with_material(opts["material"])
 
         if opts.get("verify_only"):
             report = prog.verify()
@@ -489,8 +499,6 @@ def _run_in_process_verge(
                 Path(opts["report"]).write_text(
                     json.dumps(report.to_dict(), indent=2), encoding="utf-8"
                 )
-            if preview_target is not None:
-                prog.preview(path=preview_target, report=report)
 
             summary = f"[verge-postprocess] In-process verge-3d [{prog.machine.name}]\n{report.summary()}\n"
             if not report.ok:
@@ -527,16 +535,12 @@ def _run_in_process_verge(
                 Path(opts["report"]).write_text(
                     json.dumps(report.to_dict(), indent=2), encoding="utf-8"
                 )
-            if preview_target is not None:
-                compiled.preview(path=preview_target, report=report)
             if not report.ok:
                 err.write(
                     f"[verge-postprocess] In-process verge-3d failed [{prog.machine.name}]\n"
                     f"{report.summary()}\n"
                 )
                 return 1
-        elif preview_target is not None:
-            compiled.preview(path=preview_target)
 
         output_path = Path(opts["output"]) if opts.get("output") else gcode_path
         _atomic_write_gcode(

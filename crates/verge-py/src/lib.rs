@@ -16,9 +16,9 @@ use verge::geometry::{
 };
 use verge::ir::{Program, StressField, TargetGeometry};
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
-use verge::machine::MachineProfile;
+use verge::machine::{MachineProfile, MaterialProfile};
+use verge::paint::lift_and_apply_painted;
 use verge::patch::{PatchSpec, RegionSelector, patch_program};
-use verge::preview::render_preview_html as render_preview_html_rs;
 use verge::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,
 };
@@ -181,21 +181,6 @@ fn patch_program_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (program_json, report_json=None, title="Verge 3D Preview"))]
-fn render_preview_html(
-    program_json: &str,
-    report_json: Option<&str>,
-    title: &str,
-) -> PyResult<String> {
-    let prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
-    let report: Option<VerificationReport> = match report_json {
-        Some(s) => Some(serde_json::from_str(s).map_err(json_err)?),
-        None => None,
-    };
-    Ok(render_preview_html_rs(&prog, report.as_ref(), title))
-}
-
-#[pyfunction]
 #[pyo3(signature = (spec_json, program_json, options_json=None))]
 fn evaluate_env_json(
     spec_json: &str,
@@ -281,6 +266,34 @@ fn polyhole_native(cx: f64, cy: f64, target_radius: f64) -> PyResult<Vec<[f64; 2
     Ok(polyhole_xy(cx, cy, target_radius))
 }
 
+#[pyfunction]
+#[pyo3(signature = (gcode, machine_json=None, material=None))]
+fn apply_painted_gcode_json(
+    gcode: &str,
+    machine_json: Option<&str>,
+    material: Option<&str>,
+) -> PyResult<(String, String)> {
+    let machine_override: Option<MachineProfile> = match machine_json {
+        Some(s) => Some(serde_json::from_str(s).map_err(json_err)?),
+        None => None,
+    };
+    let material_override: Option<MaterialProfile> = match material {
+        Some(name) => Some(match name.trim().to_ascii_lowercase().as_str() {
+            "pla" => MaterialProfile::pla(),
+            "petg" => MaterialProfile::petg(),
+            "abs" | "asa" => MaterialProfile::abs(),
+            "tpu" => MaterialProfile::tpu(),
+            _ => return Err(PyValueError::new_err(format!("Unknown material: {name}"))),
+        }),
+        None => None,
+    };
+    let (prog, report) = lift_and_apply_painted(gcode, machine_override, material_override)
+        .map_err(PyValueError::new_err)?;
+    let prog_json = serde_json::to_string(&prog).map_err(json_err)?;
+    let rep_json = serde_json::to_string(&report).map_err(json_err)?;
+    Ok((prog_json, rep_json))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_preset_json, m)?)?;
@@ -291,7 +304,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(insert_pause_at_z_json, m)?)?;
     m.add_function(wrap_pyfunction!(splice_region_json, m)?)?;
     m.add_function(wrap_pyfunction!(patch_program_json, m)?)?;
-    m.add_function(wrap_pyfunction!(render_preview_html, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_painted_gcode_json, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
     m.add_function(wrap_pyfunction!(offset_polygon_native, m)?)?;

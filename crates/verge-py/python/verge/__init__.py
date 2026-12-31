@@ -1,4 +1,4 @@
-"""Verge — Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer.
+"""Verge — Programmable & hybrid 3D printing toolpaths and physical verifier.
 
 Dead-simple, zero-ceremony Python API backed by the native Rust ``verge`` engine.
 Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
@@ -7,7 +7,6 @@ Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
 from __future__ import annotations
 
 import copy
-import html as _html
 import json
 import math
 import zipfile
@@ -235,15 +234,6 @@ def _normalize_contract(c: Any) -> Any:
             return copy.deepcopy(_CONTRACT_ALIASES[key])
         return c
     raise TypeError(f"Unsupported FunctionalContract value: {c!r}")
-
-
-def _iframe_preview_html(html_doc: str, height: int = 560) -> str:
-    escaped = _html.escape(html_doc, quote=True)
-    return (
-        f'<iframe srcdoc="{escaped}" '
-        f'style="width:100%;height:{height}px;border:1px solid #2b2f3a;border-radius:8px;" '
-        f'sandbox="allow-scripts"></iframe>'
-    )
 
 
 _DEFECT_ALIASES: dict[str, str] = {
@@ -1296,42 +1286,6 @@ class Compiled:
         p.write_text(self.gcode, encoding="utf-8")
         return p
 
-    def preview(
-        self,
-        path: str | _FsPath | None = None,
-        title: str | None = None,
-        report: Report | None = None,
-    ) -> str:
-        """Render a self-contained HTML5 3D preview and optionally write it to ``path``."""
-        if self._program is not None:
-            prog_dict = self._program.to_dict()
-            if self.resolved_nodes:
-                prog_dict["nodes"] = self.resolved_nodes
-            default_title = f"Verge Preview — {self._program.machine.name}"
-        else:
-            prog_dict = {
-                "nodes": self.resolved_nodes,
-                "machine": Machine.a1_mini().to_dict(),
-                "keepout_zones": [],
-                "metadata": {},
-            }
-            default_title = "Verge 3D Preview"
-
-        rep = report if report is not None else self._report
-        report_json = None if rep is None else json.dumps(rep.to_dict())
-        html = _native.render_preview_html(
-            json.dumps(prog_dict),
-            report_json,
-            title if title is not None else default_title,
-        )
-        if path is not None:
-            _FsPath(path).write_text(html, encoding="utf-8")
-        return html
-
-    def _repr_html_(self) -> str:
-        """Render an embedded 3D preview iframe in Jupyter / Colab notebooks."""
-        return _iframe_preview_html(self.preview())
-
     def __repr__(self) -> str:
         return (
             f"Compiled(lines={len(self.lines)}, "
@@ -1582,6 +1536,54 @@ class Program:
             gcode = p.read_text(encoding="utf-8")
         return cls.from_gcode(gcode, machine=machine)
 
+    @classmethod
+    def apply_painted(
+        cls,
+        source: str | _FsPath,
+        machine: Machine | None = None,
+        material: str | None = None,
+    ) -> tuple[Program, dict[str, Any]]:
+        """Lift a painted OrcaSlicer ``.gcode``, ``.gcode.3mf``, or G-code string and apply painted Verge directives.
+
+        Detects virtual Verge filaments (e.g. ``Verge: Oak``, ``Verge: Knurl``,
+        ``Verge: Scales``, ``Verge: Ripple``, ``Verge: Fix Overhang``, ``Verge: Airtight``
+        or inline ``; VERGE:TEXTURE=...`` / ``; VERGE:FIX=...`` comments), strips virtual
+        toolchanges back to the active real filament, and transforms painted segments.
+
+        Returns ``(program, paint_report_dict)``.
+        """
+        if isinstance(source, _FsPath) or (
+            isinstance(source, str) and "\n" not in source and _FsPath(source).is_file()
+        ):
+            p = _FsPath(source)
+            if p.suffix.lower() == ".3mf":
+                with zipfile.ZipFile(p, "r") as zf:
+                    names = zf.namelist()
+                    if "Metadata/plate_1.gcode" in names:
+                        member = "Metadata/plate_1.gcode"
+                    else:
+                        plate_candidates = sorted(
+                            n
+                            for n in names
+                            if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                        )
+                        if not plate_candidates:
+                            raise ValueError(
+                                f"No Metadata/plate_*.gcode entry found in 3MF archive: {p}"
+                            )
+                        member = plate_candidates[0]
+                    gcode = zf.read(member).decode("utf-8", errors="replace")
+            else:
+                gcode = p.read_text(encoding="utf-8")
+        else:
+            gcode = str(source)
+
+        machine_json = None if machine is None else machine.to_json()
+        prog_json, report_json = _native.apply_painted_gcode_json(
+            gcode, machine_json, material
+        )
+        return cls._from_dict(json.loads(prog_json)), json.loads(report_json)
+
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """Axis-aligned 3D bounding box ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""
@@ -1742,26 +1744,6 @@ class Program:
             self.to_json(), json.dumps(selector), json.dumps(spec)
         )
         return Program._from_dict(json.loads(patched_json)), json.loads(report_json)
-
-    def preview(
-        self,
-        path: str | _FsPath | None = None,
-        report: Report | None = None,
-        title: str | None = None,
-    ) -> str:
-        """Render a self-contained HTML5 3D preview and optionally write it to ``path``."""
-        report_json = None if report is None else json.dumps(report.to_dict())
-        preview_title = (
-            title if title is not None else f"Verge Preview — {self.machine.name}"
-        )
-        html = _native.render_preview_html(self.to_json(), report_json, preview_title)
-        if path is not None:
-            _FsPath(path).write_text(html, encoding="utf-8")
-        return html
-
-    def _repr_html_(self) -> str:
-        """Render an embedded 3D preview iframe in Jupyter / Colab notebooks."""
-        return _iframe_preview_html(self.preview())
 
     def deform_z(
         self,

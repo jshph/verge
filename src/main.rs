@@ -1,4 +1,4 @@
-//! `verge` CLI binary: G-code safety linter, slicer post-processor, 3D previewer, and IR compiler.
+//! `verge` CLI binary: G-code safety linter, slicer post-processor, and IR compiler.
 
 use md5::{Digest, Md5};
 use serde::Serialize;
@@ -20,7 +20,6 @@ use verge::machine::{MachineProfile, MaterialProfile};
 use verge::patch::{
     DefectKind, PatchReport, PatchSpec, RegionSelector, patch_program, recommended_compile_options,
 };
-use verge::preview::render_preview_html;
 use verge::verifier::{VerificationReport, audit_raw_gcode, verify_program};
 
 #[derive(Serialize)]
@@ -74,13 +73,12 @@ struct PatchJsonReport {
 fn print_usage() {
     println!(
         "\
-verge - Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor, and 3D previewer
+verge - Fast G-code safety linter and OrcaSlicer/PrusaSlicer post-processor
 
 USAGE:
     verge check <file.gcode|file.bgcode|file.gcode.3mf> [--machine <preset|path.json>] [--material <mat>] [--json]
     verge patch <file.gcode|file.bgcode|file.gcode.3mf> [SELECTOR] [PATCH] [OPTIONS]
     verge postprocess [OPTIONS] <file.gcode|file.bgcode|file.gcode.3mf>
-    verge preview <file.gcode|file.bgcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
     verge machine list
     verge machine dump <a1-mini|p1s|voron|prusa-mk4|cc2-cosmos> [--material <pla|petg|abs|tpu>]
     verge --version | -V
@@ -95,7 +93,6 @@ SUBCOMMANDS:
                   Verifies by default (--no-verify to skip). If no transform flags and no -o are set,
                   verifies and reports PASS/FAIL without modifying <file> in-place.
                   Supports .gcode, .bgcode, and .gcode.3mf transparently.
-    preview       Generate a zero-dependency self-contained 3D HTML5 viewer for G-code or IR JSON.
     machine list  List built-in printer presets with bed dimensions and firmware.
     machine dump  Print a preset machine profile as pretty JSON to stdout.
 
@@ -123,7 +120,6 @@ OPTIONS (patch):
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     -o, --output <file>     Write output to <file> instead of modifying input in-place
     --no-verify             Skip physical verification before writing output
-    --preview <path.html>   Write self-contained 3D HTML5 preview to <path.html>
     --report <path.json>    Write JSON patch & verification report to <path.json>
     --json                  Emit machine-readable JSON report to stdout
 
@@ -136,6 +132,7 @@ OPTIONS (postprocess):
     --auto-fan              Enable parametric feature-aware cooling fan control
     --travel-opt            Enable island reordering and keep-out combing
     --bricklayers           Stagger alternating intermediate inner walls by +0.5*layer_height (BrickLayers)
+    --apply-painted         Apply OrcaSlicer painted textures/fixes (; VERGE:TEXTURE=... / Verge: Oak) & strip virtual toolchanges
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
@@ -143,19 +140,12 @@ OPTIONS (postprocess):
     --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<path.json>)
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     --report <path.json>    Write JSON verification & compilation report to <path.json>
-    --preview <path.html>   Write self-contained 3D HTML5 preview to <path.html>
     -o, --output <file>     Write output to <file> instead of modifying input in-place
 
 OPTIONS (check):
     --machine <profile>     Target machine profile (auto-inferred from G-code if omitted)
     --material <mat>        Override material profile (pla|petg|abs|tpu)
     --json                  Emit machine-readable JSON instead of human summary
-
-OPTIONS (preview):
-    -o, --output <file>     Output HTML file path (default: preview.html)
-    --machine <profile>     Target machine profile for G-code input (auto-inferred if omitted)
-    --material <mat>        Override material profile (pla|petg|abs|tpu)
-    --no-verify             Skip running verification checks for the preview sidebar
 
 OPTIONS (compile):
     -o, --output <file>     Write compiled G-code to <file> instead of stdout
@@ -467,7 +457,6 @@ fn cmd_patch(args: &[String]) -> ExitCode {
     let mut machine_opt: Option<String> = None;
     let mut material_opt: Option<String> = None;
     let mut report_path: Option<String> = None;
-    let mut preview_path: Option<String> = None;
     let mut opt_verify = true;
     let mut as_json = false;
 
@@ -833,13 +822,6 @@ fn cmd_patch(args: &[String]) -> ExitCode {
             arg if arg.starts_with("--report=") => {
                 report_path = Some(arg.trim_start_matches("--report=").to_string());
             }
-            "--preview" => {
-                let v = next_val!(i, args, "--preview");
-                preview_path = Some(v.to_string());
-            }
-            arg if arg.starts_with("--preview=") => {
-                preview_path = Some(arg.trim_start_matches("--preview=").to_string());
-            }
             "-o" | "--output" => {
                 let v = next_val!(i, args, "-o/--output");
                 output_path = Some(v.to_string());
@@ -924,7 +906,6 @@ fn cmd_patch(args: &[String]) -> ExitCode {
     let compile_opts = recommended_compile_options(&spec);
     let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
     let mut plate_reports: Vec<PatchPlateReport> = Vec::with_capacity(plates.len());
-    let mut first_preview_data: Option<(Program, Option<VerificationReport>, String)> = None;
     let mut all_ok = true;
 
     for (plate_name, gcode_text) in plates {
@@ -950,7 +931,7 @@ fn cmd_patch(args: &[String]) -> ExitCode {
         let (patched_prog, patch_report) = patch_program(&prog, &selector, &spec);
         let compiled = compile_program(&patched_prog, &compile_opts);
 
-        let report = if opt_verify || report_path.is_some() || preview_path.is_some() || as_json {
+        let report = if opt_verify || report_path.is_some() || as_json {
             let rep = verify_program(&patched_prog, Some(&compiled), None);
             if !rep.ok {
                 all_ok = false;
@@ -999,10 +980,6 @@ fn cmd_patch(args: &[String]) -> ExitCode {
             }
         }
 
-        if first_preview_data.is_none() && preview_path.is_some() {
-            first_preview_data = Some((patched_prog.clone(), report.clone(), plate_name.clone()));
-        }
-
         plate_reports.push(PatchPlateReport {
             plate: plate_name.clone(),
             machine: patched_prog.machine.name.clone(),
@@ -1040,15 +1017,6 @@ fn cmd_patch(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-    }
-
-    if let (Some(pp), Some((prog, rep, title))) = (preview_path.as_ref(), first_preview_data) {
-        let html = render_preview_html(&prog, rep.as_ref(), &title);
-        if let Err(err) = fs::write(pp, html) {
-            eprintln!("Error: failed to write preview '{pp}': {err}");
-            return ExitCode::from(1);
-        }
-        eprintln!("[verge] Wrote 3D preview: {pp}");
     }
 
     if as_json {
@@ -1106,7 +1074,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut machine_opt: Option<String> = None;
     let mut material_opt: Option<String> = None;
     let mut report_path: Option<String> = None;
-    let mut preview_path: Option<String> = None;
     let mut opt_verify = true;
     let mut opt_scarf = false;
     let mut opt_fan_lookahead = false;
@@ -1114,6 +1081,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_auto_fan = false;
     let mut opt_travel = false;
     let mut opt_bricklayers = false;
+    let mut opt_apply_painted = false;
     let mut opt_reverse_overhangs = false;
     let mut opt_spiral_zhop = false;
     let mut pause_at_zs: Vec<f64> = Vec::new();
@@ -1134,6 +1102,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             "--auto-fan" => opt_auto_fan = true,
             "--travel-opt" => opt_travel = true,
             "--bricklayers" => opt_bricklayers = true,
+            "--apply-painted" => opt_apply_painted = true,
             "--reverse-overhangs" => opt_reverse_overhangs = true,
             "--spiral-zhop" => opt_spiral_zhop = true,
             "--pause-at-z" => {
@@ -1209,17 +1178,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             arg if arg.starts_with("--report=") => {
                 report_path = Some(arg.trim_start_matches("--report=").to_string());
             }
-            "--preview" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("Error: --preview requires a file path");
-                    return ExitCode::from(2);
-                }
-                preview_path = Some(args[i].clone());
-            }
-            arg if arg.starts_with("--preview=") => {
-                preview_path = Some(arg.trim_start_matches("--preview=").to_string());
-            }
             "-o" | "--output" => {
                 i += 1;
                 if i >= args.len() {
@@ -1258,6 +1216,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         || opt_auto_fan
         || opt_travel
         || opt_bricklayers
+        || opt_apply_painted
         || opt_reverse_overhangs
         || opt_spiral_zhop
         || !pause_at_zs.is_empty();
@@ -1299,7 +1258,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
     let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
     let mut plate_reports: Vec<PostprocessPlateReport> = Vec::with_capacity(plates.len());
-    let mut first_preview_data: Option<(Program, Option<VerificationReport>, String)> = None;
     let mut all_ok = true;
 
     for (plate_name, gcode_text) in plates {
@@ -1319,7 +1277,37 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             eprintln!("[verge] {note}");
         }
 
-        let (mut prog, lift_stats) = lift_gcode(&gcode_text, machine);
+        let (mut prog, lift_stats) = if opt_apply_painted {
+            match verge::paint::lift_and_apply_painted(&gcode_text, Some(machine), None) {
+                Ok((p, paint_rep)) => {
+                    if paint_rep.painted_paths > 0 || paint_rep.stripped_toolchanges > 0 {
+                        eprintln!(
+                            "[verge] painted: {} path(s), {} virtual toolchange(s) stripped (textures={:?}, fixes={:?})",
+                            paint_rep.painted_paths,
+                            paint_rep.stripped_toolchanges,
+                            paint_rep.applied_textures,
+                            paint_rep.applied_fixes
+                        );
+                    }
+                    let extrude_count = p
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n, IRNode::Extrude(_)))
+                        .count();
+                    let stats = LiftStats {
+                        extrude_paths: extrude_count,
+                        ..LiftStats::default()
+                    };
+                    (p, stats)
+                }
+                Err(msg) => {
+                    eprintln!("Error applying painted directives in '{plate_name}': {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            lift_gcode(&gcode_text, machine)
+        };
 
         if lift_stats.extrude_paths == 0 {
             eprintln!(
@@ -1353,7 +1341,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
         let compiled = compile_program(&prog, &compile_opts);
 
-        let report = if opt_verify || report_path.is_some() || preview_path.is_some() {
+        let report = if opt_verify || report_path.is_some() {
             let rep = verify_program(&prog, Some(&compiled), None);
             if !rep.ok {
                 all_ok = false;
@@ -1372,10 +1360,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                 compiled.stats.scarf_seams,
                 compiled.stats.fan_preramps
             );
-        }
-
-        if first_preview_data.is_none() && preview_path.is_some() {
-            first_preview_data = Some((prog.clone(), report.clone(), plate_name.clone()));
         }
 
         plate_reports.push(PostprocessPlateReport {
@@ -1410,15 +1394,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-    }
-
-    if let (Some(pp), Some((prog, rep, title))) = (preview_path.as_ref(), first_preview_data) {
-        let html = render_preview_html(&prog, rep.as_ref(), &title);
-        if let Err(err) = fs::write(pp, html) {
-            eprintln!("Error: failed to write preview '{pp}': {err}");
-            return ExitCode::from(1);
-        }
-        eprintln!("[verge] Wrote 3D preview: {pp}");
     }
 
     if opt_verify && !all_ok {
@@ -1457,155 +1432,6 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     }
 
     eprintln!("[verge] Post-processed: {out_path}");
-    ExitCode::SUCCESS
-}
-
-fn cmd_preview(args: &[String]) -> ExitCode {
-    let mut input_path: Option<String> = None;
-    let mut output_path = String::from("preview.html");
-    let mut machine_opt: Option<String> = None;
-    let mut material_opt: Option<String> = None;
-    let mut no_verify = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                print_usage();
-                return ExitCode::SUCCESS;
-            }
-            "--no-verify" => no_verify = true,
-            "-o" | "--output" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("Error: -o/--output requires a file path");
-                    return ExitCode::from(2);
-                }
-                output_path = args[i].clone();
-            }
-            arg if arg.starts_with("--output=") => {
-                output_path = arg.trim_start_matches("--output=").to_string();
-            }
-            "--machine" | "-m" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("Error: --machine requires a value");
-                    return ExitCode::from(2);
-                }
-                machine_opt = Some(args[i].clone());
-            }
-            arg if arg.starts_with("--machine=") => {
-                machine_opt = Some(arg.trim_start_matches("--machine=").to_string());
-            }
-            "--material" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("Error: --material requires a value (pla|petg|abs|tpu)");
-                    return ExitCode::from(2);
-                }
-                material_opt = Some(args[i].clone());
-            }
-            arg if arg.starts_with("--material=") => {
-                material_opt = Some(arg.trim_start_matches("--material=").to_string());
-            }
-            arg if arg.starts_with('-') => {
-                eprintln!("Error: unknown option '{arg}'");
-                return ExitCode::from(2);
-            }
-            positional => {
-                if input_path.is_some() {
-                    eprintln!("Error: unexpected extra argument '{positional}'");
-                    return ExitCode::from(2);
-                }
-                input_path = Some(positional.to_string());
-            }
-        }
-        i += 1;
-    }
-
-    let Some(path) = input_path else {
-        eprintln!("Error: missing <file.gcode|file.gcode.3mf|program.json> argument.\n");
-        print_usage();
-        return ExitCode::from(2);
-    };
-
-    let (prog, report, title) = if path.to_ascii_lowercase().ends_with(".json") {
-        let json_text = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Error: failed to read '{path}': {err}");
-                return ExitCode::from(1);
-            }
-        };
-        let prog: Program = match serde_json::from_str(&json_text) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("Error: failed to parse program JSON '{path}': {err}");
-                return ExitCode::from(1);
-            }
-        };
-        let rep = if no_verify {
-            None
-        } else {
-            Some(verify_program(&prog, None, None))
-        };
-        (prog, rep, path.clone())
-    } else {
-        let (is_3mf, plates) = match read_input_plates(&path) {
-            Ok(v) => v,
-            Err(msg) => {
-                eprintln!("Error: {msg}");
-                return ExitCode::from(1);
-            }
-        };
-        if is_3mf && plates.len() > 1 {
-            eprintln!(
-                "[verge] Archive contains {} plates; previewing first plate '{}'",
-                plates.len(),
-                plates[0].0
-            );
-        }
-        let (plate_name, gcode_text) = &plates[0];
-        let (machine, notes) = match resolve_machine(
-            gcode_text,
-            machine_opt.as_deref(),
-            material_opt.as_deref(),
-        ) {
-            Ok(v) => v,
-            Err(msg) => {
-                eprintln!("Error: {msg}");
-                return ExitCode::from(2);
-            }
-        };
-        for note in &notes {
-            eprintln!("[verge] {note}");
-        }
-        let (prog, _stats) = lift_gcode(gcode_text, machine);
-        let rep = if no_verify {
-            None
-        } else {
-            let mut r = verify_program(&prog, None, None);
-            let (raw_errors, raw_warnings) = audit_raw_gcode(gcode_text, &prog.machine);
-            r.errors.extend(raw_errors);
-            r.warnings.extend(raw_warnings);
-            r.ok = r.errors.is_empty();
-            Some(r)
-        };
-        let title = if is_3mf {
-            format!("{path} ({plate_name})")
-        } else {
-            path.clone()
-        };
-        (prog, rep, title)
-    };
-
-    let html = render_preview_html(&prog, report.as_ref(), &title);
-    if let Err(err) = fs::write(&output_path, html) {
-        eprintln!("Error: failed to write preview '{output_path}': {err}");
-        return ExitCode::from(1);
-    }
-
-    eprintln!("Wrote 3D preview to {output_path}");
     ExitCode::SUCCESS
 }
 
@@ -1977,7 +1803,6 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "patch" => cmd_patch(&args[1..]),
         "postprocess" => cmd_postprocess(&args[1..]),
-        "preview" => cmd_preview(&args[1..]),
         "compile" => cmd_compile(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "machine" => cmd_machine(&args[1..]),

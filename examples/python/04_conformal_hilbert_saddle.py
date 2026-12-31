@@ -142,12 +142,9 @@ def main() -> None:
     out_dir = Path(tempfile.gettempdir()) / "verge_examples"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_gcode = out_dir / "04_conformal_hilbert_saddle.gcode"
-    out_html = out_dir / "04_conformal_hilbert_saddle.html"
     compiled.save(out_gcode)
-    compiled.preview(out_html, report=report, title="Conformal Hilbert Curve on Saddle")
     print(f"Re-lift check: PASS ({len(relifted['errors'])} errors, {len(relifted['warnings'])} warnings)")
-    print(f"Wrote G-code:  {out_gcode}")
-    print(f"Wrote preview: {out_html}")
+    print(f"Wrote G-code:  {out_gcode} (open in OrcaSlicer to inspect)")
 
 
 if __name__ == "__main__":

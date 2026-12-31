@@ -47,8 +47,9 @@ p = p.modulate_width(lambda x, y, z: 0.42 + 0.12 * math.sin(x * 0.2))
 p = p.modulate_flow(lambda x, y, z: 0.5 if x > 0 else 1.0)
 p = p.modulate_speed(lambda x, y, z: 30.0)
 
-# 4. Hybrid loading, surgical patching & Z-band splicing
+# 4. Hybrid loading, Paint-to-Texture/Fix, surgical patching & Z-band splicing
 base = vg.Program.load("bracket.gcode.3mf")       # or Program.from_gcode(gcode_str, machine=None)
+painted, paint_rep = vg.Program.apply_painted("bracket.gcode.3mf")  # apply OrcaSlicer painted textures/fixes & strip virtual T<n>
 cx, cy = base.center_xy
 z0, z1 = base.z_range                             # also base.bounds -> ((min_x,min_y,min_z),(max_x,max_y,max_z))
 
@@ -76,7 +77,7 @@ band = vg.Program(paths, machine=base.machine, keepouts=[
 )
 hybrid = base.splice_z(2.0, 4.0, band)            # accepts Program or Iterable[Path]
 
-# 5. Compile, verify, preview, save
+# 5. Compile, verify, save
 # compile() explicit kwargs (all default False):
 #   bricklayers, reverse_overhangs, spiral_z_hop, auto_fan
 # Additional **options (defaults shown):
@@ -87,8 +88,7 @@ hybrid = base.splice_z(2.0, 4.0, band)            # accepts Program or Iterable[
 compiled = hybrid.compile(auto_fan=True, bricklayers=False, reverse_overhangs=False, spiral_z_hop=False)
 report = hybrid.verify(compiled)                  # optional: target=TargetGeometry(...), stress_field=StressField...
 assert report.ok, report.summary()
-compiled.preview("preview.html", report=report)   # or hybrid.preview("preview.html", report=report)
-compiled.save("out.gcode")
+compiled.save("out.gcode")                        # open in OrcaSlicer to inspect
 
 # Standalone raw G-code audit (returns dict with ok, errors, warnings, metrics, kinematics):
 audit = vg.check_gcode(compiled.gcode, machine=m)

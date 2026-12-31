@@ -8,8 +8,7 @@ Demonstrates the workflow that sits *after* your mesh slicer:
    grip** (`deform_z` + `modulate_width` + `Contract.airtight()`).
 3. Apply a **surgical 3D point-to-patch** (`patch_at(..., fix="seam")`) to
    clean up a localized seam hotspot without re-slicing.
-4. Compile, physically verify both IR and re-lifted G-code, and export an
-   offline 3D HTML5 preview.
+4. Compile and physically verify both IR and re-lifted G-code.
 
 Usage:
     python3 examples/python/01_hybrid_nonplanar_splice.py [optional_plate.gcode|.gcode.3mf]
@@ -172,7 +171,7 @@ def main() -> None:
         f"matched {patch_report.get('matched_nodes', 0)} node(s)"
     )
 
-    # 5. Compile -> Verify IR + Re-lifted G-code -> Offline 3D Preview
+    # 5. Compile -> Verify IR + Re-lifted G-code
     compiled = patched.compile(enable_cooling_pass=True, auto_fan=True)
     report = patched.verify(compiled)
     print(report.summary())
@@ -182,12 +181,9 @@ def main() -> None:
     assert relifted["ok"], f"Re-lift verification failed: {relifted['errors']}"
 
     out_gcode = out_dir / "01_hybrid_nonplanar_splice.gcode"
-    out_html = out_dir / "01_hybrid_nonplanar_splice.html"
     compiled.save(out_gcode)
-    compiled.preview(out_html, report=report, title="Hybrid Non-Planar Grip Splice + Seam Patch")
     print(f"Re-lift check: PASS ({len(relifted['errors'])} errors, {len(relifted['warnings'])} warnings)")
-    print(f"Wrote G-code:  {out_gcode}")
-    print(f"Wrote preview: {out_html}")
+    print(f"Wrote G-code:  {out_gcode} (open in OrcaSlicer to inspect)")
 
 
 if __name__ == "__main__":

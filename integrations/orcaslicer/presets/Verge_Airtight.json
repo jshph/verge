@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#1E90FF"
+  ],
+  "filament_settings_id": [
+    "Verge: Airtight"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:AIRTIGHT\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Airtight",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

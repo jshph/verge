@@ -5,7 +5,7 @@
 # [tool.orcaslicer.plugin]
 # id = "verge_gcode_postprocessor"
 # name = "Verge G-code Verifier & Post-Processor"
-# description = "1-click in-process physical G-code safety verifier and post-processor (BrickLayers, overhang reversal, parametric auto-fan) powered by verge-3d."
+# description = "1-click in-process Paint-to-Texture/Fix, physical G-code verifier, and post-processor powered by verge-3d."
 # author = "Verge"
 # version = "0.2.0"
 # ///
@@ -141,6 +141,7 @@ def _run_verge_in_process(
     *,
     label: str,
     compile_kwargs: Mapping[str, Any] | None = None,
+    apply_painted: bool = False,
 ) -> "orca.ExecutionResult":
     """Execute Verge in-process on `gcode_path` and return an `orca.ExecutionResult`."""
     if not gcode_path:
@@ -160,22 +161,35 @@ def _run_verge_in_process(
         return orca.ExecutionResult.failure(str(exc))
 
     try:
-        prog = vg.Program.load(target)
-        if compile_kwargs is None:
+        paint_summary = ""
+        if apply_painted:
+            prog, paint_report = vg.Program.apply_painted(target)
+            paint_summary = (
+                f"Painted: {paint_report.get('painted_paths', 0)} path(s), "
+                f"{paint_report.get('stripped_toolchanges', 0)} virtual toolchange(s) stripped"
+            )
+        else:
+            prog = vg.Program.load(target)
+
+        if compile_kwargs is None and not apply_painted:
             report = prog.verify()
             msg = _format_report_message(label, prog, report)
             if not report.ok:
                 return orca.ExecutionResult.failure(msg)
             return orca.ExecutionResult.success(msg)
 
-        compiled = prog.compile(**dict(compile_kwargs))
+        compiled = prog.compile(**dict(compile_kwargs or {}))
         report = prog.verify(compiled)
         if not report.ok:
             msg = _format_report_message(label, prog, report, wrote=False)
+            if paint_summary:
+                msg = f"{paint_summary}\n{msg}"
             return orca.ExecutionResult.failure(msg)
 
         _atomic_write_gcode(target, compiled.gcode)
         msg = _format_report_message(label, prog, report, wrote=True)
+        if paint_summary:
+            msg = f"{paint_summary}\n{msg}"
         return orca.ExecutionResult.success(msg)
     except Exception as exc:
         return orca.ExecutionResult.failure(f"{label} failed: {exc}")
@@ -186,6 +200,7 @@ class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase
 
     _display_name: str = "Verge"
     _compile_kwargs: Mapping[str, Any] | None = None
+    _apply_painted: bool = False
 
     def get_name(self) -> str:
         return self._display_name
@@ -197,7 +212,14 @@ class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase
             ctx.gcode_path,
             label=self._display_name,
             compile_kwargs=self._compile_kwargs,
+            apply_painted=self._apply_painted,
         )
+
+
+class VergePaintCapability(_VergePostProcessCapabilityBase):
+    _display_name = "Verge: Apply Painted Textures & Fixes + Verify"
+    _compile_kwargs = {"enable_cooling_pass": True, "auto_fan": True}
+    _apply_painted = True
 
 
 class VergeVerifyCapability(_VergePostProcessCapabilityBase):
@@ -222,6 +244,7 @@ class VergeOverhangsAutoFanCapability(_VergePostProcessCapabilityBase):
 @orca.plugin
 class VergePlugin(orca.base):
     def register_capabilities(self):
+        orca.register_capability(VergePaintCapability)
         orca.register_capability(VergeVerifyCapability)
         orca.register_capability(VergeBricklayersCapability)
         orca.register_capability(VergeOverhangsAutoFanCapability)

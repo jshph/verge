@@ -137,15 +137,15 @@ fn read_all_zip_entries(path: &Path) -> HashMap<String, ArchiveEntry> {
 }
 
 #[test]
-fn test_3mf_check_and_preview() {
+fn test_3mf_check() {
     let bin = env!("CARGO_BIN_EXE_verge");
-    let tmp = unique_tmp_dir("check_preview");
+    let tmp = unique_tmp_dir("check");
     let path = tmp.join("part.gcode.3mf");
 
     let gcode = sample_bambu_p1s_gcode("plate1");
     write_synthetic_3mf(&path, &[("Metadata/plate_1.gcode", &gcode)]);
 
-    // 1. `verge check` on .gcode.3mf
+    // `verge check` on .gcode.3mf
     let chk = Command::new(bin)
         .args(["check", path.to_str().unwrap(), "--json"])
         .output()
@@ -159,28 +159,6 @@ fn test_3mf_check_and_preview() {
     let parsed: serde_json::Value =
         serde_json::from_str(&chk_stdout).expect("check --json output should be valid JSON");
     assert_eq!(parsed["report"]["ok"], serde_json::Value::Bool(true));
-
-    // 2. `verge preview` on .gcode.3mf
-    let preview_html_path = tmp.join("preview.html");
-    let prev = Command::new(bin)
-        .args([
-            "preview",
-            path.to_str().unwrap(),
-            "-o",
-            preview_html_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run verge preview on .gcode.3mf");
-    assert!(
-        prev.status.success(),
-        "verge preview on .gcode.3mf failed: {}",
-        String::from_utf8_lossy(&prev.stderr)
-    );
-    let html = fs::read_to_string(&preview_html_path).expect("read preview.html");
-    assert!(
-        html.contains("<canvas"),
-        "preview HTML from .gcode.3mf must contain <canvas"
-    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

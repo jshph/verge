@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#2E8B7D"
+  ],
+  "filament_settings_id": [
+    "Verge: Scales"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:TEXTURE=scales\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Scales",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

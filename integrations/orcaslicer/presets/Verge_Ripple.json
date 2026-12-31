@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#7B5EA7"
+  ],
+  "filament_settings_id": [
+    "Verge: Ripple"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:TEXTURE=ripple\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Ripple",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

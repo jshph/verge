@@ -1,7 +1,6 @@
 """Tests for Verge Wave 2 Python API features:
 - Program.from_gcode (preamble/epilogue preservation + auto-inferred machine)
 - Program.splice_z (hybrid slicing Z-band replacement)
-- Program.preview / Compiled.preview (HTML5 3D canvas viewer)
 - Machine.prusa_mk4, Machine.default_recipe, Recipe.for_material
 - Program.deform_z automatic segment subdivision on long edges
 """
@@ -116,31 +115,6 @@ def test_program_splice_z_hybrid_slicing() -> None:
     compiled = spliced.compile()
     assert "START_HYBRID_PREAMBLE" in compiled.gcode
     assert "END_HYBRID_EPILOGUE" in compiled.gcode
-
-
-def test_compiled_and_program_preview_html(tmp_path: FsPath) -> None:
-    box = pc.Region.rect(20.0, 20.0)
-    prog = pc.Program(
-        [
-            box.to_path(z=0.20, role="outer_wall", feature_id="box_l0", layer=0, closed=True),
-            box.to_path(z=0.40, role="outer_wall", feature_id="box_l1", layer=1, closed=True),
-        ],
-        machine=pc.Machine.a1_mini(),
-    )
-    compiled = prog.compile()
-    report = prog.verify(compiled)
-
-    out_file = tmp_path / "preview.html"
-    html = compiled.preview(path=out_file, title="Wave2 Preview")
-
-    assert "<canvas" in html
-    assert "Wave2 Preview" in html
-    assert out_file.is_file()
-    assert out_file.read_text(encoding="utf-8") == html
-
-    prog_html = prog.preview(report=report, title="Direct Program Preview")
-    assert "<canvas" in prog_html
-    assert "Direct Program Preview" in prog_html
 
 
 def test_prusa_mk4_and_material_recipes() -> None:
@@ -292,19 +266,3 @@ def test_program_splice_z_accepts_path_list() -> None:
     assert "base_layer_3" in feature_ids
     assert spliced.preamble_raw == base.preamble_raw
     assert spliced.epilogue_raw == base.epilogue_raw
-
-
-def test_repr_html_on_program_and_compiled() -> None:
-    box = pc.Region.rect(16.0, 16.0)
-    prog = pc.Program(
-        [box.to_path(z=0.20, layer=0, closed=True)],
-        machine=pc.Machine.a1_mini(),
-    )
-    compiled = prog.compile()
-
-    prog_iframe = prog._repr_html_()
-    comp_iframe = compiled._repr_html_()
-    assert prog_iframe.startswith("<iframe ")
-    assert "srcdoc=" in prog_iframe
-    assert comp_iframe.startswith("<iframe ")
-    assert "srcdoc=" in comp_iframe

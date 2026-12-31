@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#8B5A2B"
+  ],
+  "filament_settings_id": [
+    "Verge: Oak"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:TEXTURE=oak\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Oak",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

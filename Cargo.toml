@@ -11,19 +11,19 @@ categories = ["command-line-utilities", "science::robotics", "simulation"]
 exclude = ["crates/", "docs/", "examples/"]
 
 [features]
-default = ["preview"]
+default = ["cli"]
 gym = []
-preview = ["dep:zip", "dep:md-5"]
-full = ["gym", "preview"]
+cli = ["dep:zip", "dep:md-5"]
+full = ["gym", "cli"]
 
 [[bin]]
 name = "verge"
 path = "src/main.rs"
-required-features = ["preview"]
+required-features = ["cli"]
 
 [[test]]
 name = "threemf_tests"
-required-features = ["preview"]
+required-features = ["cli"]
 
 [[test]]
 name = "hillclimb_benchmarks"

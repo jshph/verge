@@ -1,6 +1,6 @@
 ---
 name: verge
-description: "Lint, surgically patch, post-process, preview, splice, and programmatically author 3D printing toolpaths with verge. Use when checking or fixing .gcode/.bgcode/.gcode.3mf files, adding OrcaSlicer/PrusaSlicer post-processing passes, scripting non-planar or variable-width prints, or splicing custom toolpaths into an existing sliced part."
+description: "Lint, paint-to-texture, surgically patch, post-process, splice, and programmatically author 3D printing toolpaths with verge. Use when checking or fixing .gcode/.bgcode/.gcode.3mf files, applying OrcaSlicer painted textures/fixes or post-processing passes, scripting non-planar or variable-width prints, or splicing custom toolpaths into an existing sliced part."
 ---
 
 # Verge: Verified 3D Printing Toolpaths
@@ -9,20 +9,22 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
 
 ## Pick the right workflow
 
-1. **Lint, inspect, or preview an existing sliced file (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with the CLI:
+1. **Lint or inspect an existing sliced file (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with the CLI:
    ```sh
    verge check plate.gcode.3mf --json
-   verge preview plate.gcode.3mf -o preview.html
    verge machine list
    verge machine dump cc2-cosmos --material petg > my_machine.json
    ```
    - `verge check` auto-infers the printer and material from slicer headers / `SLIC3R_*` env vars and exits `0` on pass, `1` on physical errors.
 
-2. **Surgically fix a localized defect (`verge patch`) or add slicer passes (`verge postprocess`)** — both support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
+2. **Apply OrcaSlicer painted textures/fixes, surgically patch (`verge patch`), or add slicer passes (`verge postprocess`)** — all support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
    ```sh
+   # Paint-to-Texture & Paint-to-Fix (OrcaSlicer virtual filaments like "Verge: Oak" or "; VERGE:TEXTURE=oak"):
+   verge postprocess --apply-painted --auto-fan plate.gcode.3mf -o textured.gcode.3mf
+
    # Localized repair by 3D point (--at/--radius), --z-band, --box, or --feature:
    verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
-   verge patch part.gcode.3mf --z-band 4.0..8.0 --fix weak-layer --temp-delta 5 --preview fixed.html -o fixed.gcode.3mf
+   verge patch part.gcode.3mf --z-band 4.0..8.0 --fix weak-layer --temp-delta 5 -o fixed.gcode.3mf
 
    # Whole-file post-processing passes:
    verge postprocess --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop \
@@ -30,7 +32,7 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
    ```
    - `--fix` presets: `overhang`, `stringing`, `seam`, `bridge`, `ringing`, `weak-layer`, `under-extrusion`, `over-extrusion` (combinable with `--speed-scale`, `--fan`, `--fan-lead`, `--flow-scale`, `--wipe`, `--scarf`, `--z-hop`, `--accel`, `--temp-delta`).
 
-3. **Modify part of a real sliced print (hybrid slicing — prefer this over coding a whole part from scratch)** — load the slicer file in Python, script only the custom region, splice or patch it, verify, and preview:
+3. **Modify part of a real sliced print (hybrid slicing — prefer this over coding a whole part from scratch)** — load the slicer file in Python (or `vg.Program.apply_painted("part.gcode.3mf")`), script only the custom region, splice or patch it, verify, and save:
    ```python
    import verge as vg
 
@@ -58,7 +60,7 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
 Always loop until `report.ok` is true before returning G-code:
 1. Run `report = prog.verify(compiled)` (Python) or `verge check <file> --json` (CLI).
 2. If `not report.ok`, inspect each error's `code`, `node_index`, `location_xyz`, and `message`, adjust the generating parameters/geometry (see the error-to-fix table in [references/python-api.md](references/python-api.md)), and re-verify.
-3. Once `report.ok` is true, generate an offline 3D preview (`compiled.preview("preview.html", report=report)` or `verge preview`) and report the print time, peak volumetric flow, and any remaining warnings to the user.
+3. Once `report.ok` is true, save the verified `.gcode`/`.gcode.3mf` (ready to inspect in OrcaSlicer's Preview tab) and report the print time, peak volumetric flow, and any remaining warnings to the user.
 
 ## Mistakes that break prints
 
@@ -67,4 +69,4 @@ Always loop until `report.ok` is true before returning G-code:
 - **Contracts belong on `Path`, not `Program`:** Pass `contracts=[vg.Contract.airtight()]` to `vg.Path(...)` or `Region.to_path(...)`; `vg.Program(...)` does not accept a `contracts` keyword argument.
 - **Uncompensated non-planar slopes:** Always keep `auto_layer_height=True` and `max_seg_len=1.0` (the defaults) in `Program.deform_z(...)` so long straight edges subdivide cleanly and extrusion volume adapts to local Z spacing.
 - **Stripping printer startup/shutdown:** Never manually rebuild start/end G-code when modifying a sliced file; `Program.load()` + `splice_z()` / `patch_at()` / `patch_z()` preserve `preamble_raw`, `epilogue_raw`, `PRINT_START`, homing, bed mesh, and Bambu AMS blocks verbatim.
-- **Unprinted assumptions:** Passing `verge check` guarantees geometric, kinematic, flow, and thermal-model safety—not bed adhesion or filament dryness. Always tell the user to inspect `preview.html` before printing.
+- **Unprinted assumptions:** Passing `verge check` guarantees geometric, kinematic, flow, and thermal-model safety—not bed adhesion or filament dryness. Always tell the user to inspect the output in OrcaSlicer before printing.

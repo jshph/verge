@@ -1,0 +1,18 @@
+{
+  "compatible_printers": [],
+  "filament_colour": [
+    "#E08E26"
+  ],
+  "filament_settings_id": [
+    "Verge: Fix Overhang"
+  ],
+  "filament_start_gcode": [
+    "; VERGE:FIX=overhang\n"
+  ],
+  "from": "User",
+  "inherits": "Generic PLA",
+  "is_custom_defined": "0",
+  "name": "Verge: Fix Overhang",
+  "type": "filament",
+  "version": "2.2.0.4"
+}

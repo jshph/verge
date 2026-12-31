@@ -1,6 +1,55 @@
 # Verge Slicer Integration (OrcaSlicer, PrusaSlicer, Bambu Studio, Elegoo Slicer, Creality Print)
 
-Run Verge's physical G-code safety verifier and safe post-processing passes (BrickLayers, overhang reversal, parametric auto-fan, 3D HTML5 preview) directly from your slicer.
+Paint surface textures and targeted physical fixes directly onto your 3D models in OrcaSlicer, and run Verge's physical G-code safety verifier and post-processing passes (Paint-to-Texture, Paint-to-Fix, BrickLayers, overhang reversal, parametric auto-fan) right inside your slicer.
+
+---
+
+## Paint-to-Texture & Paint-to-Fix in OrcaSlicer (5-Step Guide)
+
+Use OrcaSlicer's built-in Color Painting tool as a brush for Verge's procedural textures and physical toolpath fixes — even on a **single-extruder printer**.
+
+### Step 1 — Install Verge in OrcaSlicer
+
+Choose **either**:
+- **OrcaSlicer 2.5.0+ (Recommended):** Install the 1-click native plugin `integrations/orcaslicer/verge_orca_plugin.py` (see [Option A](#option-a-1-click-orcaslicer-250-native-plugin-recommended--zero-cli-required)), **or**
+- **Any OrcaSlicer version (2.3 / 2.4 / 2.5+):** Add `verge postprocess --apply-painted` (via `verge_postprocess.py --apply-painted`) to **Process (Advanced) → Others → Post-processing scripts** (see [Option B](#option-b-classic-post-processing-script-all-slicers--all-orcaslicer-versions)).
+
+### Step 2 — Import a Verge Virtual Filament Preset
+
+Go to **File → Import → Import Configs...** and select any of the ready-to-import presets in [`integrations/orcaslicer/presets/`](presets/):
+
+| Preset File | Filament Name | Swatch | Directive (`filament_start_gcode`) | Effect on Painted Regions |
+|---|---|---|---|---|
+| [`Verge_Oak.json`](presets/Verge_Oak.json) | `Verge: Oak` | `#8B5A2B` | `; VERGE:TEXTURE=oak` | Procedural oak wood-grain surface texture |
+| [`Verge_Knurl.json`](presets/Verge_Knurl.json) | `Verge: Knurl` | `#4A6FA5` | `; VERGE:TEXTURE=knurl` | Diamond-knurled grip texture |
+| [`Verge_Scales.json`](presets/Verge_Scales.json) | `Verge: Scales` | `#2E8B7D` | `; VERGE:TEXTURE=scales` | Overlapping organic scale texture |
+| [`Verge_Ripple.json`](presets/Verge_Ripple.json) | `Verge: Ripple` | `#7B5EA7` | `; VERGE:TEXTURE=ripple` | Smooth wave / ripple surface texture |
+| [`Verge_Fix_Overhang.json`](presets/Verge_Fix_Overhang.json) | `Verge: Fix Overhang` | `#E08E26` | `; VERGE:FIX=overhang` | Overhang reversal + targeted cooling fix |
+| [`Verge_Airtight.json`](presets/Verge_Airtight.json) | `Verge: Airtight` | `#1E90FF` | `; VERGE:AIRTIGHT` | Airtight / watertight wall overlap & seam sealing |
+
+> **Manual alternative:** Instead of importing a JSON preset, add a 2nd filament slot in OrcaSlicer, name it e.g. `Verge: Oak`, and paste `; VERGE:TEXTURE=oak` into **Filament Settings → Filament G-code → Filament start G-code**.
+
+### Step 3 — Disable Purge for Single-Extruder Printers
+
+In your project's filament and process settings:
+1. Disable **Prime Tower** (**Others → Prime tower → Enable** = unchecked).
+2. Click **Flushing volumes** and set all purge volumes to **`0`**.
+
+Because Verge strips virtual toolchanges before printing, your single-extruder printer will print everything continuously with one spool.
+
+### Step 4 — Paint Your Model (`N`)
+
+1. Select your model on the build plate and press **`N`** to open **Color Painting**.
+2. Pick a Verge virtual filament (e.g. `Verge: Oak` or `Verge: Fix Overhang`) and paint any faces or regions you want textured or fixed.
+
+### Step 5 — Click **Slice plate** & Inspect in OrcaSlicer's Preview Tab
+
+Click **Slice plate**. During post-processing, Verge automatically:
+- Strips the virtual toolchange commands so single-extruder printers never pause or purge,
+- Applies the non-planar / variable-width texture or physical fix exclusively to the painted regions, and
+- Verifies 3D nozzle collision, kinematics, and volumetric flow safety before writing the G-code back atomically.
+
+OrcaSlicer's own **60 FPS Preview tab** immediately displays the sculpted 3D toolpaths — no external viewer needed.
 
 ---
 
@@ -26,7 +75,7 @@ OrcaSlicer **2.5.0+** includes an embedded CPython runtime and PEP 723 plugin de
 1. Open **File → Plugins**, click the dropdown next to **Browse plugins**, and select **Install local plugin** (or copy `verge_orca_plugin.py` into `<OrcaSlicer data_dir>/orca_plugins/`).
 2. Select `integrations/orcaslicer/verge_orca_plugin.py` and enable the plugin — OrcaSlicer automatically installs `verge-3d>=0.2.0` from PyPI.
 3. In **Process Settings** (Advanced) → **Others** → **Slicing Pipeline Plugin** (`slicing_pipeline_plugin`), pick the Verge capability you want to run.
-4. Slice as normal — Verge executes in-process during `psGCodePostProcess`.
+4. Slice as normal — Verge executes in-process during `psGCodePostProcess` and OrcaSlicer renders the resulting toolpaths in its Preview tab.
 
 ---
 
@@ -59,14 +108,14 @@ The slicer automatically appends the exported G-code file path as the final argu
 #### macOS / Linux
 
 ```bash
+# Paint-to-Texture & Paint-to-Fix (strips virtual toolchanges, applies painted textures/fixes, verifies)
+/usr/bin/python3 /path/to/verge/integrations/orcaslicer/verge_postprocess.py --apply-painted
+
 # Verify only (audit G-code safety without modifying the file)
 /usr/bin/python3 /path/to/verge/integrations/orcaslicer/verge_postprocess.py --verify-only
 
 # BrickLayers + reverse overhangs + parametric auto-fan (verified before write)
 /usr/bin/python3 /path/to/verge/integrations/orcaslicer/verge_postprocess.py --bricklayers --reverse-overhangs --auto-fan
-
-# Verify + generate a 3D HTML5 preview (<file>.verge.html) beside the G-code
-/usr/bin/python3 /path/to/verge/integrations/orcaslicer/verge_postprocess.py --verify-only --preview
 ```
 
 > **macOS note:** If using Homebrew Python, use `/opt/homebrew/bin/python3` (Apple Silicon) or `/usr/local/bin/python3` (Intel).
@@ -74,25 +123,24 @@ The slicer automatically appends the exported G-code file path as the final argu
 #### Windows
 
 ```bat
-"C:\Program Files\Python312\python.exe" "C:\path\to\verge\integrations\orcaslicer\verge_postprocess.py" --verify-only
+"C:\Program Files\Python312\python.exe" "C:\path\to\verge\integrations\orcaslicer\verge_postprocess.py" --apply-painted
 ```
 
-With transforms + preview:
+With BrickLayers + overhang reversal + auto-fan:
 
 ```bat
-"C:\Program Files\Python312\python.exe" "C:\path\to\verge\integrations\orcaslicer\verge_postprocess.py" --bricklayers --reverse-overhangs --auto-fan --preview
+"C:\Program Files\Python312\python.exe" "C:\path\to\verge\integrations\orcaslicer\verge_postprocess.py" --bricklayers --reverse-overhangs --auto-fan
 ```
 
 ### Preset Flags
 
 | Flag | Effect |
 |---|---|
+| `--apply-painted` | Strips virtual filament toolchanges and applies painted `; VERGE:...` textures and fixes. |
 | `--verify-only` | Audits G-code safety without modifying the file. |
 | `--bricklayers` | Staggers alternating intermediate inner walls by `+0.5 * layer_height`. |
 | `--reverse-overhangs` | Reverses overhang paths on odd layers to cancel curling torque. |
 | `--auto-fan` | Enables parametric feature-aware cooling fan control. |
-| `--preview` | Writes a self-contained 3D HTML5 preview (`<stem>.verge.html`) beside the G-code. |
-| `--preview=/path/out.html` | Writes the 3D HTML5 preview to an explicit path. |
 | `--machine <preset>` | Optional override (`a1-mini`, `p1s`, `voron`, `prusa-mk4`, `cc2-cosmos`, or `.json`). |
 | `--material <mat>` | Optional override (`pla`, `petg`, `abs`, `tpu`). |
 
