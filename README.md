@@ -2,6 +2,9 @@
 
 *Named for the horological **verge**—the escapement that governs discrete mechanical motion—and the physical **verge** (boundary) of safe machine limits.*
 
+![Non-planar variable-width oak grain swatch printed directly from Verge G-code](docs/images/nonplanar_oak_swatch.jpg)
+*20 × 20 mm non-planar + variable-width (`0.30–0.67 mm`) oak grain swatch printed in matte gray PLA directly from Python via Verge—no STL, no slicer ([`examples/python/03_nonplanar_oak_swatch_cc2.py`](examples/python/03_nonplanar_oak_swatch_cc2.py)).*
+
 Fast, single-binary **G-code safety linter**, **OrcaSlicer / PrusaSlicer post-processor**, **offline 3D previewer**, and **Python / Rust programmable toolpath compiler**.
 
 `verge` complements your mesh slicer—catching bed/exclusion violations, modal leaks, volumetric flow overruns, thermal weld failures, and 3D printhead collisions in milliseconds, or letting you script and splice non-planar and variable-width toolpaths directly in Python or Rust.
