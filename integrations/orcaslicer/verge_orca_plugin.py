@@ -196,30 +196,55 @@ def _run_verge_in_process(
 
 
 class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase):
-    """Shared base for Verge capabilities hooked into `psGCodePostProcess`."""
+    """Shared base for Verge capabilities hooked into OrcaSlicer 2.5+ slicing steps."""
 
     _display_name: str = "Verge"
     _compile_kwargs: Mapping[str, Any] | None = None
     _apply_painted: bool = False
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._live_objects: list[str] = []
+
     def get_name(self) -> str:
         return self._display_name
 
+    def _inspect_live_slicing_graph(self, ctx: Any) -> None:
+        """Best-effort inspection of `ctx.object` / `ctx.print` at `posPerimeters`."""
+        obj = getattr(ctx, "object", None)
+        if obj is not None:
+            name = getattr(obj, "name", None)
+            if isinstance(name, str) and name and name not in self._live_objects:
+                self._live_objects.append(name)
+
     def execute(self, ctx) -> "orca.ExecutionResult":
+        pos_perimeters = getattr(orca.slicing.Step, "posPerimeters", None)
+        if pos_perimeters is not None and ctx.step == pos_perimeters:
+            self._inspect_live_slicing_graph(ctx)
+            return orca.ExecutionResult.success()
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
             return orca.ExecutionResult.success()
-        return _run_verge_in_process(
+        res = _run_verge_in_process(
             ctx.gcode_path,
             label=self._display_name,
             compile_kwargs=self._compile_kwargs,
             apply_painted=self._apply_painted,
         )
+        self._live_objects.clear()
+        return res
 
 
 class VergePaintCapability(_VergePostProcessCapabilityBase):
     _display_name = "Verge: Apply Painted Textures & Fixes + Verify"
     _compile_kwargs = {"enable_cooling_pass": True, "auto_fan": True}
     _apply_painted = True
+
+
+class VergeDisplacedSafetyCapability(_VergePostProcessCapabilityBase):
+    """Downstream physics verifier + parametric auto-fan for Orca's native Texture Displacement & Fuzzy Skin."""
+
+    _display_name = "Verge: Verify Displaced / Fuzzy Skin + Auto-Fan"
+    _compile_kwargs = {"enable_cooling_pass": True, "auto_fan": True}
 
 
 class VergeVerifyCapability(_VergePostProcessCapabilityBase):
@@ -245,6 +270,7 @@ class VergeOverhangsAutoFanCapability(_VergePostProcessCapabilityBase):
 class VergePlugin(orca.base):
     def register_capabilities(self):
         orca.register_capability(VergePaintCapability)
+        orca.register_capability(VergeDisplacedSafetyCapability)
         orca.register_capability(VergeVerifyCapability)
         orca.register_capability(VergeBricklayersCapability)
         orca.register_capability(VergeOverhangsAutoFanCapability)

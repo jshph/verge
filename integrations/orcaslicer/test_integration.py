@@ -468,12 +468,14 @@ def test_orca_25_plugin_registers_capabilities_and_skips_other_steps() -> None:
     plugin_mod.VergePlugin().register_capabilities()
     assert stub_orca._registered_capabilities == [
         plugin_mod.VergePaintCapability,
+        plugin_mod.VergeDisplacedSafetyCapability,
         plugin_mod.VergeVerifyCapability,
         plugin_mod.VergeBricklayersCapability,
         plugin_mod.VergeOverhangsAutoFanCapability,
     ]
 
     assert "Painted" in plugin_mod.VergePaintCapability().get_name()
+    assert "Displaced" in plugin_mod.VergeDisplacedSafetyCapability().get_name()
     assert "Pre-Flight Safety" in plugin_mod.VergeVerifyCapability().get_name()
     assert "BrickLayers" in plugin_mod.VergeBricklayersCapability().get_name()
     assert "Reverse Overhangs" in plugin_mod.VergeOverhangsAutoFanCapability().get_name()

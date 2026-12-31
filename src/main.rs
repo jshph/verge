@@ -1498,7 +1498,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
         let verification = if opt_verify || report_path.is_some() || as_json {
             let rep = verify_program(&prog, Some(&compiled), None);
-            if !rep.ok {
+            if opt_verify && !rep.ok {
                 all_ok = false;
             }
             Some(rep)

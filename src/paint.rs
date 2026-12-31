@@ -1621,6 +1621,12 @@ pub struct WhereSelector {
     pub object: Option<String>,
     #[serde(default)]
     pub feature: Option<String>,
+    /// Case-insensitive substring match against painted `provenance.source_tag` (`verge_paint:<label>`).
+    #[serde(default)]
+    pub painted: Option<String>,
+    /// Match paths extruded under a specific tool / filament slot (`0`, `1`, `2`, ...).
+    #[serde(default)]
+    pub tool: Option<u8>,
 }
 
 /// Regions and features to keep smooth (masked out) during an operation.
@@ -2025,6 +2031,8 @@ struct ResolvedOp {
     at: Option<(Vec3, f64)>,
     object: Option<String>,
     feature: Option<String>,
+    painted: Option<String>,
+    tool: Option<u8>,
     keep_smooth_holes: bool,
     keep_smooth_overhangs: bool,
     exclude_box: Option<(Vec3, Vec3)>,
@@ -2249,6 +2257,8 @@ pub fn apply_spec_to_program(
             at,
             object: op.r#where.object.clone(),
             feature: op.r#where.feature.as_ref().map(|s| s.to_ascii_lowercase()),
+            painted: op.r#where.painted.as_ref().map(|s| s.to_ascii_lowercase()),
+            tool: op.r#where.tool,
             keep_smooth_holes: op.keep_smooth.holes,
             keep_smooth_overhangs: op.keep_smooth.overhangs_deg.is_some(),
             exclude_box,
@@ -2266,6 +2276,7 @@ pub fn apply_spec_to_program(
     // 3. Execute each operation in order and collect placement audit metrics.
     for (op_idx, rop) in resolved_ops.iter().enumerate() {
         let mut active_obj: Option<String> = None;
+        let mut active_tool: u8 = 0;
         let mut matched_paths = 0usize;
         let mut textured_area_mm2 = 0.0_f64;
         let mut min_b = [f64::INFINITY; 3];
@@ -2284,6 +2295,10 @@ pub fn apply_spec_to_program(
 
         for (node_idx, node) in program.nodes.iter_mut().enumerate() {
             match node {
+                IRNode::ToolChange(tc) => {
+                    active_tool = tc.tool_index;
+                    continue;
+                }
                 IRNode::RawPassthrough { label, lines } if label == "exclude_object" => {
                     for line in lines {
                         match parse_exclude_object_event(line) {
@@ -2317,6 +2332,21 @@ pub fn apply_spec_to_program(
                             .to_ascii_lowercase()
                             .contains(feat_sub)
                         {
+                            continue;
+                        }
+                    }
+
+                    // Painted label filter (`provenance.source_tag` = `verge_paint:<label>`)
+                    if let Some(ref paint_sub) = rop.painted {
+                        let tag = path.provenance.source_tag.to_ascii_lowercase();
+                        if !tag.starts_with("verge_paint:") || !tag.contains(paint_sub) {
+                            continue;
+                        }
+                    }
+
+                    // Tool / filament slot filter
+                    if let Some(target_tool) = rop.tool {
+                        if active_tool != target_tool {
                             continue;
                         }
                     }
