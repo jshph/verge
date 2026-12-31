@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "verge-3d"
-version = "0.5.2"
+version = "0.5.3"
 requires-python = ">=3.10"
 description = "Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer (Rust/PyO3)"
 license = { text = "MIT" }

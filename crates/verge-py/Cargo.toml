@@ -2,7 +2,7 @@
 
 [package]
 name = "verge-py"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "PyO3 native Python extension for Verge Semantic Toolpath IR"
 license = "MIT"
