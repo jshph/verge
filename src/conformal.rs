@@ -1038,6 +1038,47 @@ fn extract_surface_regions(
                 // strictly above `z_max + 0.35` are excluded.
                 let local_obs_z = build_local_obstacle_grid(grid, mesh, z_min, z_max);
 
+                // Close tiny 1-2 cell micro-cliff pinholes (>81 deg vertical facets inside
+                // granular textures like Bark/Rock) ONLY where solid mesh geometry exists
+                // (`local_obs_z[idx].is_finite()`). True bolt holes have `local_obs_z == -INF`
+                // and are never closed.
+                for _pass in 0..2 {
+                    let prev = z_raw.clone();
+                    let mut filled = 0usize;
+                    for iy in 1..grid.ny.saturating_sub(1) {
+                        for ix in 1..grid.nx.saturating_sub(1) {
+                            let idx = iy * grid.nx + ix;
+                            if prev[idx].is_finite() || !local_obs_z[idx].is_finite() {
+                                continue;
+                            }
+                            let mut sum = 0.0;
+                            let mut cnt = 0usize;
+                            for dy in -1isize..=1 {
+                                for dx in -1isize..=1 {
+                                    if dx == 0 && dy == 0 {
+                                        continue;
+                                    }
+                                    let n_idx = (iy as isize + dy) as usize * grid.nx
+                                        + (ix as isize + dx) as usize;
+                                    let zv = prev[n_idx];
+                                    if zv.is_finite() {
+                                        sum += zv;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt >= 6 {
+                                z_raw[idx] = (sum / cnt as f64).min(local_obs_z[idx]);
+                                cell_count += 1;
+                                filled += 1;
+                            }
+                        }
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                }
+
                 // Apply morphological nozzle-envelope upper filter (also caps internal micro-cliff
                 // slopes to `max_slope_deg` via smooth morphological dilation instead of punching holes).
                 let (z_printable, nozzle_clipped_cells) = apply_nozzle_envelope_filter(
@@ -1176,7 +1217,11 @@ fn apply_nozzle_envelope_filter(
 ) -> (Vec<f64>, usize) {
     let tip_r = ph.tip_radius.max(nozzle_d * 1.1);
     let tan_max_slope = max_slope_deg.clamp(5.0, 75.0).to_radians().tan();
-    let tan_cone = ph.cone_angle_deg.to_radians().tan().min(tan_max_slope).max(0.15);
+    // Apply a 0.78 safety margin on internal cone ramp slope so bilinear grid interpolation
+    // between 0.30 mm cells never overshoots the verifier's physical nozzle cone on steep ridges.
+    let tan_cone = (ph.cone_angle_deg.to_radians().tan() * 0.78)
+        .min(tan_max_slope)
+        .max(0.15);
     // Cap the external-obstacle clearance ramp slope so even across consecutive morph layers
     // (layer k-1 at uphill edge vs layer k at downhill edge within tip_radius), the flat
     // nozzle tip never scrapes the previous layer's ramp.
@@ -1204,7 +1249,7 @@ fn apply_nozzle_envelope_filter(
                 let h_cone = if dist <= tip_r {
                     tip_tol
                 } else {
-                    ph.clearance_z(dist).min((dist - tip_r) * tan_cone) + tip_tol
+                    ph.clearance_z(dist).min((dist - tip_r) * tan_cone)
                 };
                 kernel.push((dx, dy, dist, h_cone));
             }
@@ -3555,7 +3600,91 @@ pub fn apply_conformal_top_skin(
                     return 0;
                 }
                 let mut total_added = 0usize;
-                for (_band_id, band_paths) in by_band {
+                for (_band_id, mut band_paths) in by_band {
+                    // All paths inside one Z-band lie within `band_h` of each other in Z.
+                    // Order them by greedy nearest-neighbor (reversing open paths when end is closer)
+                    // to eliminate cross-part zigzag travel while keeping strict band-by-band Z safety.
+                    if band_paths.len() > 2 {
+                        let mut ordered: Vec<ExtrudePath> = Vec::with_capacity(band_paths.len());
+                        let mut used = vec![false; band_paths.len()];
+                        // Start with the path having the lowest starting Z
+                        let first_idx = band_paths
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                let za = a.points.first().map_or(0.0, |p| p[2]);
+                                let zb = b.points.first().map_or(0.0, |p| p[2]);
+                                za.total_cmp(&zb)
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        used[first_idx] = true;
+                        let mut cur_end = band_paths[first_idx].end();
+                        ordered.push(band_paths[first_idx].clone());
+                        for _ in 1..band_paths.len() {
+                            // Never visit a path whose mean Z is > 0.015 mm above the lowest remaining
+                            // path in this band, preventing flat-nozzle-tip scraping (0.02 mm) while
+                            // keeping greedy nearest-neighbor travel order across the plate.
+                            let min_rem_z = band_paths
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, ep)| !used[*i] && !ep.points.is_empty())
+                                .map(|(_, ep)| {
+                                    ep.points.iter().map(|p| p[2]).sum::<f64>()
+                                        / ep.points.len() as f64
+                                })
+                                .fold(f64::INFINITY, f64::min);
+                            let mut best_i = None;
+                            let mut best_d = f64::INFINITY;
+                            let mut best_rev = false;
+                            for (i, ep) in band_paths.iter().enumerate() {
+                                if used[i] || ep.points.is_empty() {
+                                    continue;
+                                }
+                                let z_mean = ep.points.iter().map(|p| p[2]).sum::<f64>()
+                                    / ep.points.len() as f64;
+                                if z_mean > min_rem_z + 0.015 {
+                                    continue;
+                                }
+                                let d_fwd = dist2([cur_end[0], cur_end[1]], [ep.start()[0], ep.start()[1]]);
+                                if d_fwd < best_d {
+                                    best_d = d_fwd;
+                                    best_i = Some(i);
+                                    best_rev = false;
+                                }
+                                if !ep.closed {
+                                    let d_rev = dist2([cur_end[0], cur_end[1]], [ep.end()[0], ep.end()[1]]);
+                                    if d_rev < best_d {
+                                        best_d = d_rev;
+                                        best_i = Some(i);
+                                        best_rev = true;
+                                    }
+                                }
+                            }
+                            if let Some(bi) = best_i {
+                                used[bi] = true;
+                                let mut ep = band_paths[bi].clone();
+                                if best_rev && !ep.closed {
+                                    ep.points.reverse();
+                                    if let SegmentValue::PerSegment(ref mut v) = ep.recipe.line_width {
+                                        v.reverse();
+                                    }
+                                    if let SegmentValue::PerSegment(ref mut v) = ep.recipe.layer_height {
+                                        v.reverse();
+                                    }
+                                    if let SegmentValue::PerSegment(ref mut v) = ep.recipe.print_speed {
+                                        v.reverse();
+                                    }
+                                    if let Some(ref mut fs) = ep.segment_flow_scale {
+                                        fs.reverse();
+                                    }
+                                }
+                                cur_end = ep.end();
+                                ordered.push(ep);
+                            }
+                        }
+                        band_paths = ordered;
+                    }
                     let band_z_peak = band_paths
                         .iter()
                         .flat_map(|ep| ep.points.iter().map(|p| p[2]))
