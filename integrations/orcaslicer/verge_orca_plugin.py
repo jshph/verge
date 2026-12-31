@@ -53,61 +53,67 @@ def _load_verge():
     return vg
 
 
-def _atomic_write_gcode(target: Path, gcode: str) -> None:
-    """Atomically write `gcode` to `target` without risking partial/corrupt files.
+def _failure(message: str) -> "orca.ExecutionResult":
+    """Construct an OrcaSlicer 2.5+ failure ExecutionResult matching its C++ pybind11 signature."""
+    plugin_result = getattr(orca, "PluginResult", None)
+    if plugin_result is not None:
+        fatal = getattr(plugin_result, "FatalError", None)
+        if fatal is not None:
+            return orca.ExecutionResult.failure(fatal, message)
+    return orca.ExecutionResult.failure(message)
 
-    Supports both plain `.gcode` files and `.gcode.3mf` archives (updating the
-    primary `Metadata/plate_*.gcode` member inside a freshly written zip).
+
+def _atomic_write_gcode(target: Path, gcode: str) -> None:
+    """Write `gcode` to `target`.
+
+    For plain `.gcode` working copies (passed by OrcaSlicer at `psGCodePostProcess`),
+    writes directly to `str(target)` so OrcaSlicer's CPython audit hook sees the exact
+    whitelisted G-code path without triggering an untargeted temp-file `open` prompt.
+    For `.gcode.3mf` archives, atomically rewrites the zip with the updated plate entry.
     """
+    target_str = str(target)
+    if target.suffix.lower() != ".3mf":
+        with open(target_str, "w", encoding="utf-8") as fh:
+            fh.write(gcode)
+            fh.flush()
+        return
+
     target_dir = target.parent
     tmp_path: Path | None = None
     try:
-        if target.suffix.lower() == ".3mf":
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target_dir,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_dir,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
 
-            with zipfile.ZipFile(target, "r") as zin:
-                names = zin.namelist()
-                if "Metadata/plate_1.gcode" in names:
-                    plate_member = "Metadata/plate_1.gcode"
-                else:
-                    candidates = sorted(
-                        n
-                        for n in names
-                        if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+        with zipfile.ZipFile(target_str, "r") as zin:
+            names = zin.namelist()
+            if "Metadata/plate_1.gcode" in names:
+                plate_member = "Metadata/plate_1.gcode"
+            else:
+                candidates = sorted(
+                    n
+                    for n in names
+                    if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                )
+                if not candidates:
+                    raise ValueError(
+                        f"No Metadata/plate_*.gcode entry found in 3MF archive: {target}"
                     )
-                    if not candidates:
-                        raise ValueError(
-                            f"No Metadata/plate_*.gcode entry found in 3MF archive: {target}"
-                        )
-                    plate_member = candidates[0]
+                plate_member = candidates[0]
 
-                with zipfile.ZipFile(
-                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED
-                ) as zout:
-                    for info in zin.infolist():
-                        if info.filename == plate_member:
-                            zout.writestr(info, gcode.encode("utf-8"))
-                        else:
-                            zout.writestr(info, zin.read(info.filename))
-        else:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=target_dir,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(gcode)
-                tmp_file.flush()
+            with zipfile.ZipFile(
+                str(tmp_path), "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for info in zin.infolist():
+                    if info.filename == plate_member:
+                        zout.writestr(info, gcode.encode("utf-8"))
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
 
         os.replace(tmp_path, target)
         tmp_path = None
@@ -145,37 +151,33 @@ def _run_verge_in_process(
 ) -> "orca.ExecutionResult":
     """Execute Verge in-process on `gcode_path` and return an `orca.ExecutionResult`."""
     if not gcode_path:
-        return orca.ExecutionResult.failure(
-            f"{label}: G-code path was not provided by OrcaSlicer."
-        )
+        return _failure(f"{label}: G-code path was not provided by OrcaSlicer.")
 
     target = Path(gcode_path)
     if not target.is_file():
-        return orca.ExecutionResult.failure(
-            f"{label}: G-code file not found: {gcode_path!r}"
-        )
+        return _failure(f"{label}: G-code file not found: {gcode_path!r}")
 
     try:
         vg = _load_verge()
     except ImportError as exc:
-        return orca.ExecutionResult.failure(str(exc))
+        return _failure(str(exc))
 
     try:
         paint_summary = ""
         if apply_painted:
-            prog, paint_report = vg.Program.apply_painted(target)
+            prog, paint_report = vg.Program.apply_painted(str(target))
             paint_summary = (
                 f"Painted: {paint_report.get('painted_paths', 0)} path(s), "
                 f"{paint_report.get('stripped_toolchanges', 0)} virtual toolchange(s) stripped"
             )
         else:
-            prog = vg.Program.load(target)
+            prog = vg.Program.load(str(target))
 
         if compile_kwargs is None and not apply_painted:
             report = prog.verify()
             msg = _format_report_message(label, prog, report)
             if not report.ok:
-                return orca.ExecutionResult.failure(msg)
+                return _failure(msg)
             return orca.ExecutionResult.success(msg)
 
         compiled = prog.compile(**dict(compile_kwargs or {}))
@@ -184,7 +186,7 @@ def _run_verge_in_process(
             msg = _format_report_message(label, prog, report, wrote=False)
             if paint_summary:
                 msg = f"{paint_summary}\n{msg}"
-            return orca.ExecutionResult.failure(msg)
+            return _failure(msg)
 
         _atomic_write_gcode(target, compiled.gcode)
         msg = _format_report_message(label, prog, report, wrote=True)
@@ -192,7 +194,7 @@ def _run_verge_in_process(
             msg = f"{paint_summary}\n{msg}"
         return orca.ExecutionResult.success(msg)
     except Exception as exc:
-        return orca.ExecutionResult.failure(f"{label} failed: {exc}")
+        return _failure(f"{label} failed: {exc}")
 
 
 class _VergePostProcessCapabilityBase(orca.slicing.SlicingPipelineCapabilityBase):

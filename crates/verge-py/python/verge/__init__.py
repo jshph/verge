@@ -705,11 +705,19 @@ class Path:
         notes: str = "",
     ) -> None:
         pts = _to_points3(points, default_z=z)
-        if closed and len(pts) >= 2 and _dist3(pts[0], pts[-1]) > 1e-6:
+        appended_close = False
+        if closed and len(pts) >= 2 and _dist3(pts[0], pts[-1]) > 0.05:
             pts.append(list(pts[0]))
+            appended_close = True
         self.points: list[list[float]] = pts
         self.role: str = str(role)
         self.recipe: Recipe = copy.deepcopy(recipe) if recipe is not None else Recipe()
+        if appended_close:
+            n_segs = len(self.points) - 1
+            for attr in ("line_width", "layer_height", "print_speed"):
+                val = getattr(self.recipe, attr, None)
+                if isinstance(val, list) and len(val) == n_segs - 1 and val:
+                    val.append(val[-1])
         self.feature_id: str = str(feature_id)
         self.layer: int | None = None if layer is None else int(layer)
         self.closed: bool = bool(closed)

@@ -362,24 +362,32 @@ def _make_stub_orca_module():
     registered_plugins: list = []
     registered_capabilities: list = []
 
+    class PluginResult:
+        FatalError = "FatalError"
+        RecoverableError = "RecoverableError"
+
     class ExecutionResult:
-        def __init__(self, ok: bool, message: str = "") -> None:
+        def __init__(self, ok: bool, message: str = "", status: str = "") -> None:
             self.ok = ok
             self.message = message
+            self.status = status
 
         @classmethod
         def success(cls, message: str = "") -> "ExecutionResult":
             return cls(True, message)
 
         @classmethod
-        def failure(cls, message: str = "") -> "ExecutionResult":
-            return cls(False, message)
+        def failure(cls, status: str, message: str, data: str = "") -> "ExecutionResult":
+            if status not in (PluginResult.FatalError, PluginResult.RecoverableError):
+                raise TypeError("failure() requires (orca.PluginResult, message: str)")
+            return cls(False, message, status=status)
 
     class Base:
         pass
 
     class Step:
         posSlice = "posSlice"
+        posPerimeters = "posPerimeters"
         psGCodePostProcess = "psGCodePostProcess"
 
     class SlicingPipelineCapabilityBase:
@@ -397,6 +405,7 @@ def _make_stub_orca_module():
     def register_capability(cap_cls):
         registered_capabilities.append(cap_cls)
 
+    orca_mod.PluginResult = PluginResult
     orca_mod.ExecutionResult = ExecutionResult
     orca_mod.base = Base
     orca_mod.slicing = slicing_mod

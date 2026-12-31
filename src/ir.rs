@@ -299,10 +299,24 @@ pub struct ExtrudePath {
 }
 
 impl ExtrudePath {
-    pub fn new(points: Vec<Vec3>, role: Role, recipe: ProcessRecipe, provenance: Provenance, closed: bool) -> Self {
+    pub fn new(points: Vec<Vec3>, role: Role, mut recipe: ProcessRecipe, provenance: Provenance, closed: bool) -> Self {
         let mut pts = points;
-        if closed && pts.len() >= 2 && dist3(pts[0], *pts.last().unwrap()) > 1e-6 {
+        if closed && pts.len() >= 2 && dist3(pts[0], *pts.last().unwrap()) > 0.05 {
             pts.push(pts[0]);
+            let n_segs = pts.len() - 1;
+            for sv in [
+                &mut recipe.line_width,
+                &mut recipe.layer_height,
+                &mut recipe.print_speed,
+            ] {
+                if let SegmentValue::PerSegment(arr) = sv {
+                    if arr.len() == n_segs - 1 {
+                        if let Some(&last) = arr.last() {
+                            arr.push(last);
+                        }
+                    }
+                }
+            }
         }
         Self {
             points: pts,
