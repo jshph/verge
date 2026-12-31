@@ -2476,9 +2476,10 @@ pub fn infer_machine_from_gcode(
 
     if let Some((ref raw, src)) = flavor_opt {
         let lower = raw.to_ascii_lowercase();
+        let is_bambu_printer = profile.name.to_ascii_lowercase().contains("bambu");
         let fw = if lower.contains("klipper") {
             Some(FirmwareType::Klipper)
-        } else if lower.contains("bambu") {
+        } else if lower.contains("bambu") || (lower.contains("marlin") && is_bambu_printer) {
             Some(FirmwareType::Bambu)
         } else if lower.contains("marlin")
             || lower.contains("reprap")

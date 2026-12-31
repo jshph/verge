@@ -571,8 +571,14 @@ def test_orca_25_plugin_real_in_process_paint_to_texture(tmp_path: Path) -> None
     assert "virtual toolchange(s) stripped" in res.message
     out_text = gcode_file.read_text(encoding="utf-8")
     assert "\nT1\n" not in out_text
-    assert ";WIDTH:" in out_text
-    assert ";HEIGHT:" in out_text
+    # Bambu Lab P1S G-code must emit OrcaSlicer's Bambu tag dialect (`; CHANGE_LAYER`,
+    # `; Z_HEIGHT: `, `; LAYER_HEIGHT: `, `; FEATURE: `, `; LINE_WIDTH: `) so OrcaSlicer's
+    # GCodeProcessor increments layers past layer 1 and renders widths/heights properly.
+    assert "; CHANGE_LAYER\n" in out_text
+    assert ";LAYER_CHANGE\n" not in out_text
+    assert "; LINE_WIDTH: " in out_text
+    assert "; LAYER_HEIGHT: " in out_text
+    assert "; FEATURE: " in out_text
 
 
 def test_orca_25_plugin_real_in_process_bricklayers_atomic_write_and_no_corrupt_on_fail(

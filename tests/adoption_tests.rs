@@ -134,9 +134,10 @@ fn test_orcaslicer_bambu_p1s_zero_false_positives_and_lossless_roundtrip() {
     assert!(compiled.gcode.contains("M104 S0"));
     assert!(compiled.gcode.contains("M140 S0"));
 
-    // Previewer compatibility markers emitted
-    assert!(compiled.gcode.contains(";LAYER_CHANGE"));
-    assert!(compiled.gcode.contains(";TYPE:"));
+    // Previewer compatibility markers emitted in Bambu Lab OrcaSlicer dialect
+    assert!(compiled.gcode.contains("; CHANGE_LAYER"));
+    assert!(compiled.gcode.contains("; FEATURE: "));
+    assert!(!compiled.gcode.contains("\n;LAYER_CHANGE\n"));
 }
 
 #[test]

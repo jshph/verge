@@ -1349,6 +1349,38 @@ fn pass_fan_lookahead(
     out
 }
 
+/// Returns `true` when the lifted G-code uses Bambu Lab / OrcaSlicer's BBL comment dialect
+/// (`; CHANGE_LAYER`, `; Z_HEIGHT: `, `; LAYER_HEIGHT: `, `; FEATURE: `, `; LINE_WIDTH: `,
+/// `; WIPE_START`, `; WIPE_END`). OrcaSlicer's `GCodeProcessor` checks
+/// `machine_tag(ETags::Layer_Change)` which is `" CHANGE_LAYER"` for Bambu printers and
+/// `"LAYER_CHANGE"` for non-Bambu printers; emitting the wrong dialect leaves Bambu Preview
+/// stuck on layer 1.
+fn uses_bambu_orca_tags(program: &Program) -> bool {
+    let has_bambu_meta = |line: &str| {
+        let t = line.trim();
+        if t == "; CHANGE_LAYER"
+            || t.starts_with("; Z_HEIGHT:")
+            || t.starts_with("; LAYER_HEIGHT:")
+            || t.starts_with("; FEATURE:")
+        {
+            return true;
+        }
+        let low = t.to_ascii_lowercase();
+        (low.starts_with("; printer_model")
+            || low.starts_with("; printer_settings_id")
+            || low.starts_with("; gcode_flavor"))
+            && (low.contains("bambu") || low.contains("bbl"))
+    };
+    program
+        .preamble_raw
+        .as_deref()
+        .is_some_and(|s| s.lines().any(has_bambu_meta))
+        || program
+            .epilogue_raw
+            .as_deref()
+            .is_some_and(|s| s.lines().any(has_bambu_meta))
+}
+
 /// Parses the total relative retraction amount (positive mm) and retract/wipe feedrates
 /// from a lifted `RawPassthrough("wipe")` block. Returns `None` if any E value is non-negative
 /// (e.g. absolute extrusion) or no retraction is present.
@@ -1362,14 +1394,16 @@ fn parse_relative_wipe_retract(lines: &[String], max_retract_speed: f64) -> Opti
 
     for raw in lines {
         let trimmed = raw.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper == ";WIPE_START" {
-            in_wipe = true;
-            continue;
-        }
-        if upper == ";WIPE_END" {
-            in_wipe = false;
-            continue;
+        if let Some(comment) = trimmed.strip_prefix(';') {
+            let cu = comment.trim().to_ascii_uppercase();
+            if cu == "WIPE_START" {
+                in_wipe = true;
+                continue;
+            }
+            if cu == "WIPE_END" {
+                in_wipe = false;
+                continue;
+            }
         }
         let code = match trimmed.find(';') {
             Some(pos) => trimmed[..pos].trim(),
@@ -1732,6 +1766,12 @@ fn pass_scarf_seam(
                 if let Some((total_retract, retract_f, wipe_f)) =
                     parse_relative_wipe_retract(lines, max_retract_speed)
                 {
+                    let bambu_wipe = lines.iter().any(|l| {
+                        let t = l.trim();
+                        t == "; WIPE_START" || t == "; WIPE_END"
+                    });
+                    let wipe_start_tag = if bambu_wipe { "; WIPE_START" } else { ";WIPE_START" };
+                    let wipe_end_tag = if bambu_wipe { "; WIPE_END" } else { ";WIPE_END" };
                     let wipe_pts = compute_wipe_points(&scarfed_path, 2.0);
                     let mut rebuilt: Vec<String> = Vec::new();
                     let mut wipe_end = new_end;
@@ -1743,7 +1783,7 @@ fn pass_scarf_seam(
                                 let pre_retract = total_retract * 0.90;
                                 let wipe_retract = total_retract - pre_retract;
                                 rebuilt.push(format!("G1 E-{:.5} F{:.0}", pre_retract, retract_f));
-                                rebuilt.push(";WIPE_START".to_string());
+                                rebuilt.push(wipe_start_tag.to_string());
                                 rebuilt.push(format!("G1 F{:.0}", wipe_f));
                                 for (k, seg) in wp.windows(2).enumerate() {
                                     let seg_e = wipe_retract * (seg_lens[k] / total_wlen);
@@ -1754,15 +1794,15 @@ fn pass_scarf_seam(
                                         seg_e
                                     ));
                                 }
-                                rebuilt.push(";WIPE_END".to_string());
+                                rebuilt.push(wipe_end_tag.to_string());
                                 wipe_end = *wp.last().unwrap();
                             }
                         }
                     }
                     if rebuilt.is_empty() {
                         rebuilt.push(format!("G1 E-{:.5} F{:.0}", total_retract, retract_f));
-                        rebuilt.push(";WIPE_START".to_string());
-                        rebuilt.push(";WIPE_END".to_string());
+                        rebuilt.push(wipe_start_tag.to_string());
+                        rebuilt.push(wipe_end_tag.to_string());
                     }
                     *lines = rebuilt;
                     if idx + 2 < n_nodes {
@@ -2315,6 +2355,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     let mut cur_pos: Option<Vec3> = None;
     let mut last_emitted_layer_z: Option<f64> = None;
     let mut last_layer_idx: Option<usize> = None;
+    let bambu_tags = uses_bambu_orca_tags(program);
     let mut cur_orca_type: Option<&'static str> = None;
     let mut cur_orca_height: Option<f64> = None;
     let mut cur_orca_width: Option<f64> = None;
@@ -2354,32 +2395,48 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                 let is_new_layer = layer_idx_changed
                     && last_emitted_layer_z.map_or(true, |prev_z| rep_z > prev_z + 0.02);
                 if is_new_layer {
-                    emit(&mut lines, &mut provenance_map, ";LAYER_CHANGE".into(), prov);
-                    emit(
-                        &mut lines,
-                        &mut provenance_map,
-                        format!(";Z:{:.3}", rep_z),
-                        prov,
-                    );
                     let layer_h = path.recipe.layer_height.mean();
-                    emit(
-                        &mut lines,
-                        &mut provenance_map,
-                        format!(";HEIGHT:{:.3}", layer_h),
-                        prov,
-                    );
+                    if bambu_tags {
+                        emit(&mut lines, &mut provenance_map, "; CHANGE_LAYER".into(), prov);
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!("; Z_HEIGHT: {:.3}", rep_z),
+                            prov,
+                        );
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!("; LAYER_HEIGHT: {:.3}", layer_h),
+                            prov,
+                        );
+                    } else {
+                        emit(&mut lines, &mut provenance_map, ";LAYER_CHANGE".into(), prov);
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!(";Z:{:.3}", rep_z),
+                            prov,
+                        );
+                        emit(
+                            &mut lines,
+                            &mut provenance_map,
+                            format!(";HEIGHT:{:.3}", layer_h),
+                            prov,
+                        );
+                    }
                     last_emitted_layer_z = Some(rep_z);
                     last_layer_idx = path.provenance.layer_index;
                     cur_orca_height = Some(layer_h);
                 }
                 let orc_type = path_to_orca_type(path);
                 if cur_orca_type != Some(orc_type) {
-                    emit(
-                        &mut lines,
-                        &mut provenance_map,
-                        format!(";TYPE:{}", orc_type),
-                        prov,
-                    );
+                    let type_line = if bambu_tags {
+                        format!("; FEATURE: {}", orc_type)
+                    } else {
+                        format!(";TYPE:{}", orc_type)
+                    };
+                    emit(&mut lines, &mut provenance_map, type_line, prov);
                     cur_orca_type = Some(orc_type);
                 }
 
@@ -2668,21 +2725,21 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                                 }
                             }
                             if cur_orca_height.map_or(true, |ch| (h0 - ch).abs() > 0.002) {
-                                emit(
-                                    &mut lines,
-                                    &mut provenance_map,
-                                    format!(";HEIGHT:{:.3}", h0),
-                                    prov,
-                                );
+                                let h_line = if bambu_tags {
+                                    format!("; LAYER_HEIGHT: {:.3}", h0)
+                                } else {
+                                    format!(";HEIGHT:{:.3}", h0)
+                                };
+                                emit(&mut lines, &mut provenance_map, h_line, prov);
                                 cur_orca_height = Some(h0);
                             }
                             if cur_orca_width.map_or(true, |cw| (w0 - cw).abs() > 0.002) {
-                                emit(
-                                    &mut lines,
-                                    &mut provenance_map,
-                                    format!(";WIDTH:{:.3}", w0),
-                                    prov,
-                                );
+                                let w_line = if bambu_tags {
+                                    format!("; LINE_WIDTH: {:.3}", w0)
+                                } else {
+                                    format!(";WIDTH:{:.3}", w0)
+                                };
+                                emit(&mut lines, &mut provenance_map, w_line, prov);
                                 cur_orca_width = Some(w0);
                             }
                             emit(&mut lines, &mut provenance_map, line, prov);
@@ -2790,21 +2847,21 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         }
                     }
                     if cur_orca_height.map_or(true, |ch| (h - ch).abs() > 0.002) {
-                        emit(
-                            &mut lines,
-                            &mut provenance_map,
-                            format!(";HEIGHT:{:.3}", h),
-                            prov,
-                        );
+                        let h_line = if bambu_tags {
+                            format!("; LAYER_HEIGHT: {:.3}", h)
+                        } else {
+                            format!(";HEIGHT:{:.3}", h)
+                        };
+                        emit(&mut lines, &mut provenance_map, h_line, prov);
                         cur_orca_height = Some(h);
                     }
                     if cur_orca_width.map_or(true, |cw| (w - cw).abs() > 0.002) {
-                        emit(
-                            &mut lines,
-                            &mut provenance_map,
-                            format!(";WIDTH:{:.3}", w),
-                            prov,
-                        );
+                        let w_line = if bambu_tags {
+                            format!("; LINE_WIDTH: {:.3}", w)
+                        } else {
+                            format!(";WIDTH:{:.3}", w)
+                        };
+                        emit(&mut lines, &mut provenance_map, w_line, prov);
                         cur_orca_width = Some(w);
                     }
                     emit(&mut lines, &mut provenance_map, line, prov);

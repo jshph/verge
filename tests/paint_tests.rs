@@ -450,12 +450,12 @@ fn test_all_four_textures_verify_and_emit_orca_preview_annotations() {
 
         let compiled = compile_program(&program, &CompileOptions::default());
         assert!(
-            compiled.gcode.contains(";WIDTH:"),
-            "texture '{name}' must emit OrcaSlicer ;WIDTH: preview annotations"
+            compiled.gcode.contains("; LINE_WIDTH: "),
+            "texture '{name}' on Bambu P1S must emit OrcaSlicer ; LINE_WIDTH: preview annotations"
         );
         assert!(
-            compiled.gcode.contains(";HEIGHT:"),
-            "texture '{name}' must emit OrcaSlicer ;HEIGHT: preview annotations"
+            compiled.gcode.contains("; LAYER_HEIGHT: "),
+            "texture '{name}' on Bambu P1S must emit OrcaSlicer ; LAYER_HEIGHT: preview annotations"
         );
 
         let verify = verify_program(&program, Some(&compiled), None);

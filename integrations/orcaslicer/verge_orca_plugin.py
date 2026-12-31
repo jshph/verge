@@ -512,15 +512,25 @@ def _run_conformal_in_process(
         verge_version = str(getattr(vg, "__version__", "") or "")
         prog = vg.Program.load(str(target))
         new_prog, conf_report = prog.conformal_top(mesh_input)
-        compiled = new_prog.compile()
-        report = new_prog.verify(compiled)
+        paths_added = int(conf_report.get("conformal_paths_added", 0) or 0)
+        terrace_replaced = int(conf_report.get("terrace_paths_replaced", 0) or 0)
+        relief_mm = float(conf_report.get("relief_depth_mm", 0.0) or 0.0)
         conf_summary = (
-            f"Conformal top skin: {conf_report.get('conformal_paths_added', 0)} path(s) added, "
-            f"{conf_report.get('terrace_paths_replaced', 0)} terrace path(s) replaced, "
-            f"relief {conf_report.get('relief_depth_mm', 0.0):.2f} mm, "
+            f"Conformal top skin: {paths_added} path(s) added, "
+            f"{terrace_replaced} terrace path(s) replaced, "
+            f"relief {relief_mm:.2f} mm, "
             f"pattern={conf_report.get('pattern_selected', 'auto')}, "
             f"perimeters={conf_report.get('conformal_perimeters_added', 0)}"
         )
+        if paths_added == 0 and terrace_replaced == 0:
+            return orca.ExecutionResult.success(
+                f"{conf_summary}\n"
+                f"{label}: no curved/displaced top surface needed conformal replacement "
+                "(if using OrcaSlicer Texture Displacement, click Bake to apply the relief to the mesh before slicing). "
+                "Original G-code was left untouched."
+            )
+        compiled = new_prog.compile()
+        report = new_prog.verify(compiled)
         if not report.ok:
             msg = (
                 f"{conf_summary}\n"

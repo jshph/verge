@@ -409,13 +409,14 @@ M621 S0A
     assert!(compiled.gcode.contains("M622 J1"));
     assert!(compiled.gcode.contains("M623"));
     assert!(
-        compiled.gcode.contains(";TYPE:Prime tower"),
-        "Compiled G-code must emit `;TYPE:Prime tower` for OrcaSlicer Preview"
+        compiled.gcode.contains("; FEATURE: Prime tower"),
+        "Compiled Bambu G-code must emit `; FEATURE: Prime tower` for OrcaSlicer Preview"
     );
-    assert!(compiled.gcode.contains(";TYPE:Outer wall"));
-    assert!(compiled.gcode.contains(";TYPE:Sparse infill"));
-    assert!(compiled.gcode.contains(";WIDTH:0.420"));
-    assert!(compiled.gcode.contains(";WIDTH:0.450"));
+    assert!(compiled.gcode.contains("; FEATURE: Outer wall"));
+    assert!(compiled.gcode.contains("; FEATURE: Sparse infill"));
+    assert!(compiled.gcode.contains("; LINE_WIDTH: 0.420"));
+    assert!(compiled.gcode.contains("; LINE_WIDTH: 0.450"));
+    assert!(compiled.gcode.contains("; CHANGE_LAYER"));
 
     // Verify both original lifted program and re-lifted compiled G-code pass with 0 errors
     let rep = verify_program(&prog, Some(&compiled), None);
