@@ -32,7 +32,14 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
    ```
    Read [references/python-api.md](references/python-api.md) before writing Python scripts.
 
-3. **Author a parametric, non-planar, or functional print from scratch** — use `vg.Machine`, `vg.Region`, `vg.Path`, `Program.deform_z(..., auto_layer_height=True)`, and `vg.Contract` (`airtight`, `conductive_trace`, `intentional_under_extrusion`). Read [references/python-api.md](references/python-api.md) for the exact API.
+3. **Author a parametric, non-planar, or functional print from scratch** — use `vg.Machine` (including `vg.Machine.cc2_cosmos().with_overlay("my_cal.json")` for layered calibration configs), `vg.Region`, `vg.Path`, `Program.deform_z(..., auto_layer_height=True)`, `Program.modulate_width(...)`, `Program.adapt_width_to_spacing(..., fill_gaps=...)`, `compile(auto_fan=True)`, and `vg.Contract` (`airtight`, `conductive_trace`, `intentional_under_extrusion`). Read [references/python-api.md](references/python-api.md) for the exact API.
+
+## Non-planar & textured surface rules
+
+- **Separate dense core from textured skin:** Keep non-top structural layers dense, and cross the core layer directly underneath a textured top skin at 45°–90° so top beads bridge across solid support instead of sinking into stacked parallel valleys.
+- **Close gaps on diverging curves:** For constant-spacing ripples, keep `spacing <= line_width`. For curving/diverging streamlines (e.g. wood grain parting around a knot), run `prog.adapt_width_to_spacing(roles=("texture",), clamp_to_nozzle=True, adapt_speed=True)`—and pass `fill_gaps=True` to insert tapered medial fill strands where spacing exceeds `max_line_width` (`~2.2×` nozzle diameter).
+- **Flow along contours & sweep low-to-high:** Align toolpaths *along* Z-ridges rather than plowing perpendicular across steep cliffs (prevents `nozzle_tip_collision` and `extruder_flow_slew_exceeded`). On steep relief, print lower valleys before taller adjacent peaks.
+- **Use parametric fan control on slow prints:** Pass `compile(auto_fan=True)` (or `verge postprocess --auto-fan`) instead of copying high-speed slicer fan profiles (`100%` part + `50%` Aux) onto slow `25–35 mm/s` non-planar prints, which over-cools thin beads and weakens interlayer adhesion.
 
 ## Closed-loop verification (required)
 

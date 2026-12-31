@@ -1918,6 +1918,312 @@ class Program:
             epilogue_raw=self.epilogue_raw,
         )
 
+    def adapt_width_to_spacing(
+        self,
+        *,
+        roles: Sequence[str] | None = None,
+        overlap: float = 1.05,
+        max_search_dist: float | None = None,
+        clamp_to_nozzle: bool = True,
+        adapt_speed: bool = True,
+        fill_gaps: bool = False,
+        min_gap_length: float = 1.5,
+    ) -> Program:
+        """Adapt per-segment ``line_width`` to match local perpendicular spacing between same-layer strands.
+
+        Measures perpendicular distance to the nearest parallel/anti-parallel neighboring
+        strand on the same layer, smoothly sets ``line_width ≈ local_spacing * overlap``
+        (clamped to the machine's safe nozzle envelope when ``clamp_to_nozzle=True``), and
+        optionally throttles per-segment speed to stay within ``max_volumetric_flow``.
+
+        When ``fill_gaps=True``, also traces medial centerlines wherever adjacent strands
+        diverge past ``max_line_width`` and inserts tapered fill strands to close wide gaps.
+        """
+        extruder = self.machine._data.get("extruder", {})
+        nozzle = self.machine.nozzle_diameter
+        w_min_nozzle = nozzle * float(extruder.get("min_line_width_ratio", 0.6))
+        w_max_nozzle = nozzle * float(extruder.get("max_line_width_ratio", 2.2))
+        min_wh_ratio = float(extruder.get("min_width_to_height_ratio", 1.05))
+        max_vflow = self.machine.max_volumetric_flow
+        role_filter = {r.lower() for r in roles} if roles is not None else None
+        search_r = (
+            float(max_search_dist)
+            if max_search_dist is not None and max_search_dist > 0.0
+            else max(2.0, 3.0 * w_max_nozzle)
+        )
+        inv_cell = 1.0 / max(search_r * 0.5, 0.25)
+
+        def _layer_key(node: Path) -> int:
+            if node.layer is not None:
+                return int(node.layer)
+            if node.points:
+                mz = sum(p[2] for p in node.points) / len(node.points)
+                return int(round(mz / 0.2))
+            return 0
+
+        # Group matching Path indices by layer
+        layer_groups: dict[int, list[int]] = {}
+        for idx, node in enumerate(self.nodes):
+            if not isinstance(node, Path) or len(node.points) < 2:
+                continue
+            if role_filter is not None and node.role.lower() not in role_filter:
+                continue
+            layer_groups.setdefault(_layer_key(node), []).append(idx)
+
+        updated_nodes: dict[int, Path] = {}
+        inserted_after: dict[int, list[Path]] = {}
+
+        for _lk, node_indices in layer_groups.items():
+            # Build segment records + 2D spatial hash for this layer
+            # Record: (node_idx, seg_idx, mx, my, mz, tx, ty, orig_w)
+            seg_records: list[tuple[int, int, float, float, float, float, float, float]] = []
+            grid: dict[tuple[int, int], list[int]] = {}
+            node_seg_offsets: dict[int, int] = {}
+
+            for n_idx in node_indices:
+                path = self.nodes[n_idx]
+                assert isinstance(path, Path)
+                node_seg_offsets[n_idx] = len(seg_records)
+                pts = path.points
+                for s_i in range(len(pts) - 1):
+                    p0, p1 = pts[s_i], pts[s_i + 1]
+                    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                    hlen = math.hypot(dx, dy)
+                    if hlen < 1e-6:
+                        tx, ty = 1.0, 0.0
+                    else:
+                        tx, ty = dx / hlen, dy / hlen
+                    mx = 0.5 * (p0[0] + p1[0])
+                    my = 0.5 * (p0[1] + p1[1])
+                    mz = 0.5 * (p0[2] + p1[2])
+                    orig_w = _segment_value_at(path.recipe.line_width, s_i)
+                    rec_id = len(seg_records)
+                    seg_records.append((n_idx, s_i, mx, my, mz, tx, ty, orig_w))
+                    gx, gy = int(math.floor(mx * inv_cell)), int(math.floor(my * inv_cell))
+                    grid.setdefault((gx, gy), []).append(rec_id)
+
+            r_cells = int(math.ceil(search_r * inv_cell))
+            # Store final widths per record id so gap-fill knows neighbor widths
+            solved_widths: dict[int, float] = {}
+            # Candidate one-sided wide-gap observations per node:
+            # list of (mx_mid, my_mid, mz_mid, gap_w, neighbor_rec_id)
+            gap_candidates: dict[int, list[tuple[float, float, float, float, int]]] = {}
+
+            for n_idx in node_indices:
+                path = self.nodes[n_idx]
+                assert isinstance(path, Path)
+                n_segs = len(path.points) - 1
+                base_off = node_seg_offsets[n_idx]
+                raw_widths: list[float] = []
+                side_matches: list[tuple[float, int] | None] = []
+
+                for s_i in range(n_segs):
+                    rec_id = base_off + s_i
+                    _, _, mx, my, mz, tx, ty, orig_w = seg_records[rec_id]
+                    nx_v, ny_v = -ty, tx
+                    gx, gy = int(math.floor(mx * inv_cell)), int(math.floor(my * inv_cell))
+
+                    best_pos_d = search_r + 1.0
+                    best_pos_id = -1
+                    best_neg_d = search_r + 1.0
+
+                    for cx in range(gx - r_cells, gx + r_cells + 1):
+                        for cy in range(gy - r_cells, gy + r_cells + 1):
+                            bucket = grid.get((cx, cy))
+                            if not bucket:
+                                continue
+                            for o_id in bucket:
+                                o_n, o_s, omx, omy, _omz, otx, oty, _ow = seg_records[o_id]
+                                if o_n == n_idx and abs(o_s - s_i) <= 4:
+                                    continue
+                                # Require roughly parallel/anti-parallel tangent
+                                if abs(tx * otx + ty * oty) < 0.70:
+                                    continue
+                                vx, vy = omx - mx, omy - my
+                                d = math.hypot(vx, vy)
+                                if d < 1e-4 or d > search_r:
+                                    continue
+                                perp = vx * nx_v + vy * ny_v
+                                if abs(perp) < 0.65 * d:
+                                    continue
+                                if perp > 0.0:
+                                    if d < best_pos_d:
+                                        best_pos_d = d
+                                        best_pos_id = o_id
+                                else:
+                                    if d < best_neg_d:
+                                        best_neg_d = d
+
+                    has_pos = best_pos_d <= search_r
+                    has_neg = best_neg_d <= search_r
+                    if has_pos and has_neg:
+                        spacing = 0.5 * (best_pos_d + best_neg_d)
+                        w_target = spacing * float(overlap)
+                    elif has_pos:
+                        w_target = best_pos_d * float(overlap)
+                    elif has_neg:
+                        w_target = best_neg_d * float(overlap)
+                    else:
+                        w_target = orig_w
+                    raw_widths.append(w_target)
+                    side_matches.append((best_pos_d, best_pos_id) if has_pos else None)
+
+                # 3-point smoothing pass along path to prevent flow-slew spikes
+                smooth_widths: list[float] = []
+                for s_i in range(n_segs):
+                    if n_segs >= 3:
+                        w_prev = raw_widths[max(0, s_i - 1)]
+                        w_cur = raw_widths[s_i]
+                        w_next = raw_widths[min(n_segs - 1, s_i + 1)]
+                        w_val = 0.25 * w_prev + 0.50 * w_cur + 0.25 * w_next
+                    else:
+                        w_val = raw_widths[s_i]
+                    if clamp_to_nozzle:
+                        seg_lh = _segment_value_at(path.recipe.layer_height, s_i)
+                        lo = min(w_max_nozzle, max(w_min_nozzle, min_wh_ratio * seg_lh))
+                        w_val = max(lo, min(w_max_nozzle, w_val))
+                    smooth_widths.append(w_val)
+                    solved_widths[base_off + s_i] = w_val
+
+                new_speed: float | Sequence[float] = path.recipe.print_speed
+                if adapt_speed and max_vflow > 0.0:
+                    flow_ratio = float(path.recipe.flow_ratio)
+                    new_speeds: list[float] = []
+                    for s_i in range(n_segs):
+                        w_s = smooth_widths[s_i]
+                        h_s = _segment_value_at(path.recipe.layer_height, s_i)
+                        spd_s = _segment_value_at(path.recipe.print_speed, s_i)
+                        if w_s >= h_s:
+                            area = (w_s - h_s) * h_s + math.pi * (0.5 * h_s) ** 2
+                        else:
+                            area = math.pi * (0.5 * w_s) * (0.5 * h_s)
+                        eff_area = area * flow_ratio
+                        if eff_area > 1e-9:
+                            spd_s = min(spd_s, max_vflow / eff_area)
+                        new_speeds.append(max(1.0, spd_s))
+                    new_speed = new_speeds
+
+                updated_nodes[n_idx] = path._clone(
+                    recipe=path.recipe.replace(line_width=smooth_widths, print_speed=new_speed)
+                )
+
+                if fill_gaps:
+                    gap_list: list[tuple[float, float, float, float, int]] = []
+                    for s_i, match in enumerate(side_matches):
+                        if match is None:
+                            continue
+                        d_side, o_id = match
+                        rec_id = base_off + s_i
+                        # Canonical deduplication so each gap between two strands is filled once
+                        if o_id < rec_id:
+                            continue
+                        w_a = smooth_widths[s_i]
+                        w_b = solved_widths.get(o_id, seg_records[o_id][7])
+                        residual = d_side - 0.5 * (w_a + w_b)
+                        if residual >= w_min_nozzle * 0.90:
+                            _, _, mx, my, mz, _, _, _ = seg_records[rec_id]
+                            _, _, omx, omy, omz, _, _, _ = seg_records[o_id]
+                            gap_list.append(
+                                (
+                                    0.5 * (mx + omx),
+                                    0.5 * (my + omy),
+                                    0.5 * (mz + omz),
+                                    residual * float(overlap),
+                                    o_id,
+                                )
+                            )
+                    if gap_list:
+                        gap_candidates[n_idx] = gap_list
+
+            # Build tapered medial fill strands for any wide gaps
+            if fill_gaps and gap_candidates:
+                for n_idx, pts_info in gap_candidates.items():
+                    parent = updated_nodes[n_idx]
+                    runs: list[list[tuple[float, float, float, float]]] = []
+                    cur_run: list[tuple[float, float, float, float]] = []
+                    for gx_m, gy_m, gz_m, gw, _oid in pts_info:
+                        if not cur_run:
+                            cur_run.append((gx_m, gy_m, gz_m, gw))
+                        else:
+                            px, py, _pz, _pw = cur_run[-1]
+                            if math.hypot(gx_m - px, gy_m - py) <= max(1.6, 2.0 * w_max_nozzle):
+                                cur_run.append((gx_m, gy_m, gz_m, gw))
+                            else:
+                                runs.append(cur_run)
+                                cur_run = [(gx_m, gy_m, gz_m, gw)]
+                    if cur_run:
+                        runs.append(cur_run)
+
+                    fill_paths: list[Path] = []
+                    base_lh = (
+                        sum(parent.recipe.layer_height) / len(parent.recipe.layer_height)
+                        if isinstance(parent.recipe.layer_height, (list, tuple))
+                        and parent.recipe.layer_height
+                        else float(parent.recipe.layer_height)
+                    )
+                    base_spd = (
+                        sum(parent.recipe.print_speed) / len(parent.recipe.print_speed)
+                        if isinstance(parent.recipe.print_speed, (list, tuple))
+                        and parent.recipe.print_speed
+                        else float(parent.recipe.print_speed)
+                    )
+                    for g_i, run in enumerate(runs):
+                        if len(run) < 2:
+                            continue
+                        arc_len = sum(
+                            math.hypot(run[k + 1][0] - run[k][0], run[k + 1][1] - run[k][1])
+                            for k in range(len(run) - 1)
+                        )
+                        if arc_len < float(min_gap_length):
+                            continue
+                        pts_3d = [[p[0], p[1], p[2]] for p in run]
+                        seg_ws: list[float] = []
+                        n_rsegs = len(run) - 1
+                        for k in range(n_rsegs):
+                            w_mid = 0.5 * (run[k][3] + run[k + 1][3])
+                            # Taper first and last segments smoothly into the pinch points
+                            if n_rsegs >= 3 and (k == 0 or k == n_rsegs - 1):
+                                w_mid = 0.5 * (w_mid + w_min_nozzle)
+                            if clamp_to_nozzle:
+                                lo = min(w_max_nozzle, max(w_min_nozzle, min_wh_ratio * base_lh))
+                                w_mid = max(lo, min(w_max_nozzle, w_mid))
+                            seg_ws.append(w_mid)
+                        fill_rec = parent.recipe.replace(
+                            line_width=seg_ws,
+                            layer_height=base_lh,
+                            print_speed=base_spd,
+                        )
+                        fill_paths.append(
+                            Path(
+                                pts_3d,
+                                role=parent.role,
+                                recipe=fill_rec,
+                                feature_id=f"{parent.feature_id}_gapfill_{g_i}",
+                                layer=parent.layer,
+                                closed=False,
+                            )
+                        )
+                    if fill_paths:
+                        inserted_after[n_idx] = fill_paths
+
+        new_nodes: list[Any] = []
+        for idx, node in enumerate(self.nodes):
+            if idx in updated_nodes:
+                new_nodes.append(updated_nodes[idx])
+                if idx in inserted_after:
+                    new_nodes.extend(inserted_after[idx])
+            else:
+                new_nodes.append(copy.deepcopy(node))
+
+        return Program(
+            nodes=new_nodes,
+            machine=self.machine._clone(),
+            keepouts=copy.deepcopy(self.keepouts),
+            metadata=dict(self.metadata),
+            preamble_raw=self.preamble_raw,
+            epilogue_raw=self.epilogue_raw,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         ir_nodes: list[dict[str, Any]] = []
         for node in self.nodes:
