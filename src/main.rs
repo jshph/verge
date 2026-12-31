@@ -78,7 +78,7 @@ USAGE:
     verge postprocess [OPTIONS] <file.gcode|file.bgcode|file.gcode.3mf>
     verge preview <file.gcode|file.bgcode|file.gcode.3mf|program.json> [-o <preview.html>] [--machine <preset|path.json>]
     verge machine list
-    verge machine dump <a1-mini|p1s|voron|prusa-mk4> [--material <pla|petg|abs|tpu>]
+    verge machine dump <a1-mini|p1s|voron|prusa-mk4|cc2-cosmos> [--material <pla|petg|abs|tpu>]
     verge --version | -V
     verge --help | -h
 
@@ -115,7 +115,7 @@ OPTIONS (patch):
     --z-hop <mm>            Set Z-hop lift (mm) in matched region
     --accel <mm/s2>         Set print acceleration (mm/s^2, clamped to machine max_accel)
     --temp-delta <C>        Adjust nozzle temperature by delta degrees C (clamped to extruder limits)
-    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|<path.json>)
+    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<path.json>)
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     -o, --output <file>     Write output to <file> instead of modifying input in-place
     --no-verify             Skip physical verification before writing output
@@ -129,13 +129,14 @@ OPTIONS (postprocess):
     --scarf                 Enable volume-conserving scarf seams on closed outer walls
     --fan-lookahead         Enable backward time-integrated fan spin-up look-ahead
     --cooling               Enable dynamic layer-time cooling throttle & fan boost
+    --auto-fan              Enable parametric feature-aware cooling fan control
     --travel-opt            Enable island reordering and keep-out combing
     --bricklayers           Stagger alternating intermediate inner walls by +0.5*layer_height (BrickLayers)
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
     --pause-message <text>  Message for --pause-at-z (default: \"Insert hardware and resume\")
-    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|<path.json>)
+    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<path.json>)
     --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
     --report <path.json>    Write JSON verification & compilation report to <path.json>
     --preview <path.html>   Write self-contained 3D HTML5 preview to <path.html>
@@ -173,8 +174,11 @@ fn parse_machine(name: &str) -> Result<MachineProfile, String> {
         "p1s" | "bambu-p1s" | "bambu_p1s" => Ok(MachineProfile::bambu_p1s()),
         "voron" | "voron-2.4" | "voron_24" => Ok(MachineProfile::voron_24_klipper()),
         "prusa-mk4" | "prusa_mk4" | "mk4" => Ok(MachineProfile::prusa_mk4()),
+        "cc2-cosmos" | "cc2_cosmos" | "cc2" | "elegoo-cc2" | "elegoo_cc2" => {
+            Ok(MachineProfile::elegoo_cc2_cosmos())
+        }
         other => Err(format!(
-            "Unknown machine profile '{other}'. Expected one of: a1-mini, p1s, voron, prusa-mk4, or a path to a .json profile"
+            "Unknown machine profile '{other}'. Expected one of: a1-mini, p1s, voron, prusa-mk4, cc2-cosmos, or a path to a .json profile"
         )),
     }
 }
@@ -1072,6 +1076,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_scarf = false;
     let mut opt_fan_lookahead = false;
     let mut opt_cooling = false;
+    let mut opt_auto_fan = false;
     let mut opt_travel = false;
     let mut opt_bricklayers = false;
     let mut opt_reverse_overhangs = false;
@@ -1091,6 +1096,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             "--scarf" => opt_scarf = true,
             "--fan-lookahead" => opt_fan_lookahead = true,
             "--cooling" => opt_cooling = true,
+            "--auto-fan" => opt_auto_fan = true,
             "--travel-opt" => opt_travel = true,
             "--bricklayers" => opt_bricklayers = true,
             "--reverse-overhangs" => opt_reverse_overhangs = true,
@@ -1214,6 +1220,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let has_transforms = opt_scarf
         || opt_fan_lookahead
         || opt_cooling
+        || opt_auto_fan
         || opt_travel
         || opt_bricklayers
         || opt_reverse_overhangs
@@ -1243,6 +1250,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         enable_island_ordering: opt_travel,
         enable_cooling_pass: opt_cooling,
         enable_fan_lookahead: opt_fan_lookahead,
+        enable_parametric_fan: opt_auto_fan,
         enable_combing: opt_travel,
         enable_wipe: false,
         enable_scarf_seam: opt_scarf,
@@ -1251,6 +1259,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         bricklayers_flow_boost: 1.05,
         enable_reverse_overhangs: opt_reverse_overhangs,
         spiral_z_hop: opt_spiral_zhop,
+        ..CompileOptions::default()
     };
 
     let mut updated_plates: Vec<(String, String)> = Vec::with_capacity(plates.len());
@@ -1584,7 +1593,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             "--machine" | "-m" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("Error: --machine requires a value (a1-mini|p1s|voron|prusa-mk4|<path.json>)");
+                    eprintln!("Error: --machine requires a value (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<path.json>)");
                     return ExitCode::from(2);
                 }
                 machine_opt = Some(args[i].clone());
@@ -1715,7 +1724,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
 fn cmd_machine(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "Error: missing machine subcommand. Expected 'list' or 'dump <a1-mini|p1s|voron|prusa-mk4> [--material <mat>]'.\n"
+            "Error: missing machine subcommand. Expected 'list' or 'dump <a1-mini|p1s|voron|prusa-mk4|cc2-cosmos> [--material <mat>]'.\n"
         );
         print_usage();
         return ExitCode::from(2);
@@ -1727,14 +1736,15 @@ fn cmd_machine(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "list" => {
-            let presets: [(&str, MachineProfile); 4] = [
+            let presets: [(&str, MachineProfile); 5] = [
                 ("a1-mini", MachineProfile::bambu_a1_mini()),
                 ("p1s", MachineProfile::bambu_p1s()),
                 ("voron", MachineProfile::voron_24_klipper()),
                 ("prusa-mk4", MachineProfile::prusa_mk4()),
+                ("cc2-cosmos", MachineProfile::elegoo_cc2_cosmos()),
             ];
             println!(
-                "{:<12} {:<32} {:<16} {}",
+                "{:<12} {:<44} {:<16} {}",
                 "PRESET", "PRINTER", "BED (mm)", "FIRMWARE"
             );
             for (slug, m) in &presets {
@@ -1742,7 +1752,7 @@ fn cmd_machine(args: &[String]) -> ExitCode {
                     "{:.0}x{:.0}x{:.0}",
                     m.bed_size[0], m.bed_size[1], m.printable_height
                 );
-                println!("{:<12} {:<32} {:<16} {:?}", slug, m.name, bed, m.firmware);
+                println!("{:<12} {:<44} {:<16} {:?}", slug, m.name, bed, m.firmware);
             }
             ExitCode::SUCCESS
         }
@@ -1785,7 +1795,7 @@ fn cmd_machine(args: &[String]) -> ExitCode {
             }
 
             let Some(preset_name) = preset else {
-                eprintln!("Error: missing machine preset (a1-mini|p1s|voron|prusa-mk4).\n");
+                eprintln!("Error: missing machine preset (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos).\n");
                 print_usage();
                 return ExitCode::from(2);
             };

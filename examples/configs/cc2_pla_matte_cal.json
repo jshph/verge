@@ -1,0 +1,23 @@
+{
+  "name": "Elegoo PLA Matte Cal @ECC2 (COSMOS)",
+  "machine": {
+    "max_volumetric_flow": 18.0,
+    "min_layer_time": 8.0,
+    "min_print_speed": 10.0,
+    "material": {
+      "default_nozzle_temp_c": 210.0,
+      "default_bed_temp_c": 60.0
+    }
+  },
+  "recipe_defaults": {
+    "nozzle_temp": 210.0,
+    "bed_temp": 60.0,
+    "flow_ratio": 0.96,
+    "pressure_advance": 0.024,
+    "retract_distance": 0.8,
+    "retract_speed": 30.0,
+    "unretract_speed": 30.0,
+    "wipe_distance": 1.2,
+    "z_hop": 0.4
+  }
+}

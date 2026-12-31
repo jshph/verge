@@ -226,6 +226,38 @@ impl Default for MaterialProfile {
     }
 }
 
+fn default_aux_fan_index() -> u8 {
+    2
+}
+
+fn default_chamber_fan_index() -> u8 {
+    3
+}
+
+/// Auxiliary and chamber cooling fan configuration for multi-fan printers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FanConfig {
+    #[serde(default)]
+    pub has_aux_fan: bool,
+    #[serde(default)]
+    pub has_chamber_fan: bool,
+    #[serde(default = "default_aux_fan_index")]
+    pub aux_fan_index: u8,
+    #[serde(default = "default_chamber_fan_index")]
+    pub chamber_fan_index: u8,
+}
+
+impl Default for FanConfig {
+    fn default() -> Self {
+        Self {
+            has_aux_fan: false,
+            has_chamber_fan: false,
+            aux_fan_index: 2,
+            chamber_fan_index: 3,
+        }
+    }
+}
+
 fn default_max_jerk() -> f64 {
     50_000.0
 }
@@ -266,6 +298,8 @@ pub struct MachineProfile {
     pub min_layer_time: f64,
     pub min_print_speed: f64,
     pub fan_spinup_time: f64,
+    #[serde(default)]
+    pub fans: FanConfig,
     #[serde(default)]
     pub material: MaterialProfile,
 
@@ -336,6 +370,7 @@ impl MachineProfile {
             min_layer_time: 6.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            fans: FanConfig::default(),
             material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.5,
@@ -403,6 +438,12 @@ impl MachineProfile {
             min_layer_time: 6.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            fans: FanConfig {
+                has_aux_fan: true,
+                has_chamber_fan: true,
+                aux_fan_index: 2,
+                chamber_fan_index: 3,
+            },
             material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.5,
@@ -470,6 +511,7 @@ impl MachineProfile {
             min_layer_time: 5.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            fans: FanConfig::default(),
             material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope {
                 tip_radius: 0.6,
@@ -525,6 +567,7 @@ impl MachineProfile {
             min_layer_time: 6.0,
             min_print_speed: 10.0,
             fan_spinup_time: 1.2,
+            fans: FanConfig::default(),
             material: MaterialProfile::pla(),
             printhead: PrintheadEnvelope::default(),
             exclusion_zones: Vec::new(),
@@ -551,6 +594,71 @@ impl MachineProfile {
                  M104 S0 ; nozzle heater off\n\
                  M140 S0 ; bed heater off\n\
                  M84 ; disable steppers"
+                    .into(),
+            ),
+        }
+    }
+
+    pub fn elegoo_cc2_cosmos() -> Self {
+        Self {
+            name: "Elegoo Centauri Carbon 2 COSMOS 0.4 nozzle".into(),
+            firmware: FirmwareType::Klipper,
+            bed_size: [256.0, 256.0],
+            printable_height: 256.0,
+            origin: [128.0, 128.0],
+            bed_slinger_y: false,
+            nozzle_diameter: 0.4,
+            filament_diameter: 1.75,
+            max_velocity: 500.0,
+            max_z_velocity: 20.0,
+            max_accel: 10000.0,
+            max_jerk: 50_000.0,
+            max_z_accel: 500.0,
+            square_corner_velocity: 5.0,
+            max_volumetric_flow: 18.0,
+            max_retract_speed: 50.0,
+            max_tilt_deg: 0.0,
+            min_layer_time: 8.0,
+            min_print_speed: 10.0,
+            fan_spinup_time: 0.5,
+            fans: FanConfig {
+                has_aux_fan: true,
+                has_chamber_fan: true,
+                aux_fan_index: 2,
+                chamber_fan_index: 3,
+            },
+            material: MaterialProfile::pla(),
+            printhead: PrintheadEnvelope::default(),
+            exclusion_zones: vec![MachineExclusionZone {
+                name: "front_right_cutter_corner".into(),
+                polygon_xy: vec![
+                    [118.0, -128.0],
+                    [128.0, -128.0],
+                    [128.0, -108.0],
+                    [118.0, -108.0],
+                ],
+            }],
+            park_position: [-110.0, 110.0],
+            purge_position: [110.0, 110.0],
+            extruder: ExtruderLimits::default(),
+            start_gcode: Some(
+                "; Elegoo Centauri Carbon 2 COSMOS start G-code\n\
+                 PRINT_START EXTRUDER={nozzle_temp} BED={bed_temp}"
+                    .into(),
+            ),
+            end_gcode: Some(
+                "; Elegoo Centauri Carbon 2 COSMOS end G-code\n\
+                 G1 E-2.0 F1800 ; retract filament\n\
+                 G91 ; relative positioning\n\
+                 G1 Z10 F600 ; lift nozzle\n\
+                 G90 ; absolute positioning\n\
+                 G0 X18 Y238 F6000 ; park head safely\n\
+                 M106 P0 S0 ; part cooling fan off\n\
+                 M106 P2 S0 ; auxiliary fan off\n\
+                 M106 P3 S0 ; chamber exhaust fan off\n\
+                 M104 S0 ; nozzle heater off\n\
+                 M140 S0 ; bed heater off\n\
+                 PRINT_END"
                     .into(),
             ),
         }

@@ -16,7 +16,7 @@ use crate::ir::{
     ArcSpan, ExtrudePath, IRNode, KeepOutZone, MacroEvent, PauseEvent, ProcessRecipe, Program,
     Provenance, Role, SegmentValue, TravelMove, Vec2, Vec3, dist_xy, dist3,
 };
-use crate::machine::FirmwareType;
+use crate::machine::{FirmwareType, MachineProfile};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +32,8 @@ pub struct CompileOptions {
     pub bricklayers_flow_boost: f64,
     pub enable_reverse_overhangs: bool,
     pub spiral_z_hop: bool,
+    #[serde(default)]
+    pub enable_parametric_fan: bool,
 }
 
 impl Default for CompileOptions {
@@ -48,6 +50,7 @@ impl Default for CompileOptions {
             bricklayers_flow_boost: 1.05,
             enable_reverse_overhangs: false,
             spiral_z_hop: false,
+            enable_parametric_fan: false,
         }
     }
 }
@@ -369,6 +372,162 @@ fn pass_cooling(nodes: &mut [IRNode], program: &Program, stats: &mut CompileStat
                 }
             }
             stats.cooling_throttled_layers += 1;
+        }
+    }
+}
+
+/// Literature-backed parametric fan control solver (Costa / Bellehumeur / Compton-Post cooling
+/// model) that solves per-path part-cooling, auxiliary, and chamber fan duties from layer time,
+/// bead characteristic length `L_c`, heated-bed thermal boundary layer, and material properties.
+pub fn pass_parametric_fan_control(program: &mut Program) {
+    pass_parametric_fan_control_nodes(&mut program.nodes, &program.machine);
+}
+
+fn pass_parametric_fan_control_nodes(nodes: &mut [IRNode], machine: &MachineProfile) {
+    let mut layer_times: HashMap<LayerKey, f64> = HashMap::new();
+
+    for node in nodes.iter() {
+        match node {
+            IRNode::Extrude(path) => {
+                if path.points.len() < 2 {
+                    continue;
+                }
+                let mean_z =
+                    path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+                let key = if let Some(li) = path.provenance.layer_index {
+                    LayerKey::Explicit(li)
+                } else {
+                    LayerKey::ZBucket((mean_z / 0.2).round() as i64)
+                };
+                *layer_times.entry(key).or_insert(0.0) += extrude_duration_s(path);
+            }
+            IRNode::Travel(t) => {
+                if t.points.len() < 2 {
+                    continue;
+                }
+                let mean_z = t.points.iter().map(|p| p[2]).sum::<f64>() / (t.points.len() as f64);
+                let key = if let Some(li) = t.provenance.layer_index {
+                    LayerKey::Explicit(li)
+                } else {
+                    LayerKey::ZBucket((mean_z / 0.2).round() as i64)
+                };
+                *layer_times.entry(key).or_insert(0.0) += travel_duration_s(t);
+            }
+            _ => {}
+        }
+    }
+
+    let mat = &machine.material;
+    let nd = machine.nozzle_diameter.max(0.1);
+    let w0 = 1.05 * nd;
+    let h0 = 0.50 * nd;
+    let lc0 = (stadium_area_mm2(w0, h0) / (w0 + PI * h0).max(1e-6)).max(1e-6);
+    let h_nat = mat.h_nat_w_m2k.max(1.0);
+    let h_forced = mat.h_forced_w_m2k.max(0.0);
+    let max_fan_pct = mat.max_fan_speed_pct.clamp(0.0, 100.0);
+    let layer0_fan_pct = mat.layer0_fan_speed_pct.clamp(0.0, 100.0);
+    let min_fan_pct = if mat.name.eq_ignore_ascii_case("PLA") {
+        20.0_f64.min(max_fan_pct)
+    } else {
+        0.0
+    };
+    let h_ref = h_nat + h_forced * (max_fan_pct / 100.0).clamp(0.0, 1.0).powf(0.65);
+
+    for node in nodes.iter_mut() {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        if path.points.is_empty() {
+            continue;
+        }
+
+        let lh_mean = path.recipe.layer_height.mean().max(0.05);
+        let min_z = path
+            .points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::INFINITY, f64::min);
+        let z_mean = path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+
+        // Layer 0: pin part fan to layer0_fan_speed_pct and keep aux fan off for bed adhesion.
+        if path.provenance.layer_index == Some(0) || min_z <= 1.25 * lh_mean {
+            path.recipe.fan_speed = layer0_fan_pct;
+            if machine.fans.has_aux_fan {
+                path.recipe.aux_fan_speed = Some(0.0);
+            }
+            continue;
+        }
+
+        // Bridges and overhangs: pin part fan to material max.
+        if matches!(path.role, Role::Bridge | Role::Overhang) {
+            path.recipe.fan_speed = max_fan_pct;
+            continue;
+        }
+
+        let key = if let Some(li) = path.provenance.layer_index {
+            LayerKey::Explicit(li)
+        } else {
+            LayerKey::ZBucket((z_mean / 0.2).round() as i64)
+        };
+        let dt = layer_times.get(&key).copied().unwrap_or(0.5).max(0.5);
+
+        let w_raw = path.recipe.line_width.mean();
+        let w = if w_raw.is_finite() && w_raw > 1e-3 {
+            w_raw
+        } else {
+            w0
+        };
+        let h_raw = path.recipe.layer_height.mean();
+        let h = if h_raw.is_finite() && h_raw > 1e-3 {
+            h_raw
+        } else {
+            h0
+        };
+
+        let lc = stadium_area_mm2(w, h) / (w + PI * h).max(1e-6);
+        let lc_ratio = (lc / lc0).clamp(0.25, 4.0);
+
+        let t_amb = mat.t_ambient_c;
+        let bed_temp = path.recipe.bed_temp;
+        let t_nozzle = path.recipe.nozzle_temp;
+        let t_glass = mat.t_glass_c;
+        let t_slump = mat.t_slump_c;
+
+        let t_eq = t_amb + (-z_mean.max(0.0) / 1.2).exp() * (bed_temp - t_amb);
+        let target_lo = t_eq + 5.0;
+        let target_hi = (t_nozzle - 10.0).max(target_lo);
+        let t_target = (t_glass + 0.55 * (t_slump - t_glass)).clamp(target_lo, target_hi);
+
+        let f_part = if t_target >= t_nozzle - 1.0 || (t_nozzle - t_eq) <= 1.0 {
+            0.0
+        } else {
+            let ratio = ((t_target - t_eq) / (t_nozzle - t_eq)).clamp(1e-4, 0.999);
+            let tau_req = (-dt / ratio.ln()).max(0.2);
+            let h_req = h_ref * (mat.tau_cool_s.max(0.5) / tau_req) * lc_ratio;
+            if h_req <= h_nat {
+                0.0
+            } else {
+                ((h_req - h_nat) / h_forced.max(1.0)).powf(1.0 / 0.65)
+            }
+        };
+
+        path.recipe.fan_speed = (f_part * 100.0).clamp(min_fan_pct, max_fan_pct);
+
+        if machine.fans.has_aux_fan {
+            let aux_pct = if f_part > 1.0 && max_fan_pct >= 80.0 {
+                ((f_part - 1.0) * 50.0).clamp(0.0, 50.0)
+            } else {
+                0.0
+            };
+            path.recipe.aux_fan_speed = Some(aux_pct);
+        }
+
+        if machine.fans.has_chamber_fan {
+            if t_glass < 70.0 {
+                path.recipe.chamber_fan_speed = Some(if f_part > 0.85 { 100.0 } else { 30.0 });
+            } else if mat.name.eq_ignore_ascii_case("ABS") {
+                path.recipe.chamber_fan_speed = Some(0.0);
+            }
         }
     }
 }
@@ -1973,6 +2132,11 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
         pass_cooling(&mut nodes, program, &mut stats);
     }
 
+    // Pass 1a: Literature-backed parametric fan control (before Pass 4 fan look-ahead).
+    if opts.enable_parametric_fan {
+        pass_parametric_fan_control_nodes(&mut nodes, &program.machine);
+    }
+
     // Pass 1b: BrickLayers staggered interlocking inner walls.
     if opts.enable_bricklayers {
         pass_bricklayers(&mut nodes, program, opts.bricklayers_flow_boost, &mut stats);
@@ -2131,6 +2295,8 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     }
 
     let mut cur_fan_pwm: Option<u8> = None;
+    let mut cur_aux_fan: Option<i32> = None;
+    let mut cur_chamber_fan: Option<i32> = None;
     let mut cur_accel: Option<f64> = None;
     let mut cur_pa: Option<f64> = None;
     let mut cur_feedrate: Option<f64> = None;
@@ -2293,6 +2459,42 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         prov,
                     );
                     cur_fan_pwm = Some(pwm);
+                }
+
+                // Modal auxiliary fan update.
+                if program.machine.fans.has_aux_fan {
+                    if let Some(aux_pct) = path.recipe.aux_fan_speed {
+                        let aux_pwm = ((aux_pct / 100.0).clamp(0.0, 1.0) * 255.0).round() as i32;
+                        if cur_aux_fan != Some(aux_pwm) {
+                            emit(
+                                &mut lines,
+                                &mut provenance_map,
+                                format!("M106 P{} S{}", program.machine.fans.aux_fan_index, aux_pwm),
+                                prov,
+                            );
+                            cur_aux_fan = Some(aux_pwm);
+                        }
+                    }
+                }
+
+                // Modal chamber fan update.
+                if program.machine.fans.has_chamber_fan {
+                    if let Some(chamber_pct) = path.recipe.chamber_fan_speed {
+                        let chamber_pwm =
+                            ((chamber_pct / 100.0).clamp(0.0, 1.0) * 255.0).round() as i32;
+                        if cur_chamber_fan != Some(chamber_pwm) {
+                            emit(
+                                &mut lines,
+                                &mut provenance_map,
+                                format!(
+                                    "M106 P{} S{}",
+                                    program.machine.fans.chamber_fan_index, chamber_pwm
+                                ),
+                                prov,
+                            );
+                            cur_chamber_fan = Some(chamber_pwm);
+                        }
+                    }
                 }
 
                 // Ensure nozzle is positioned at path start.

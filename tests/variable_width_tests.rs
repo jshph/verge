@@ -5,7 +5,7 @@ use verge::ir::{
     ExtrudePath, IRNode, ProcessRecipe, Program, Provenance, Role, SegmentValue, Vec3,
 };
 use verge::lifter::lift_gcode;
-use verge::machine::MachineProfile;
+use verge::machine::{FirmwareType, MachineProfile};
 use verge::verifier::{Issue, VerificationReport, verify_program};
 
 fn pla_recipe(layer: usize) -> ProcessRecipe {
@@ -755,5 +755,276 @@ fn test_cooling_fan_sublinear_effect() {
          (fan_off={:.3}, fan_full={:.3})",
         fan_off.metrics.thermal_slump_ratio,
         fan_full.metrics.thermal_slump_ratio
+    );
+}
+
+#[test]
+fn test_parametric_fan_slow_vs_fast_and_aux() {
+    let machine = MachineProfile::elegoo_cc2_cosmos();
+
+    // 1. Slow 20x20 mm oak-like multi-path print (~30 s/layer at 28 mm/s).
+    let mut slow_nodes = Vec::new();
+    for layer in 0..5usize {
+        let z = (layer + 1) as f64 * 0.20;
+        let mut recipe = pla_recipe(layer);
+        recipe.print_speed = SegmentValue::Scalar(28.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+
+        // 20x20 mm outer square (80 mm)
+        let sq = vec![
+            [-10.0, -10.0, z],
+            [10.0, -10.0, z],
+            [10.0, 10.0, z],
+            [-10.0, 10.0, z],
+            [-10.0, -10.0, z],
+        ];
+        slow_nodes.push(IRNode::Extrude(ExtrudePath::new(
+            sq,
+            Role::OuterWall,
+            recipe.clone(),
+            Provenance::new("oak_wall", Some(layer)),
+            true,
+        )));
+
+        // Dense interior fill lines (42 lines x 18 mm = 756 mm; total 836 mm / 28 mm/s ~= 29.9 s/layer)
+        for k in 0..42usize {
+            let y = -9.0 + (k as f64) * (18.0 / 41.0);
+            let pts = if k % 2 == 0 {
+                vec![[-9.0, y, z], [9.0, y, z]]
+            } else {
+                vec![[9.0, y, z], [-9.0, y, z]]
+            };
+            slow_nodes.push(IRNode::Extrude(ExtrudePath::new(
+                pts,
+                Role::Infill,
+                recipe.clone(),
+                Provenance::new("oak_infill", Some(layer)),
+                false,
+            )));
+        }
+    }
+
+    let mut opts = CompileOptions::default();
+    opts.enable_parametric_fan = true;
+    opts.enable_scarf_seam = false;
+
+    let slow_prog = Program::new(slow_nodes, machine.clone());
+    let slow_compiled = compile_program(&slow_prog, &opts);
+
+    let mut saw_slow_l0 = false;
+    let mut saw_slow_upper = false;
+    for node in &slow_compiled.resolved_nodes {
+        if let IRNode::Extrude(path) = node {
+            if path.provenance.layer_index == Some(0) {
+                saw_slow_l0 = true;
+                assert!(
+                    path.recipe.fan_speed.abs() < 1e-6,
+                    "Layer 0 part fan must be 0%, got {:.1}%",
+                    path.recipe.fan_speed
+                );
+                assert_eq!(
+                    path.recipe.aux_fan_speed,
+                    Some(0.0),
+                    "Layer 0 aux fan must be 0%"
+                );
+            } else if path.provenance.layer_index == Some(4) {
+                saw_slow_upper = true;
+                assert!(
+                    path.recipe.fan_speed <= 60.0,
+                    "Slow ~30s/layer print should get quiet part fan <= 60%, got {:.1}%",
+                    path.recipe.fan_speed
+                );
+                assert_eq!(
+                    path.recipe.aux_fan_speed,
+                    Some(0.0),
+                    "Slow print should keep aux fan at 0%"
+                );
+            }
+        }
+    }
+    assert!(saw_slow_l0 && saw_slow_upper);
+    assert!(
+        slow_compiled.gcode.contains("M106 P2 S0"),
+        "Slow print G-code should emit M106 P2 S0 for aux fan off"
+    );
+    assert!(
+        slow_compiled.gcode.contains("M106 P3 S77"),
+        "Slow print G-code should emit M106 P3 S77 (30% chamber fan)"
+    );
+
+    // 2. Fast tiny 4x4 mm spire (16 mm perimeter at 120 mm/s, ~1 s/layer).
+    let mut fast_nodes = Vec::new();
+    for layer in 0..8usize {
+        let z = (layer + 1) as f64 * 0.20;
+        let mut recipe = pla_recipe(layer);
+        recipe.print_speed = SegmentValue::Scalar(120.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        let sq = vec![
+            [-2.0, -2.0, z],
+            [2.0, -2.0, z],
+            [2.0, 2.0, z],
+            [-2.0, 2.0, z],
+            [-2.0, -2.0, z],
+        ];
+        fast_nodes.push(IRNode::Extrude(ExtrudePath::new(
+            sq,
+            Role::OuterWall,
+            recipe,
+            Provenance::new("fast_spire", Some(layer)),
+            true,
+        )));
+    }
+
+    let fast_prog = Program::new(fast_nodes, machine);
+    let fast_compiled = compile_program(&fast_prog, &opts);
+
+    let mut saw_fast_l0 = false;
+    let mut saw_fast_upper = false;
+    for node in &fast_compiled.resolved_nodes {
+        if let IRNode::Extrude(path) = node {
+            if path.provenance.layer_index == Some(0) {
+                saw_fast_l0 = true;
+                assert!(
+                    path.recipe.fan_speed.abs() < 1e-6,
+                    "Spire layer 0 part fan must be 0%, got {:.1}%",
+                    path.recipe.fan_speed
+                );
+                assert_eq!(
+                    path.recipe.aux_fan_speed,
+                    Some(0.0),
+                    "Spire layer 0 aux fan must be 0%"
+                );
+            } else if path.provenance.layer_index == Some(7) {
+                saw_fast_upper = true;
+                assert!(
+                    (path.recipe.fan_speed - 100.0).abs() < 1e-3,
+                    "Fast spire should saturate part fan at 100%, got {:.1}%",
+                    path.recipe.fan_speed
+                );
+                assert!(
+                    path.recipe.aux_fan_speed.unwrap_or(0.0) > 0.0,
+                    "Fast spire should engage aux fan > 0%, got {:?}",
+                    path.recipe.aux_fan_speed
+                );
+                assert_eq!(
+                    path.recipe.chamber_fan_speed,
+                    Some(100.0),
+                    "Fast spire should ramp chamber fan to 100%"
+                );
+            }
+        }
+    }
+    assert!(saw_fast_l0 && saw_fast_upper);
+    assert!(
+        fast_compiled.gcode.contains("M106 S255"),
+        "Fast spire G-code should emit M106 S255"
+    );
+    let has_nonzero_aux = fast_compiled.gcode.lines().any(|line| {
+        if let Some(rest) = line.trim().strip_prefix("M106 P2 S") {
+            rest.split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .is_some_and(|pwm| pwm > 0)
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_nonzero_aux,
+        "Fast spire G-code should emit M106 P2 S<pwm> with pwm > 0"
+    );
+    assert!(
+        fast_compiled.gcode.contains("M106 P3 S255"),
+        "Fast spire G-code should emit M106 P3 S255"
+    );
+}
+
+#[test]
+fn test_parametric_fan_scales_with_bead_width() {
+    let machine = MachineProfile::elegoo_cc2_cosmos();
+
+    let solve_top_layer_fan = |line_width: f64, layer_height: f64| -> f64 {
+        // Circumference ~= 400 mm at 40 mm/s -> ~10 s/layer (identical layer time for both widths).
+        let radius = 400.0 / (2.0 * PI);
+        let mut nodes = Vec::new();
+        for layer in 0..6usize {
+            let z = (layer + 1) as f64 * layer_height;
+            let mut recipe = pla_recipe(layer);
+            recipe.line_width = SegmentValue::Scalar(line_width);
+            recipe.layer_height = SegmentValue::Scalar(layer_height);
+            recipe.print_speed = SegmentValue::Scalar(40.0);
+            let pts = circle_points(radius, 72, |_| z);
+            nodes.push(IRNode::Extrude(ExtrudePath::new(
+                pts,
+                Role::OuterWall,
+                recipe,
+                Provenance::new("bead_width_fan", Some(layer)),
+                true,
+            )));
+        }
+        let prog = Program::new(nodes, machine.clone());
+        let mut opts = CompileOptions::default();
+        opts.enable_parametric_fan = true;
+        opts.enable_scarf_seam = false;
+        let compiled = compile_program(&prog, &opts);
+        compiled
+            .resolved_nodes
+            .iter()
+            .filter_map(|n| match n {
+                IRNode::Extrude(p) if p.provenance.layer_index == Some(5) => {
+                    Some(p.recipe.fan_speed)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("top layer extrude node present")
+    };
+
+    let narrow_fan = solve_top_layer_fan(0.28, 0.16);
+    let wide_fan = solve_top_layer_fan(0.84, 0.24);
+
+    assert!(
+        wide_fan > narrow_fan,
+        "Wide bead (0.84x0.24) must receive strictly higher solved fan_speed than narrow bead \
+         (0.28x0.16) at the same layer time (wide={:.1}%, narrow={:.1}%)",
+        wide_fan,
+        narrow_fan
+    );
+}
+
+#[test]
+fn test_cc2_cosmos_preset_and_pressure_advance() {
+    let machine = MachineProfile::elegoo_cc2_cosmos();
+    assert_eq!(machine.firmware, FirmwareType::Klipper);
+    assert_eq!(machine.bed_size, [256.0, 256.0]);
+    assert!(machine.fans.has_aux_fan);
+    assert!(machine.fans.has_chamber_fan);
+
+    let mut recipe = pla_recipe(1);
+    recipe.pressure_advance = Some(0.024);
+    let pts = vec![
+        [-10.0, -10.0, 0.40],
+        [10.0, -10.0, 0.40],
+        [10.0, 10.0, 0.40],
+        [-10.0, 10.0, 0.40],
+        [-10.0, -10.0, 0.40],
+    ];
+    let nodes = vec![IRNode::Extrude(ExtrudePath::new(
+        pts,
+        Role::OuterWall,
+        recipe,
+        Provenance::new("pa_test", Some(1)),
+        true,
+    ))];
+
+    let prog = Program::new(nodes, machine);
+    let compiled = compile_program(&prog, &CompileOptions::default());
+
+    assert!(
+        compiled.gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0240"),
+        "Klipper CC2 Cosmos should emit SET_PRESSURE_ADVANCE ADVANCE=0.0240, got:\n{}",
+        compiled.gcode
     );
 }

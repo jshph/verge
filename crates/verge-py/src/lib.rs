@@ -51,9 +51,12 @@ fn machine_preset_json(name: &str) -> PyResult<String> {
         "p1s" | "bambu-p1s" | "bambu_p1s" => MachineProfile::bambu_p1s(),
         "voron" | "voron-2.4" | "voron_24" => MachineProfile::voron_24_klipper(),
         "prusa_mk4" | "prusa-mk4" | "mk4" => MachineProfile::prusa_mk4(),
+        "cc2-cosmos" | "cc2_cosmos" | "cc2" | "elegoo-cc2" | "elegoo_cc2" => {
+            MachineProfile::elegoo_cc2_cosmos()
+        }
         other => {
             return Err(PyValueError::new_err(format!(
-                "Unknown machine preset '{other}'. Expected one of: a1-mini, p1s, voron, prusa-mk4"
+                "Unknown machine preset '{other}'. Expected one of: a1-mini, p1s, voron, prusa-mk4, cc2-cosmos"
             )));
         }
     };

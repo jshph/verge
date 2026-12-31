@@ -122,6 +122,7 @@ _DEFAULT_COMPILE_OPTIONS: dict[str, Any] = {
     "enable_island_ordering": True,
     "enable_cooling_pass": True,
     "enable_fan_lookahead": True,
+    "enable_parametric_fan": False,
     "enable_combing": True,
     "enable_wipe": True,
     "enable_scarf_seam": True,
@@ -135,7 +136,19 @@ _DEFAULT_COMPILE_OPTIONS: dict[str, Any] = {
 _COMPILE_OPTION_ALIASES: dict[str, str] = {
     "bricklayers": "enable_bricklayers",
     "reverse_overhangs": "enable_reverse_overhangs",
+    "auto_fan": "enable_parametric_fan",
 }
+
+
+def _deep_merge_dicts(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``overrides`` into a deep copy of ``base``."""
+    out = copy.deepcopy(base)
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dicts(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
 
 
 def _to_float_list(seq: Any) -> list[float]:
@@ -335,27 +348,113 @@ def _build_compile_options_json(options: dict[str, Any]) -> str | None:
 class Machine:
     """3D printer kinematic, thermal, and printhead-clearance profile."""
 
-    def __init__(self, data: dict[str, Any]) -> None:
+    _OVERLAY_META_KEYS = frozenset(
+        {"recipe_defaults", "preamble", "epilogue", "preamble_raw", "epilogue_raw"}
+    )
+
+    def __init__(
+        self,
+        data: dict[str, Any],
+        *,
+        _overlay_recipe_defaults: dict[str, Any] | None = None,
+        _overlay_preamble: str | None = None,
+        _overlay_epilogue: str | None = None,
+    ) -> None:
         self._data: dict[str, Any] = copy.deepcopy(data)
+        self._overlay_recipe_defaults: dict[str, Any] = (
+            copy.deepcopy(_overlay_recipe_defaults) if _overlay_recipe_defaults else {}
+        )
+        self._overlay_preamble: str | None = _overlay_preamble
+        self._overlay_epilogue: str | None = _overlay_epilogue
+
+    def _clone(self, data: dict[str, Any] | None = None) -> Machine:
+        return Machine(
+            self._data if data is None else data,
+            _overlay_recipe_defaults=self._overlay_recipe_defaults,
+            _overlay_preamble=self._overlay_preamble,
+            _overlay_epilogue=self._overlay_epilogue,
+        )
+
+    @classmethod
+    def preset(cls, name: str) -> Machine:
+        return cls(json.loads(_native.machine_preset_json(name)))
 
     @classmethod
     def a1_mini(cls) -> Machine:
-        return cls(json.loads(_native.machine_preset_json("a1-mini")))
+        return cls.preset("a1-mini")
 
     @classmethod
     def p1s(cls) -> Machine:
-        return cls(json.loads(_native.machine_preset_json("p1s")))
+        return cls.preset("p1s")
 
     @classmethod
     def voron(cls) -> Machine:
-        return cls(json.loads(_native.machine_preset_json("voron")))
+        return cls.preset("voron")
 
     @classmethod
     def prusa_mk4(cls) -> Machine:
-        return cls(json.loads(_native.machine_preset_json("prusa-mk4")))
+        return cls.preset("prusa-mk4")
+
+    @classmethod
+    def cc2_cosmos(cls) -> Machine:
+        return cls.preset("cc2-cosmos")
+
+    def with_overrides(self, overrides: dict[str, Any]) -> Machine:
+        """Return a new ``Machine`` with ``overrides`` deep-merged into its profile."""
+        merged = _deep_merge_dicts(self._data, overrides)
+        return self._clone(merged)
+
+    def with_overlay(self, path: str | _FsPath) -> Machine:
+        """Layer a JSON calibration/filament overlay file on top of this ``Machine``.
+
+        Supports either ``{"machine": {...}, "recipe_defaults": {...}, "preamble": ..., "epilogue": ...}``
+        or top-level machine override keys alongside optional overlay metadata.
+        """
+        raw = json.loads(_FsPath(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Overlay JSON must be an object: {path}")
+
+        if isinstance(raw.get("machine"), dict):
+            machine_overrides = raw["machine"]
+        else:
+            machine_overrides = {
+                k: v for k, v in raw.items() if k not in self._OVERLAY_META_KEYS
+            }
+
+        merged_data = _deep_merge_dicts(self._data, machine_overrides)
+
+        recipe_defaults = copy.deepcopy(self._overlay_recipe_defaults)
+        if isinstance(raw.get("recipe_defaults"), dict):
+            recipe_defaults.update(copy.deepcopy(raw["recipe_defaults"]))
+
+        def _extract_gcode(val: Any) -> str | None:
+            if val is None:
+                return None
+            if isinstance(val, list):
+                return "\n".join(str(line) for line in val)
+            return str(val)
+
+        preamble = self._overlay_preamble
+        if "preamble" in raw or "preamble_raw" in raw:
+            preamble = _extract_gcode(
+                raw["preamble"] if "preamble" in raw else raw["preamble_raw"]
+            )
+
+        epilogue = self._overlay_epilogue
+        if "epilogue" in raw or "epilogue_raw" in raw:
+            epilogue = _extract_gcode(
+                raw["epilogue"] if "epilogue" in raw else raw["epilogue_raw"]
+            )
+
+        return Machine(
+            merged_data,
+            _overlay_recipe_defaults=recipe_defaults,
+            _overlay_preamble=preamble,
+            _overlay_epilogue=epilogue,
+        )
 
     def default_recipe(self, **overrides: Any) -> Recipe:
-        """Return a ``Recipe`` populated with this machine material's real temps and fan speed."""
+        """Return a ``Recipe`` populated with this machine material's real temps, fan speed, and any overlay defaults."""
         mat = self._data.get("material", {})
         mat_key = str(mat.get("name", "pla")).strip().lower()
         base = _MATERIAL_RECIPE_DEFAULTS.get(mat_key, _MATERIAL_RECIPE_DEFAULTS["pla"])
@@ -364,6 +463,8 @@ class Machine:
             "bed_temp": float(mat.get("default_bed_temp_c", base["bed_temp"])),
             "fan_speed": float(mat.get("max_fan_speed_pct", base["fan_speed"])),
         }
+        if self._overlay_recipe_defaults:
+            kwargs.update(copy.deepcopy(self._overlay_recipe_defaults))
         kwargs.update(overrides)
         return Recipe(**kwargs)
 
@@ -380,12 +481,12 @@ class Machine:
             )
         out = copy.deepcopy(self._data)
         out["material"] = copy.deepcopy(_MATERIALS[key])
-        return Machine(out)
+        return self._clone(out)
 
     def with_5axis(self, max_tilt_deg: float) -> Machine:
         out = copy.deepcopy(self._data)
         out["max_tilt_deg"] = max(0.0, float(max_tilt_deg))
-        return Machine(out)
+        return self._clone(out)
 
     @property
     def name(self) -> str:
@@ -419,6 +520,10 @@ class Machine:
     @property
     def material(self) -> dict[str, Any]:
         return copy.deepcopy(self._data.get("material", _MATERIALS["pla"]))
+
+    @property
+    def fans(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data.get("fans", {}))
 
     def to_dict(self) -> dict[str, Any]:
         return copy.deepcopy(self._data)
@@ -477,6 +582,8 @@ class Recipe:
     wipe_while_retracting: bool = True
     z_hop: float = 0.0
     fan_speed: float = 100.0
+    aux_fan_speed: float | None = None
+    chamber_fan_speed: float | None = None
     fan_lead_time: float = 0.0
     nozzle_temp: float = 215.0
     bed_temp: float = 60.0
@@ -525,6 +632,16 @@ class Recipe:
             wipe_while_retracting=bool(data.get("wipe_while_retracting", True)),
             z_hop=float(data.get("z_hop", 0.0)),
             fan_speed=float(data.get("fan_speed", 100.0)),
+            aux_fan_speed=(
+                None
+                if data.get("aux_fan_speed") is None
+                else float(data["aux_fan_speed"])
+            ),
+            chamber_fan_speed=(
+                None
+                if data.get("chamber_fan_speed") is None
+                else float(data["chamber_fan_speed"])
+            ),
             fan_lead_time=float(data.get("fan_lead_time", 0.0)),
             nozzle_temp=float(data.get("nozzle_temp", 215.0)),
             bed_temp=float(data.get("bed_temp", 60.0)),
@@ -542,7 +659,7 @@ class Recipe:
         return _dc_replace(self, **kwargs)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "line_width": _segment_value_to_json(self.line_width),
             "layer_height": _segment_value_to_json(self.layer_height),
             "print_speed": _segment_value_to_json(self.print_speed),
@@ -561,11 +678,15 @@ class Recipe:
             "bed_temp": float(self.bed_temp),
             "flow_ratio": float(self.flow_ratio),
             "accel": None if self.accel is None else float(self.accel),
-            "pressure_advance": (
-                None if self.pressure_advance is None else float(self.pressure_advance)
-            ),
             "scarf_seam_length": float(self.scarf_seam_length),
         }
+        if self.aux_fan_speed is not None:
+            out["aux_fan_speed"] = float(self.aux_fan_speed)
+        if self.chamber_fan_speed is not None:
+            out["chamber_fan_speed"] = float(self.chamber_fan_speed)
+        if self.pressure_advance is not None:
+            out["pressure_advance"] = float(self.pressure_advance)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1327,8 +1448,12 @@ class Program:
             list(keepouts) if keepouts is not None else []
         )
         self.metadata: dict[str, str] = dict(metadata) if metadata is not None else {}
-        self.preamble_raw: str | None = preamble_raw
-        self.epilogue_raw: str | None = epilogue_raw
+        self.preamble_raw: str | None = (
+            preamble_raw if preamble_raw is not None else self.machine._overlay_preamble
+        )
+        self.epilogue_raw: str | None = (
+            epilogue_raw if epilogue_raw is not None else self.machine._overlay_epilogue
+        )
         self.inferred_notes: list[str] = []
 
     @classmethod
@@ -1693,7 +1818,7 @@ class Program:
 
         return Program(
             nodes=new_nodes,
-            machine=Machine(self.machine.to_dict()),
+            machine=self.machine._clone(),
             keepouts=copy.deepcopy(self.keepouts),
             metadata=dict(self.metadata),
             preamble_raw=self.preamble_raw,
@@ -1786,7 +1911,7 @@ class Program:
 
         return Program(
             nodes=new_nodes,
-            machine=Machine(self.machine.to_dict()),
+            machine=self.machine._clone(),
             keepouts=copy.deepcopy(self.keepouts),
             metadata=dict(self.metadata),
             preamble_raw=self.preamble_raw,
@@ -1835,6 +1960,7 @@ class Program:
         bricklayers: bool = False,
         reverse_overhangs: bool = False,
         spiral_z_hop: bool = False,
+        auto_fan: bool = False,
         **options: Any,
     ) -> Compiled:
         merged = dict(options)
@@ -1844,6 +1970,8 @@ class Program:
             merged["enable_reverse_overhangs"] = True
         if spiral_z_hop:
             merged["spiral_z_hop"] = True
+        if auto_fan:
+            merged["enable_parametric_fan"] = True
         opts_json = _build_compile_options_json(merged)
         raw = _native.compile_program_json(self.to_json(), opts_json)
         return Compiled(json.loads(raw), raw, program=self)

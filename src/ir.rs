@@ -199,10 +199,15 @@ pub struct ProcessRecipe {
     pub z_hop: f64,
     pub fan_speed: f64,
     pub fan_lead_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_fan_speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamber_fan_speed: Option<f64>,
     pub nozzle_temp: f64,
     pub bed_temp: f64,
     pub flow_ratio: f64,
     pub accel: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_advance: Option<f64>,
     /// Scarf seam ramp length (mm) for closed outer walls (0.0 = disabled).
     pub scarf_seam_length: f64,
@@ -225,6 +230,8 @@ impl Default for ProcessRecipe {
             z_hop: 0.0,
             fan_speed: 100.0,
             fan_lead_time: 0.0,
+            aux_fan_speed: None,
+            chamber_fan_speed: None,
             nozzle_temp: 215.0,
             bed_temp: 60.0,
             flow_ratio: 1.0,
