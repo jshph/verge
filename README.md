@@ -74,7 +74,7 @@ verge postprocess --bricklayers --reverse-overhangs --auto-fan
 verge preview plate.gcode.3mf -o preview.html
 ```
 
-Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.).
+Run `verge --help` for all flags (`--spiral-zhop`, `--pause-at-z`, `--scarf`, `--cooling`, `verge machine dump`, etc.), or see [`integrations/orcaslicer/`](integrations/orcaslicer/README.md) for the **OrcaSlicer 2.5+ Python plugin** and cross-platform slicer wrapper.
 
 ---
 
@@ -91,14 +91,14 @@ cp -r skills/verge ~/.bb/skills/verge
 ## Install & Docs
 
 ```bash
-# CLI binary (Rust, zero non-serde runtime deps)
+# CLI single binary (pure Rust, zero external runtime dependencies—including .gcode.3mf)
 cargo install --path .
 
-# Python extension (PyO3 / maturin)
+# Python extension (PyO3 abi3-py310 wheel; PyPI package name: verge-3d, import: verge)
 cd crates/verge-py && maturin develop --release
 ```
 
-> **Note:** The CLI currently shells out to system `python3`'s stdlib `zipfile` for `.gcode.3mf` archives; the Python package uses stdlib `zipfile` directly.
+Prebuilt Linux/macOS/Windows binaries and `abi3` wheels are automated via [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tags.
 
 - [`docs/machine-abstractions.md`](docs/machine-abstractions.md) — Declarative machine limits, IR boundaries, and the static `MacroEvent` audit contract.
 - [`docs/innovation-precedents.md`](docs/innovation-precedents.md) — Mathematical derivations for scarf seams, PCHIP SAFC, Nophead polyholes, sloped/spiral Z-hop, and fan look-ahead.

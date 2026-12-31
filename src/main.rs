@@ -1,12 +1,16 @@
 //! `verge` CLI binary: G-code safety linter, slicer post-processor, 3D previewer, and IR compiler.
 
+use md5::{Digest, Md5};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use verge::compiler::{CompileOptions, CompileStats, compile_program, insert_pause_at_z};
 use verge::ir::{IRNode, Program, Role, Vec3};
@@ -228,122 +232,153 @@ fn is_3mf_archive(path: &str) -> bool {
     false
 }
 
-const PY_READ_3MF: &str = r#"
-import sys, zipfile, json
-path = sys.argv[1]
-with zipfile.ZipFile(path, 'r') as zf:
-    names = sorted(n for n in zf.namelist() if n.startswith('Metadata/plate_') and n.endswith('.gcode'))
-    if not names:
-        names = sorted(n for n in zf.namelist() if n.lower().endswith('.gcode'))
-    out = [[n, zf.read(n).decode('utf-8', errors='replace')] for n in names]
-sys.stdout.write(json.dumps(out))
-"#;
-
-const PY_WRITE_3MF: &str = r#"
-import sys, os, json, zipfile, hashlib
-payload = json.load(sys.stdin)
-src = payload['src']
-dst = payload['dst']
-updates = {name: text.encode('utf-8') for name, text in payload['plates']}
-md5_updates = {name + '.md5': hashlib.md5(data).hexdigest().upper().encode('ascii') for name, data in updates.items()}
-tmp = dst + '.verge.tmp'
-try:
-    with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
-        seen = set()
-        for item in zin.infolist():
-            if item.filename in updates:
-                zout.writestr(item, updates[item.filename])
-                seen.add(item.filename)
-            elif item.filename in md5_updates:
-                zout.writestr(item, md5_updates[item.filename])
-            else:
-                zout.writestr(item, zin.read(item.filename))
-        for name, data in updates.items():
-            if name not in seen:
-                zout.writestr(name, data)
-    os.replace(tmp, dst)
-except Exception:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    raise
-"#;
+fn md5_hex_upper(data: &[u8]) -> String {
+    let digest = Md5::digest(data);
+    let mut hex = String::with_capacity(32);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02X}");
+    }
+    hex
+}
 
 fn read_3mf_plates(path: &str) -> Result<Vec<(String, String)>, String> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(PY_READ_3MF)
-        .arg(path)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "Reading .gcode.3mf archives requires 'python3' (stdlib zipfile) on PATH."
-                    .to_string()
-            } else {
-                format!("Failed to invoke python3 to read '{path}': {e}")
-            }
-        })?;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open .gcode.3mf archive '{path}': {e}"))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed to read .gcode.3mf archive '{path}': {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Failed to read .gcode.3mf archive '{path}': {}",
-            stderr.trim()
-        ));
+    let mut names: Vec<String> = archive
+        .file_names()
+        .filter(|n| n.starts_with("Metadata/plate_") && n.ends_with(".gcode"))
+        .map(String::from)
+        .collect();
+    if names.is_empty() {
+        names = archive
+            .file_names()
+            .filter(|n| n.to_ascii_lowercase().ends_with(".gcode"))
+            .map(String::from)
+            .collect();
     }
+    names.sort();
 
-    let plates: Vec<(String, String)> = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Failed to decode .gcode.3mf plate list from '{path}': {e}"))?;
-
-    if plates.is_empty() {
+    if names.is_empty() {
         return Err(format!(
             "No G-code plate entries (Metadata/plate_*.gcode) found in '{path}'"
         ));
     }
+
+    let mut plates = Vec::with_capacity(names.len());
+    for name in names {
+        let mut entry = archive
+            .by_name(&name)
+            .map_err(|e| format!("Failed to read entry '{name}' in '{path}': {e}"))?;
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to decompress entry '{name}' in '{path}': {e}"))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        plates.push((name, text));
+    }
+
     Ok(plates)
 }
 
-fn write_3mf_plates(src: &str, dst: &str, plates: &[(String, String)]) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct WritePayload<'a> {
-        src: &'a str,
-        dst: &'a str,
-        plates: &'a [(String, String)],
-    }
+fn write_3mf_plates_to_path(
+    src: &str,
+    tmp_path: &str,
+    plates: &[(String, String)],
+) -> Result<(), String> {
+    let updates: HashMap<&str, &[u8]> = plates
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_bytes()))
+        .collect();
+    let md5_updates: HashMap<String, Vec<u8>> = plates
+        .iter()
+        .map(|(name, text)| {
+            (
+                format!("{name}.md5"),
+                md5_hex_upper(text.as_bytes()).into_bytes(),
+            )
+        })
+        .collect();
 
-    let payload_bytes = serde_json::to_vec(&WritePayload { src, dst, plates })
-        .map_err(|e| format!("Failed to serialize .gcode.3mf update payload: {e}"))?;
+    let src_file = fs::File::open(src)
+        .map_err(|e| format!("Failed to open source .gcode.3mf archive '{src}': {e}"))?;
+    let mut zin = ZipArchive::new(src_file)
+        .map_err(|e| format!("Failed to read source .gcode.3mf archive '{src}': {e}"))?;
 
-    let mut child = Command::new("python3")
-        .arg("-c")
-        .arg(PY_WRITE_3MF)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "Writing .gcode.3mf archives requires 'python3' (stdlib zipfile) on PATH."
-                    .to_string()
-            } else {
-                format!("Failed to invoke python3 to write '{dst}': {e}")
+    let tmp_file = fs::File::create(tmp_path)
+        .map_err(|e| format!("Failed to create temporary .gcode.3mf file '{tmp_path}': {e}"))?;
+    let mut zout = ZipWriter::new(tmp_file);
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(updates.len());
+    for i in 0..zin.len() {
+        let entry = zin
+            .by_index(i)
+            .map_err(|e| format!("Failed to read entry #{i} from '{src}': {e}"))?;
+        let name = entry.name().to_string();
+
+        let replacement: Option<&[u8]> = if let Some(&data) = updates.get(name.as_str()) {
+            seen.insert(name.clone());
+            Some(data)
+        } else {
+            md5_updates.get(&name).map(Vec::as_slice)
+        };
+
+        if let Some(data) = replacement {
+            let method = match entry.compression() {
+                CompressionMethod::Stored => CompressionMethod::Stored,
+                _ => CompressionMethod::Deflated,
+            };
+            let mut opts = SimpleFileOptions::default().compression_method(method);
+            if let Some(dt) = entry.last_modified() {
+                opts = opts.last_modified_time(dt);
             }
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload_bytes)
-            .map_err(|e| format!("Failed to stream plate updates to python3: {e}"))?;
+            if let Some(mode) = entry.unix_mode() {
+                opts = opts.unix_permissions(mode);
+            }
+            zout.start_file(&name, opts)
+                .map_err(|e| format!("Failed to start entry '{name}' in '{tmp_path}': {e}"))?;
+            zout.write_all(data)
+                .map_err(|e| format!("Failed to write entry '{name}' in '{tmp_path}': {e}"))?;
+        } else {
+            zout.raw_copy_file(entry)
+                .map_err(|e| format!("Failed to copy entry '{name}' from '{src}': {e}"))?;
+        }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting for python3 while writing '{dst}': {e}"))?;
+    for (name, text) in plates {
+        if !seen.contains(name) {
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zout.start_file(name, opts)
+                .map_err(|e| format!("Failed to start entry '{name}' in '{tmp_path}': {e}"))?;
+            zout.write_all(text.as_bytes())
+                .map_err(|e| format!("Failed to write entry '{name}' in '{tmp_path}': {e}"))?;
+        }
+    }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Failed to write .gcode.3mf archive '{dst}': {}",
-            stderr.trim()
-        ));
+    let mut out_file = zout
+        .finish()
+        .map_err(|e| format!("Failed to finalize .gcode.3mf archive '{tmp_path}': {e}"))?;
+    out_file
+        .flush()
+        .map_err(|e| format!("Failed to flush .gcode.3mf archive '{tmp_path}': {e}"))?;
+    Ok(())
+}
+
+fn write_3mf_plates(src: &str, dst: &str, plates: &[(String, String)]) -> Result<(), String> {
+    let tmp_path = format!("{dst}.verge.{}.tmp", std::process::id());
+    let write_res = write_3mf_plates_to_path(src, &tmp_path, plates);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write .gcode.3mf archive '{dst}': {e}"));
     }
     Ok(())
 }

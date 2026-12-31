@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-cli:
+    name: CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build verge CLI
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin verge
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          if [[ "${VERSION}" != v* ]]; then
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          STAGE="verge-${VERSION}-${{ matrix.target }}"
+          mkdir -p "${STAGE}" release-assets
+          cp "target/${{ matrix.target }}/release/verge" "${STAGE}/"
+          cp LICENSE README.md "${STAGE}/"
+          tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          if (-not $version.StartsWith("v")) {
+            $version = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $stage = "verge-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage, "release-assets" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/verge.exe" "$stage/"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "release-assets/$stage.zip"
+
+      - name: Upload CLI archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: release-assets/*
+
+  release-github:
+    name: Publish GitHub Release
+    needs: [build-cli]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum verge-*.tar.gz verge-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/verge-*.tar.gz
+            release-assets/verge-*.zip
+            release-assets/SHA256SUMS.txt
+
+  build-wheels:
+    name: Wheel (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64
+            manylinux: ""
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64
+            manylinux: ""
+          - label: windows-x64
+            os: windows-latest
+            target: x64
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist --strip --manifest-path crates/verge-py/Cargo.toml
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheel-${{ matrix.label }}
+          path: dist/*.whl
+
+  build-sdist:
+    name: Source distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path crates/verge-py/Cargo.toml
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-sdist
+          path: dist/*.tar.gz
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build-wheels, build-sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/verge-3d
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheels & sdist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pypi-*
+          path: dist
+          merge-multiple: true
+
+      - name: Inspect artifacts before publish
+        run: ls -la dist
+
+      - name: Publish distributions to PyPI (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

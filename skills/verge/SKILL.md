@@ -1,6 +1,6 @@
 ---
 name: verge
-description: "Lint, post-process, preview, splice, and programmatically author 3D printing toolpaths with verge. Use when checking or fixing G-code/.gcode.3mf files, adding OrcaSlicer/PrusaSlicer post-processing passes, scripting non-planar or variable-width prints, or splicing custom toolpaths into an existing sliced part."
+description: "Lint, surgically patch, post-process, preview, splice, and programmatically author 3D printing toolpaths with verge. Use when checking or fixing .gcode/.bgcode/.gcode.3mf files, adding OrcaSlicer/PrusaSlicer post-processing passes, scripting non-planar or variable-width prints, or splicing custom toolpaths into an existing sliced part."
 ---
 
 # Verge: Verified 3D Printing Toolpaths
@@ -9,30 +9,42 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
 
 ## Pick the right workflow
 
-1. **Check, preview, or post-process an existing sliced file (`.gcode` or `.gcode.3mf`)** — use the CLI first.
+1. **Lint, inspect, or preview an existing sliced file (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with the CLI:
    ```sh
    verge check plate.gcode.3mf --json
    verge preview plate.gcode.3mf -o preview.html
-   verge postprocess --scarf --fan-lookahead plate.gcode.3mf -o out.gcode.3mf
+   verge machine list
+   verge machine dump cc2-cosmos --material petg > my_machine.json
    ```
    - `verge check` auto-infers the printer and material from slicer headers / `SLIC3R_*` env vars and exits `0` on pass, `1` on physical errors.
-   - `verge postprocess` verifies by default before writing (`--no-verify` to opt out) and preserves start/end G-code verbatim.
 
-2. **Modify part of a real sliced print (hybrid slicing — prefer this over coding a whole part from scratch)** — load the slicer file in Python, script only the custom region, splice it back in, verify, and preview:
+2. **Surgically fix a localized defect (`verge patch`) or add slicer passes (`verge postprocess`)** — both support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
+   ```sh
+   # Localized repair by 3D point (--at/--radius), --z-band, --box, or --feature:
+   verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
+   verge patch part.gcode.3mf --z-band 4.0..8.0 --fix weak-layer --temp-delta 5 --preview fixed.html -o fixed.gcode.3mf
+
+   # Whole-file post-processing passes:
+   verge postprocess --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop \
+     --auto-fan --pause-at-z 12.4 --pause-message "Insert M3 nut" plate.gcode.3mf -o out.gcode.3mf
+   ```
+   - `--fix` presets: `overhang`, `stringing`, `seam`, `bridge`, `ringing`, `weak-layer`, `under-extrusion`, `over-extrusion` (combinable with `--speed-scale`, `--fan`, `--fan-lead`, `--flow-scale`, `--wipe`, `--scarf`, `--z-hop`, `--accel`, `--temp-delta`).
+
+3. **Modify part of a real sliced print (hybrid slicing — prefer this over coding a whole part from scratch)** — load the slicer file in Python, script only the custom region, splice or patch it, verify, and preview:
    ```python
    import verge as vg
 
    base = vg.Program.load("part.gcode.3mf")
    cx, cy = base.center_xy
    recipe = base.machine.default_recipe(scarf_seam_length=4.0, print_speed=45.0)
-   # Build only the custom Z band around (cx, cy), then splice:
+   # Build only the custom Z band around (cx, cy), then splice (or use base.patch_at / base.patch_z):
    hybrid = base.splice_z(z_min, z_max, custom_paths)
    compiled = hybrid.compile()
    report = hybrid.verify(compiled)
    ```
    Read [references/python-api.md](references/python-api.md) before writing Python scripts.
 
-3. **Author a parametric, non-planar, or functional print from scratch** — use `vg.Machine` (including `vg.Machine.cc2_cosmos().with_overlay("my_cal.json")` for layered calibration configs), `vg.Region`, `vg.Path`, `Program.deform_z(..., auto_layer_height=True)`, `Program.modulate_width(...)`, `Program.adapt_width_to_spacing(..., fill_gaps=...)`, `compile(auto_fan=True)`, and `vg.Contract` (`airtight`, `conductive_trace`, `intentional_under_extrusion`). Read [references/python-api.md](references/python-api.md) for the exact API.
+4. **Author a parametric, non-planar, variable-width, or functional print from scratch** — use `vg.Machine` presets (`a1_mini`, `p1s`, `voron`, `prusa_mk4`, `cc2_cosmos`) with `.with_overlay("my_cal.json")`, `vg.Region`, `vg.Path(..., contracts=[...])`, `Program.deform_z(..., auto_layer_height=True)`, `Program.modulate_width(...)`, `Program.adapt_width_to_spacing(..., fill_gaps=...)`, and `compile(auto_fan=True, bricklayers=..., reverse_overhangs=..., spiral_z_hop=...)`. Read [references/python-api.md](references/python-api.md) for exact signatures.
 
 ## Non-planar & textured surface rules
 
@@ -52,6 +64,7 @@ Always loop until `report.ok` is true before returning G-code:
 
 - **Bed coordinates vs. centered coordinates:** Standalone `vg.Program` coordinates are centered at `(0, 0)` (e.g. `[-128..128]` on P1S), whereas lifted slicer G-code uses bed coordinates. Always inspect `base.center_xy` and `base.z_range` before splicing.
 - **PLA defaults on non-PLA materials:** Bare `vg.Recipe()` defaults to PLA (`215°C / 60°C`). Always use `machine.default_recipe(...)` or `vg.Recipe.for_material("petg" | "abs" | "tpu")` so temperatures and fan ceilings match the filament.
+- **Contracts belong on `Path`, not `Program`:** Pass `contracts=[vg.Contract.airtight()]` to `vg.Path(...)` or `Region.to_path(...)`; `vg.Program(...)` does not accept a `contracts` keyword argument.
 - **Uncompensated non-planar slopes:** Always keep `auto_layer_height=True` and `max_seg_len=1.0` (the defaults) in `Program.deform_z(...)` so long straight edges subdivide cleanly and extrusion volume adapts to local Z spacing.
-- **Stripping printer startup/shutdown:** Never manually rebuild start/end G-code when modifying a sliced file; `Program.load()` + `splice_z()` preserve `preamble_raw`, `epilogue_raw`, `PRINT_START`, homing, bed mesh, and Bambu AMS blocks verbatim.
+- **Stripping printer startup/shutdown:** Never manually rebuild start/end G-code when modifying a sliced file; `Program.load()` + `splice_z()` / `patch_at()` / `patch_z()` preserve `preamble_raw`, `epilogue_raw`, `PRINT_START`, homing, bed mesh, and Bambu AMS blocks verbatim.
 - **Unprinted assumptions:** Passing `verge check` guarantees geometric, kinematic, flow, and thermal-model safety—not bed adhesion or filament dryness. Always tell the user to inspect `preview.html` before printing.

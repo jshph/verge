@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Zero-dependency OrcaSlicer / PrusaSlicer / Bambu Studio post-processing wrapper for Verge.
+
+Invoke from a slicer's "Post-processing scripts" field:
+    python3 /path/to/verge_postprocess.py --verify-only
+    python3 /path/to/verge_postprocess.py --bricklayers --reverse-overhangs --auto-fan
+    python3 /path/to/verge_postprocess.py --auto-fan --preview
+
+The slicer automatically appends the exported G-code (or .gcode.3mf / .bgcode)
+file path as the final positional argument and passes SLIC3R_* environment
+variables, which this wrapper forwards verbatim to `verge`.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Mapping, Sequence
+
+
+def _binary_name(is_windows: bool) -> str:
+    return "verge.exe" if is_windows else "verge"
+
+
+def find_verge_binary(
+    *,
+    explicit_bin: str | None = None,
+    env: Mapping[str, str] | None = None,
+    script_dir: Path | None = None,
+    home_dir: Path | None = None,
+    is_windows: bool | None = None,
+    which_fn=shutil.which,
+) -> Path:
+    """Locate the `verge` binary across macOS, Linux, and Windows.
+
+    Search order:
+      1. `--verge-bin` CLI flag (if provided)
+      2. `VERGE_BIN` environment variable
+      3. `PATH` via `shutil.which("verge")` (and `"verge.exe"` on Windows)
+      4. Cargo bin directory (`~/.cargo/bin/verge` or `%USERPROFILE%\\.cargo\\bin\\verge.exe`)
+      5. Beside this script (`<script_dir>/verge[.exe]`)
+
+    Raises FileNotFoundError with all checked locations if not found.
+    """
+    env_map = os.environ if env is None else env
+    win = (os.name == "nt") if is_windows is None else is_windows
+    bin_name = _binary_name(win)
+    checked: list[str] = []
+
+    if explicit_bin:
+        candidate = Path(explicit_bin).expanduser()
+        checked.append(f"--verge-bin={candidate}")
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(
+            f"Verge binary specified via --verge-bin does not exist: {candidate}"
+        )
+
+    env_bin = env_map.get("VERGE_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        checked.append(f"VERGE_BIN={candidate}")
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(
+            f"Verge binary specified via VERGE_BIN does not exist: {candidate}"
+        )
+
+    path_env = env_map.get("PATH")
+    found_on_path = which_fn(bin_name, path=path_env) if path_env is not None else which_fn(bin_name)
+    if not found_on_path and win:
+        found_on_path = which_fn("verge", path=path_env) if path_env is not None else which_fn("verge")
+    checked.append(f"PATH ({bin_name})")
+    if found_on_path:
+        return Path(found_on_path)
+
+    cargo_candidates: list[Path] = []
+    if win:
+        userprofile = env_map.get("USERPROFILE", "").strip()
+        if userprofile:
+            cargo_candidates.append(Path(userprofile) / ".cargo" / "bin" / bin_name)
+    resolved_home = Path.home() if home_dir is None else home_dir
+    cargo_home = resolved_home / ".cargo" / "bin" / bin_name
+    if cargo_home not in cargo_candidates:
+        cargo_candidates.append(cargo_home)
+
+    for candidate in cargo_candidates:
+        checked.append(str(candidate))
+        if candidate.is_file():
+            return candidate
+
+    resolved_script_dir = (
+        Path(__file__).resolve().parent if script_dir is None else script_dir
+    )
+    beside = resolved_script_dir / bin_name
+    checked.append(str(beside))
+    if beside.is_file():
+        return beside
+
+    checked_str = "\n  - ".join(checked)
+    raise FileNotFoundError(
+        "Could not locate the 'verge' binary.\n"
+        f"Searched:\n  - {checked_str}\n"
+        "Install with `cargo install --path .` (or place `verge` on PATH), "
+        "or set VERGE_BIN=/absolute/path/to/verge."
+    )
+
+
+def default_preview_path(gcode_path: Path) -> Path:
+    """Derive a default HTML5 3D preview path beside the input G-code file."""
+    name = gcode_path.name
+    lower = name.lower()
+    for suffix in (".gcode.3mf", ".gcode", ".bgcode", ".gco", ".g"):
+        if lower.endswith(suffix):
+            stem = name[: -len(suffix)]
+            return gcode_path.with_name(f"{stem}.verge.html")
+    return gcode_path.with_name(f"{name}.verge.html")
+
+
+def _print_help(stream=None) -> None:
+    out = sys.stdout if stream is None else stream
+    out.write(
+        """\
+verge_postprocess.py - OrcaSlicer / PrusaSlicer / Bambu Studio post-processing wrapper for Verge
+
+USAGE:
+    python3 verge_postprocess.py [OPTIONS] <file.gcode|file.bgcode|file.gcode.3mf>
+
+PRESET MODES:
+    --verify-only           Audit G-code with `verge check` without modifying the file.
+                            (If combined with --preview, runs `verge postprocess --preview`
+                            with no transforms so the file is verified and previewed in-place
+                            without modification.)
+    --bricklayers           Stagger alternating intermediate inner walls (BrickLayers)
+    --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
+    --auto-fan              Enable parametric feature-aware cooling fan control
+    --preview               Write a 3D HTML5 preview beside the input (<stem>.verge.html)
+    --preview=<path.html>   Write a 3D HTML5 preview to an explicit path
+    --preview-path <path>   Write a 3D HTML5 preview to an explicit path
+
+ADDITIONAL VERGE OPTIONS:
+    --scarf                 Enable volume-conserving scarf seams on closed outer walls
+    --fan-lookahead         Enable backward time-integrated fan spin-up look-ahead
+    --cooling               Enable dynamic layer-time cooling throttle & fan boost
+    --travel-opt            Enable island reordering and keep-out combing
+    --spiral-zhop           Use helical spiral Z-hop lifts
+    --no-verify             Skip physical verification before writing output
+    --machine <profile>     Override auto-inferred machine (a1-mini|p1s|voron|prusa-mk4|cc2-cosmos|<json>)
+    --material <mat>        Override material thermal profile (pla|petg|abs|tpu)
+    --pause-at-z <mm>       Insert verified mid-print pause at Z >= <mm> (repeatable)
+    --pause-message <text>  Message for --pause-at-z
+    --report <path.json>    Write JSON verification & compilation report
+    -o, --output <file>     Write output to <file> instead of modifying input in-place
+
+WRAPPER OPTIONS:
+    --verge-bin <path>      Explicit path to the `verge` binary (overrides VERGE_BIN and PATH)
+    -h, --help              Show this help message
+"""
+    )
+
+
+class UsageError(ValueError):
+    """Raised when wrapper CLI arguments are invalid."""
+
+
+def parse_wrapper_args(argv: Sequence[str]) -> dict:
+    """Parse wrapper arguments without greedily consuming the trailing G-code path."""
+    opts: dict = {
+        "help": False,
+        "verify_only": False,
+        "bricklayers": False,
+        "reverse_overhangs": False,
+        "auto_fan": False,
+        "scarf": False,
+        "fan_lookahead": False,
+        "cooling": False,
+        "travel_opt": False,
+        "spiral_zhop": False,
+        "no_verify": False,
+        "preview": False,
+        "preview_path": None,
+        "machine": None,
+        "material": None,
+        "report": None,
+        "output": None,
+        "pause_at_z": [],
+        "pause_message": None,
+        "verge_bin": None,
+        "gcode_path": None,
+    }
+
+    i = 0
+    n = len(argv)
+
+    def next_value(flag: str) -> str:
+        nonlocal i
+        i += 1
+        if i >= n:
+            raise UsageError(f"{flag} requires a value")
+        return argv[i]
+
+    while i < n:
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg == "--verify-only":
+            opts["verify_only"] = True
+        elif arg == "--bricklayers":
+            opts["bricklayers"] = True
+        elif arg == "--reverse-overhangs":
+            opts["reverse_overhangs"] = True
+        elif arg == "--auto-fan":
+            opts["auto_fan"] = True
+        elif arg == "--scarf":
+            opts["scarf"] = True
+        elif arg == "--fan-lookahead":
+            opts["fan_lookahead"] = True
+        elif arg == "--cooling":
+            opts["cooling"] = True
+        elif arg == "--travel-opt":
+            opts["travel_opt"] = True
+        elif arg == "--spiral-zhop":
+            opts["spiral_zhop"] = True
+        elif arg == "--no-verify":
+            opts["no_verify"] = True
+        elif arg == "--verify":
+            opts["no_verify"] = False
+        elif arg == "--preview":
+            opts["preview"] = True
+        elif arg.startswith("--preview="):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                raise UsageError("--preview= requires a non-empty file path")
+            opts["preview"] = True
+            opts["preview_path"] = val
+        elif arg == "--preview-path":
+            opts["preview"] = True
+            opts["preview_path"] = next_value("--preview-path")
+        elif arg.startswith("--preview-path="):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                raise UsageError("--preview-path= requires a non-empty file path")
+            opts["preview"] = True
+            opts["preview_path"] = val
+        elif arg in ("--machine", "-m"):
+            opts["machine"] = next_value("--machine")
+        elif arg.startswith("--machine="):
+            opts["machine"] = arg.split("=", 1)[1]
+        elif arg == "--material":
+            opts["material"] = next_value("--material")
+        elif arg.startswith("--material="):
+            opts["material"] = arg.split("=", 1)[1]
+        elif arg == "--report":
+            opts["report"] = next_value("--report")
+        elif arg.startswith("--report="):
+            opts["report"] = arg.split("=", 1)[1]
+        elif arg in ("-o", "--output"):
+            opts["output"] = next_value(arg)
+        elif arg.startswith("--output="):
+            opts["output"] = arg.split("=", 1)[1]
+        elif arg == "--pause-at-z":
+            opts["pause_at_z"].append(next_value("--pause-at-z"))
+        elif arg.startswith("--pause-at-z="):
+            opts["pause_at_z"].append(arg.split("=", 1)[1])
+        elif arg == "--pause-message":
+            opts["pause_message"] = next_value("--pause-message")
+        elif arg.startswith("--pause-message="):
+            opts["pause_message"] = arg.split("=", 1)[1]
+        elif arg == "--verge-bin":
+            opts["verge_bin"] = next_value("--verge-bin")
+        elif arg.startswith("--verge-bin="):
+            opts["verge_bin"] = arg.split("=", 1)[1]
+        elif arg.startswith("-"):
+            raise UsageError(f"Unknown option: {arg}")
+        else:
+            if opts["gcode_path"] is not None:
+                raise UsageError(
+                    f"Unexpected extra positional argument '{arg}' "
+                    f"(already have input '{opts['gcode_path']}')"
+                )
+            opts["gcode_path"] = arg
+        i += 1
+
+    return opts
+
+
+def build_verge_command(verge_bin: Path, opts: dict) -> list[str]:
+    """Translate parsed wrapper options into the exact `verge` CLI argv list."""
+    gcode_path = opts.get("gcode_path")
+    if not gcode_path:
+        raise UsageError(
+            "Missing G-code file path. Slicers append the file path automatically "
+            "as the last positional argument."
+        )
+
+    transform_flags = [
+        flag
+        for key, flag in (
+            ("bricklayers", "--bricklayers"),
+            ("reverse_overhangs", "--reverse-overhangs"),
+            ("auto_fan", "--auto-fan"),
+            ("scarf", "--scarf"),
+            ("fan_lookahead", "--fan-lookahead"),
+            ("cooling", "--cooling"),
+            ("travel_opt", "--travel-opt"),
+            ("spiral_zhop", "--spiral-zhop"),
+        )
+        if opts.get(key)
+    ]
+    has_pauses = bool(opts.get("pause_at_z"))
+    has_transforms = bool(transform_flags) or has_pauses
+
+    if opts.get("verify_only") and has_transforms:
+        raise UsageError(
+            "--verify-only cannot be combined with transform flags "
+            f"({', '.join(transform_flags + (['--pause-at-z'] if has_pauses else []))})."
+        )
+    if opts.get("verify_only") and opts.get("no_verify"):
+        raise UsageError("--verify-only cannot be combined with --no-verify.")
+    if opts.get("verify_only") and opts.get("output"):
+        raise UsageError("--verify-only cannot be combined with -o/--output.")
+
+    # Pure --verify-only without --preview or --report runs `verge check`
+    # (which executes both IR verification and raw G-code safety auditing).
+    if opts.get("verify_only") and not opts.get("preview") and not opts.get("report"):
+        cmd = [str(verge_bin), "check"]
+        if opts.get("machine"):
+            cmd.extend(["--machine", opts["machine"]])
+        if opts.get("material"):
+            cmd.extend(["--material", opts["material"]])
+        cmd.append(str(gcode_path))
+        return cmd
+
+    cmd = [str(verge_bin), "postprocess"]
+    if opts.get("no_verify"):
+        cmd.append("--no-verify")
+    cmd.extend(transform_flags)
+
+    for z_val in opts.get("pause_at_z", []):
+        cmd.extend(["--pause-at-z", str(z_val)])
+    if opts.get("pause_message"):
+        cmd.extend(["--pause-message", opts["pause_message"]])
+    if opts.get("machine"):
+        cmd.extend(["--machine", opts["machine"]])
+    if opts.get("material"):
+        cmd.extend(["--material", opts["material"]])
+    if opts.get("report"):
+        cmd.extend(["--report", opts["report"]])
+    if opts.get("preview"):
+        preview_target = (
+            Path(opts["preview_path"])
+            if opts.get("preview_path")
+            else default_preview_path(Path(gcode_path))
+        )
+        cmd.extend(["--preview", str(preview_target)])
+    if opts.get("output"):
+        cmd.extend(["--output", opts["output"]])
+
+    cmd.append(str(gcode_path))
+    return cmd
+
+
+def _format_failure_diagnostic(
+    cmd: Sequence[str],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    env: Mapping[str, str],
+) -> str:
+    """Format a clear, actionable stderr message for slicer error dialogs."""
+    slic3r_keys = sorted(k for k in env if k.startswith("SLIC3R_"))
+    lines = [
+        f"[verge-postprocess] Verge failed (exit code {returncode}).",
+        f"[verge-postprocess] Command: {' '.join(cmd)}",
+    ]
+    if slic3r_keys:
+        preview_keys = ", ".join(slic3r_keys[:6])
+        suffix = f" (+{len(slic3r_keys) - 6} more)" if len(slic3r_keys) > 6 else ""
+        lines.append(f"[verge-postprocess] Slicer env detected: {preview_keys}{suffix}")
+
+    stderr_clean = stderr.strip()
+    stdout_clean = stdout.strip()
+    if stderr_clean:
+        lines.append("[verge-postprocess] --- verge stderr ---")
+        lines.append(stderr_clean)
+    if stdout_clean:
+        lines.append("[verge-postprocess] --- verge stdout ---")
+        lines.append(stdout_clean)
+    if not stderr_clean and not stdout_clean:
+        lines.append(
+            "[verge-postprocess] Verge produced no output. Check that the binary is "
+            "executable and the input G-code path is readable."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_postprocess(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    stdout_stream=None,
+    stderr_stream=None,
+    runner=None,
+) -> int:
+    """Main entry point returning a process exit code."""
+    out = sys.stdout if stdout_stream is None else stdout_stream
+    err = sys.stderr if stderr_stream is None else stderr_stream
+    env_map = dict(os.environ if env is None else env)
+    run_fn = subprocess.run if runner is None else runner
+
+    try:
+        opts = parse_wrapper_args(argv)
+    except UsageError as exc:
+        err.write(f"[verge-postprocess] Argument error: {exc}\n")
+        err.write("[verge-postprocess] Run with --help for usage.\n")
+        return 2
+
+    if opts["help"]:
+        _print_help(out)
+        return 0
+
+    gcode_path = opts.get("gcode_path")
+    if not gcode_path:
+        err.write(
+            "[verge-postprocess] Error: missing G-code file path argument.\n"
+            "Configure this script in your slicer's Post-processing scripts field "
+            "(the slicer automatically appends the G-code file path).\n"
+        )
+        return 2
+
+    if not Path(gcode_path).is_file():
+        err.write(
+            f"[verge-postprocess] Error: G-code file not found: {gcode_path}\n"
+        )
+        return 1
+
+    try:
+        verge_bin = find_verge_binary(explicit_bin=opts.get("verge_bin"), env=env_map)
+    except FileNotFoundError as exc:
+        err.write(f"[verge-postprocess] Error: {exc}\n")
+        return 1
+
+    try:
+        cmd = build_verge_command(verge_bin, opts)
+    except UsageError as exc:
+        err.write(f"[verge-postprocess] Argument error: {exc}\n")
+        return 2
+
+    try:
+        completed = run_fn(
+            cmd,
+            env=env_map,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        err.write(
+            f"[verge-postprocess] Error launching '{verge_bin}': {exc}\n"
+        )
+        return 1
+
+    if completed.returncode != 0:
+        err.write(
+            _format_failure_diagnostic(
+                cmd,
+                completed.returncode,
+                completed.stdout or "",
+                completed.stderr or "",
+                env_map,
+            )
+        )
+        return completed.returncode
+
+    if completed.stdout:
+        out.write(completed.stdout)
+    if completed.stderr:
+        err.write(completed.stderr)
+    return 0
+
+
+def main() -> int:
+    return run_postprocess(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

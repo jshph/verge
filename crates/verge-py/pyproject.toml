@@ -3,17 +3,60 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "verge"
+name = "verge-3d"
 version = "0.2.0"
 requires-python = ">=3.10"
 description = "Programmable & hybrid 3D printing toolpaths, physical verifier, and 3D previewer (Rust/PyO3)"
 license = { text = "MIT" }
+readme = { text = """# `verge-3d` (`import verge`)
+
+Programmable & hybrid 3D-printing toolpaths, physical verifier, and offline 3D HTML5 previewer backed by the native Rust `verge` engine.
+
+- **Install:** `pip install verge-3d`
+- **Import:** `import verge as vg`
+- **Capabilities:** Lift `.gcode`, Prusa `.bgcode`, and OrcaSlicer/Bambu `.gcode.3mf` plates into a typed Semantic Toolpath IR (preserving start/end firmware macros), splice non-planar or variable-width regions, surgically patch defects, verify 3D nozzle/shroud clearance, volumetric flow, and thermal limits in milliseconds, and export zero-CDN 3D HTML5 previews.
+- **Zero required runtime dependencies:** Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
+
+See the [GitHub repository](https://github.com/jshph/verge) for runnable examples, CLI documentation, and machine profile guides.
+""", content-type = "text/markdown" }
+keywords = [
+    "3d-printing",
+    "gcode",
+    "additive-manufacturing",
+    "toolpath",
+    "non-planar",
+    "orcaslicer",
+    "prusaslicer",
+    "robotics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Compilers",
+]
 
 [project.urls]
 Homepage = "https://github.com/jshph/verge"
 Repository = "https://github.com/jshph/verge"
+Documentation = "https://github.com/jshph/verge#readme"
+Issues = "https://github.com/jshph/verge/issues"
+Changelog = "https://github.com/jshph/verge/releases"
 
 [tool.maturin]
 python-source = "python"
 module-name = "verge._native"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]
