@@ -39,6 +39,15 @@ jobs:
               raise SystemExit(f"ERROR: Manifest version mismatch: {versions}")
 
           manifest_ver = next(iter(unique))
+          plugin_path = pathlib.Path("integrations/orcaslicer/verge_orca_plugin.py")
+          if plugin_path.is_file():
+              ptext = plugin_path.read_text(encoding="utf-8")
+              expected_line = f'# version = "{manifest_ver}"'
+              if expected_line not in ptext:
+                  raise SystemExit(
+                      f"ERROR: {plugin_path} missing '{expected_line}' (out of sync with {manifest_ver})"
+                  )
+              print(f"  {plugin_path}: {manifest_ver}")
           ref = os.environ.get("GITHUB_REF", "")
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
           if ref.startswith("refs/tags/v"):

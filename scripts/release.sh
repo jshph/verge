@@ -59,13 +59,15 @@ MANIFESTS=(
   "crates/verge-py/Cargo.toml"
   "crates/verge-py/pyproject.toml"
 )
+PLUGIN_FILE="integrations/orcaslicer/verge_orca_plugin.py"
 
-python3 - "$VERSION" "$DRY_RUN" "${MANIFESTS[@]}" <<'PY'
+python3 - "$VERSION" "$DRY_RUN" "$PLUGIN_FILE" "${MANIFESTS[@]}" <<'PY'
 import pathlib, re, sys, tomllib
 
 target = sys.argv[1]
 dry_run = sys.argv[2] == "true"
-paths = sys.argv[3:]
+plugin_path = pathlib.Path(sys.argv[3])
+paths = sys.argv[4:]
 
 changed = []
 for p_str in paths:
@@ -93,16 +95,37 @@ for p_str in paths:
         p.write_text(new_text, encoding="utf-8")
     changed.append(p_str)
 
+if plugin_path.is_file():
+    ptext = plugin_path.read_text(encoding="utf-8")
+    updated = re.sub(
+        r'(?m)^# version = "[^"]+"',
+        f'# version = "{target}"',
+        ptext,
+        count=1,
+    )
+    updated = re.sub(
+        r'verge-3d>=[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?',
+        f'verge-3d>={target}',
+        updated,
+    )
+    if updated != ptext:
+        print(f"  {plugin_path}: synced plugin version & verge-3d>={target}")
+        if not dry_run:
+            plugin_path.write_text(updated, encoding="utf-8")
+        changed.append(str(plugin_path))
+    else:
+        print(f"  {plugin_path}: already {target}")
+
 if dry_run:
-    print(f"[dry-run] Would tag {target} (changed {len(changed)} manifest(s))")
+    print(f"[dry-run] Would tag {target} (changed {len(changed)} file(s))")
 PY
 
 if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
-if ! git diff --quiet -- "${MANIFESTS[@]}"; then
-  git add "${MANIFESTS[@]}"
+if ! git diff --quiet -- "${MANIFESTS[@]}" "$PLUGIN_FILE"; then
+  git add "${MANIFESTS[@]}" "$PLUGIN_FILE"
   git commit -m "release: ${TAG}"
 fi
 
