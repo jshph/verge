@@ -3967,7 +3967,9 @@ pub fn apply_conformal_top_skin(
         };
 
         // 3. Conformal top skin layers `s = 1..=eff_skin_layers`.
-        let skin_band_h = (0.45 * h_skin).clamp(0.045, 0.085);
+        // Scale Z-band height to the minimum slope-compressed `lh` (`h_min`) so even steep
+        // 50-75 deg deep-ridge textures (like Bark) never exceed `0.5 * lh_k` nozzle-tip clearance.
+        let skin_band_h = (0.45 * h_min.min(h_skin)).clamp(0.038, 0.060);
         for s in 1..=eff_skin_layers {
             max_layer_index += 1;
             let is_topmost = s == eff_skin_layers;
