@@ -503,6 +503,43 @@ fn test_extruder_flow_slew_rate_violation() {
             report.summary()
         );
     }
+
+    // Unmodified lifted slicer Arachne path with brief high-speed flow spike -> warning, not hard error.
+    {
+        let machine = MachineProfile::bambu_p1s();
+        let n_seg = 20usize;
+        let widths: Vec<f64> = (0..n_seg)
+            .map(|s| if s % 2 == 0 { 0.30 } else { 0.72 })
+            .collect();
+        let mut recipe = pla_recipe(0);
+        recipe.print_speed = SegmentValue::Scalar(180.0);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.line_width = SegmentValue::PerSegment(widths);
+
+        let path = ExtrudePath::new(
+            line_points(n_seg, 0.5, 0.0, 0.20),
+            Role::OuterWall,
+            recipe,
+            Provenance::new("Outer wall", Some(5)).with_tag("lifted_gcode"),
+            false,
+        );
+        let prog = Program::new(vec![IRNode::Extrude(path)], machine);
+        let report = verify_program(&prog, None, None);
+
+        assert!(
+            report.ok,
+            "Unmodified lifted slicer Arachne path should not fail verification with hard flow-slew errors:\n{}",
+            report.summary()
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|i| i.code == "extruder_flow_slew_exceeded"),
+            "Expected extruder_flow_slew_exceeded warning on high-speed lifted Arachne spike:\n{}",
+            report.summary()
+        );
+    }
 }
 
 #[test]
@@ -1026,5 +1063,209 @@ fn test_cc2_cosmos_preset_and_pressure_advance() {
         compiled.gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0240"),
         "Klipper CC2 Cosmos should emit SET_PRESSURE_ADVANCE ADVANCE=0.0240, got:\n{}",
         compiled.gcode
+    );
+}
+
+#[test]
+fn test_fan_and_material_parameterized_interface_cold_weld() {
+    let mut no_cool = CompileOptions::default();
+    no_cool.enable_cooling_pass = false;
+    no_cool.enable_parametric_fan = false;
+    no_cool.enable_scarf_seam = false;
+
+    let build_slow_ring = |machine: MachineProfile, recipe: ProcessRecipe, lh: f64| {
+        let mut nodes = Vec::new();
+        for layer in 0..6usize {
+            let z = (layer + 1) as f64 * lh;
+            // Radius 60 mm -> circumference ~377 mm @ 10 mm/s => ~37.7 s/layer
+            let pts = circle_points(60.0, 72, |_| z);
+            nodes.push(IRNode::Extrude(ExtrudePath::new(
+                pts,
+                Role::OuterWall,
+                recipe.clone(),
+                Provenance::new(format!("slow_ring_L{layer}"), Some(layer)),
+                true,
+            )));
+        }
+        let prog = Program::new(nodes, machine);
+        let compiled = compile_program(&prog, &no_cool);
+        verify_program(&prog, Some(&compiled), None)
+    };
+
+    // 1. Slow large PLA print with fan OFF (0%): substrate cools below Tg,
+    //    but zero forced convection keeps the re-melted interface above Tg long enough
+    //    to avoid cold_weld_delamination_risk.
+    {
+        let machine = MachineProfile::bambu_p1s();
+        let mut recipe = ProcessRecipe::default();
+        recipe.print_speed = SegmentValue::Scalar(10.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.fan_speed = 0.0;
+        recipe.aux_fan_speed = Some(0.0);
+        recipe.bed_temp = 40.0;
+        let rep = build_slow_ring(machine, recipe, 0.20);
+        assert!(
+            !has_issue(&rep.warnings, "cold_weld_delamination_risk"),
+            "Slow PLA with fan OFF (0%) should not trigger cold_weld_delamination_risk:\n{}",
+            rep.summary()
+        );
+    }
+
+    // 2. Slow thin PLA print blasted with 100% part fan + 70% aux fan in 25 C room air
+    //    -> quenched interface triggers cold_weld_delamination_risk.
+    {
+        let mut machine = MachineProfile::bambu_p1s();
+        machine.material.t_ambient_c = 25.0;
+        let mut recipe = ProcessRecipe::default();
+        recipe.print_speed = SegmentValue::Scalar(10.0);
+        recipe.line_width = SegmentValue::Scalar(0.28);
+        recipe.layer_height = SegmentValue::Scalar(0.14);
+        recipe.fan_speed = 100.0;
+        recipe.aux_fan_speed = Some(70.0);
+        recipe.bed_temp = 25.0;
+        let rep = build_slow_ring(machine, recipe, 0.14);
+        assert!(
+            rep.metrics.cold_weld_ratio > 0.45,
+            "Expected cold_weld_ratio > 0.45 for blasted thin PLA, got {}",
+            rep.metrics.cold_weld_ratio
+        );
+        assert!(
+            has_issue(&rep.warnings, "cold_weld_delamination_risk"),
+            "Blasted 100% part + 70% aux fan on thin PLA must trigger cold_weld_delamination_risk:\n{}",
+            rep.summary()
+        );
+    }
+
+    // 2b. Standard Bambu P1S PLA (0.42x0.20, 220 C, 100% part + 70% aux, 55 C bed, 25 C room)
+    //     on a large slow part must NOT false-positive cold_weld_delamination_risk.
+    {
+        let mut machine = MachineProfile::bambu_p1s();
+        machine.material.t_ambient_c = 25.0;
+        let mut recipe = ProcessRecipe::default();
+        recipe.print_speed = SegmentValue::Scalar(10.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.nozzle_temp = 220.0;
+        recipe.fan_speed = 100.0;
+        recipe.aux_fan_speed = Some(70.0);
+        recipe.bed_temp = 55.0;
+        let rep = build_slow_ring(machine, recipe, 0.20);
+        assert!(
+            !has_issue(&rep.warnings, "cold_weld_delamination_risk"),
+            "Stock Bambu P1S PLA (0.42x0.20, 220C, 100% part + 70% aux) must not false-positive:\n{}",
+            rep.summary()
+        );
+    }
+
+    // 2c. Textbook heated-chamber ABS (60 C chamber, 260 C nozzle, 30% fan) must NOT false-positive.
+    {
+        let mut machine = MachineProfile::bambu_p1s();
+        machine.material = verge::machine::MaterialProfile::abs();
+        let mut recipe = ProcessRecipe::default();
+        recipe.print_speed = SegmentValue::Scalar(10.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.nozzle_temp = 260.0;
+        recipe.bed_temp = 100.0;
+        recipe.fan_speed = 30.0;
+        recipe.aux_fan_speed = Some(0.0);
+        let rep = build_slow_ring(machine, recipe, 0.20);
+        assert!(
+            !has_issue(&rep.warnings, "cold_weld_delamination_risk"),
+            "Heated-chamber ABS (60C chamber, 260C nozzle, 30% fan) must not false-positive:\n{}",
+            rep.summary()
+        );
+    }
+
+    // 3. ABS in a cold chamber (35 C ambient) with 30% fan -> quenched interface triggers
+    //    cold_weld_delamination_risk.
+    {
+        let mut machine = MachineProfile::bambu_p1s();
+        machine.material = verge::machine::MaterialProfile::abs();
+        machine.material.t_ambient_c = 35.0;
+        let mut recipe = ProcessRecipe::default();
+        recipe.print_speed = SegmentValue::Scalar(10.0);
+        recipe.line_width = SegmentValue::Scalar(0.42);
+        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.nozzle_temp = 250.0;
+        recipe.bed_temp = 35.0;
+        recipe.fan_speed = 30.0;
+        recipe.aux_fan_speed = Some(0.0);
+        let rep = build_slow_ring(machine, recipe, 0.20);
+        assert!(
+            has_issue(&rep.warnings, "cold_weld_delamination_risk"),
+            "ABS in cold 35 C chamber with 30% fan must trigger cold_weld_delamination_risk:\n{}",
+            rep.summary()
+        );
+    }
+}
+
+#[test]
+fn test_safety_vs_process_heuristic_lifted_arachne() {
+    let machine = MachineProfile::bambu_p1s();
+
+    // Unmodified stock slicer Arachne path with tiny sliver width (0.10 mm < 0.35 * 0.4)
+    // and abrupt high-speed flow slew spike must pass with warnings only (no hard errors).
+    let n_segs = 10;
+    let pts = line_points(n_segs, 2.0, 0.0, 0.20);
+    let mut widths = vec![0.42; n_segs];
+    widths[4] = 0.10; // tiny Arachne sliver
+    widths[5] = 0.85; // abrupt Arachne step causing large dQ/dt
+    let mut recipe = pla_recipe(0);
+    recipe.line_width = SegmentValue::PerSegment(widths);
+    recipe.print_speed = SegmentValue::Scalar(220.0);
+
+    let mut lifted_prov = Provenance::new("outer_wall", Some(0));
+    lifted_prov.source_tag = "lifted_gcode".into();
+    let lifted_path = ExtrudePath::new(
+        pts.clone(),
+        Role::OuterWall,
+        recipe.clone(),
+        lifted_prov,
+        false,
+    );
+    let lifted_prog = Program::new(vec![IRNode::Extrude(lifted_path)], machine.clone());
+    let lifted_rep = verify_program(&lifted_prog, None, None);
+    assert!(
+        lifted_rep.ok && lifted_rep.errors.is_empty(),
+        "Unmodified lifted_gcode Arachne path must not fail with hard errors:\n{}",
+        lifted_rep.summary()
+    );
+    assert!(
+        has_issue(&lifted_rep.warnings, "unsafe_extrusion_geometry"),
+        "Unmodified lifted_gcode Arachne sliver should still emit unsafe_extrusion_geometry warning:\n{}",
+        lifted_rep.summary()
+    );
+
+    // Same path authored by Verge (source_tag != "lifted_gcode") MUST emit hard errors.
+    let verge_path = ExtrudePath::new(
+        pts.clone(),
+        Role::OuterWall,
+        recipe.clone(),
+        Provenance::new("verge_wall", Some(0)),
+        false,
+    );
+    let verge_prog = Program::new(vec![IRNode::Extrude(verge_path)], machine.clone());
+    let verge_rep = verify_program(&verge_prog, None, None);
+    assert!(
+        !verge_rep.ok && has_issue(&verge_rep.errors, "invalid_extrusion_geometry"),
+        "Verge-authored extreme narrow path must still emit hard error invalid_extrusion_geometry:\n{}",
+        verge_rep.summary()
+    );
+
+    // Hard physical safety invariants (e.g. unsafe nozzle temp) MUST still be Severity::Error
+    // even on unmodified lifted_gcode paths.
+    let mut unsafe_recipe = recipe;
+    unsafe_recipe.nozzle_temp = 450.0;
+    let mut unsafe_prov = Provenance::new("outer_wall", Some(0));
+    unsafe_prov.source_tag = "lifted_gcode".into();
+    let unsafe_path = ExtrudePath::new(pts, Role::OuterWall, unsafe_recipe, unsafe_prov, false);
+    let unsafe_prog = Program::new(vec![IRNode::Extrude(unsafe_path)], machine);
+    let unsafe_rep = verify_program(&unsafe_prog, None, None);
+    assert!(
+        !unsafe_rep.ok && has_issue(&unsafe_rep.errors, "unsafe_temperature"),
+        "Hard safety invariant (unsafe_temperature) must remain Severity::Error on lifted_gcode:\n{}",
+        unsafe_rep.summary()
     );
 }

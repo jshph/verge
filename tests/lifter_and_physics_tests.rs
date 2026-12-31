@@ -205,17 +205,22 @@ fn test_nist_thermal_weld_slump_vs_cold_weld() {
         );
     }
 
-    // 2. Huge long-perimeter ring printed very slowly (10 mm/s, ~60s/layer) -> cold weld risk
+    // 2. Huge long-perimeter ring printed very slowly (10 mm/s, ~60s/layer) with thin bead
+    // and full part + aux fan cooling in room-temp air -> quenched cold weld risk
     {
-        let machine = MachineProfile::bambu_p1s();
+        let mut machine = MachineProfile::bambu_p1s();
+        machine.material.t_ambient_c = 25.0;
         let mut recipe = ProcessRecipe::default();
         recipe.print_speed = SegmentValue::Scalar(10.0);
-        recipe.line_width = SegmentValue::Scalar(0.42);
-        recipe.layer_height = SegmentValue::Scalar(0.20);
+        recipe.line_width = SegmentValue::Scalar(0.28);
+        recipe.layer_height = SegmentValue::Scalar(0.14);
+        recipe.fan_speed = 100.0;
+        recipe.aux_fan_speed = Some(70.0);
+        recipe.bed_temp = 25.0;
 
         let mut nodes = Vec::new();
         for layer in 0..6 {
-            let z = 0.20 * (layer as f64 + 1.0);
+            let z = 0.14 * (layer as f64 + 1.0);
             // Radius 96 mm -> circumference ~603 mm @ 10 mm/s => ~60.3 s/layer
             let ring: Vec<[f64; 3]> = circle_xy(0.0, 0.0, 96.0, 96)
                 .into_iter()

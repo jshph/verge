@@ -734,6 +734,10 @@ pub fn patch_program(
                             .min(machine.extruder.max_retract_distance);
                         did_retract = true;
                     }
+
+                    if path.provenance.source_tag == "lifted_gcode" {
+                        path.provenance.source_tag = "verge_patch".to_string();
+                    }
                 }
 
                 prev_extrude = Some(path.clone());

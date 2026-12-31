@@ -182,6 +182,7 @@ struct MoveSeg {
     node_idx: usize,
     layer_bucket: i32,
     area_flow: f64,
+    tau_pa: f64,
     break_before: bool,
 }
 
@@ -210,6 +211,12 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                     .unwrap_or(machine.max_accel)
                     .min(machine.max_accel)
                     .max(1.0);
+                let path_tau_pa = path
+                    .recipe
+                    .pressure_advance
+                    .filter(|pa| pa.is_finite() && *pa > 0.0)
+                    .map(|pa| pa.clamp(0.015, 0.080))
+                    .unwrap_or_else(|| machine.flow_slew_time_constant_s());
                 let mut break_first = false;
                 for k in 0..(pts.len() - 1) {
                     let p0 = pts[k];
@@ -250,6 +257,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                         node_idx: idx,
                         layer_bucket: lb,
                         area_flow,
+                        tau_pa: path_tau_pa,
                         break_before: break_first || force_break,
                     });
                     break_first = false;
@@ -310,6 +318,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                                 node_idx: idx,
                                 layer_bucket: lb,
                                 area_flow: 0.0,
+                                tau_pa: 0.020,
                                 break_before: break_first || force_break,
                             });
                             break_first = false;
@@ -351,6 +360,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                             node_idx: idx,
                             layer_bucket: lb,
                             area_flow: 0.0,
+                            tau_pa: 0.020,
                             break_before: break_travel || force_break,
                         });
                         break_travel = false;
@@ -475,8 +485,8 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
     let mut dwell_cursor = 0usize;
     let mut max_flow_slew_rate = 0.0_f64;
     let mut flow_slew_violations: Vec<(usize, [f64; 3], f64)> = Vec::new();
-    // (node_idx, area_flow, q_vol, seg_time, seg_len)
-    let mut prev_ext: Option<(usize, f64, f64, f64, f64)> = None;
+    // (node_idx, area_flow, q_vol, v_avg, seg_time, seg_len)
+    let mut prev_ext: Option<(usize, f64, f64, f64, f64, f64)> = None;
 
     for i in 0..n_seg {
         let s = &segs[i];
@@ -525,34 +535,47 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
             if s.break_before {
                 prev_ext = None;
             }
-            if let Some((prev_node, prev_area, prev_q, prev_dt, prev_len)) = prev_ext {
+            if let Some((prev_node, prev_area, prev_q, prev_v, prev_dt, prev_len)) = prev_ext {
                 if prev_node == s.node_idx && prev_len >= 0.1 && s.length >= 0.1 {
                     let dt_avg = 0.5 * (prev_dt + dt);
                     let area_max = s.area_flow.max(prev_area);
-                    if dt_avg >= 0.005
+                    if dt_avg >= 0.002
                         && area_max > 1e-12
                         && (s.area_flow - prev_area).abs() / area_max > 0.08
                     {
-                        let dq_dt = (q_cur - prev_q).abs() / dt_avg;
+                        let dt_eff = dt_avg.max(s.tau_pa);
+                        let v_mid = 0.5 * (prev_v + v_avg);
+                        let dq_area = (s.area_flow - prev_area).abs() * v_mid;
+                        let dq = (q_cur - prev_q).abs().min(dq_area);
+                        let dq_dt = dq / dt_eff;
                         if dq_dt.is_finite() {
                             if dq_dt > max_flow_slew_rate {
                                 max_flow_slew_rate = dq_dt;
                             }
-                            if dq_dt > machine.extruder.max_flow_slew_rate
-                                && flow_slew_violations.len() < 20
-                            {
+                            if dq_dt > machine.extruder.max_flow_slew_rate {
                                 let mid_xyz = [
                                     0.5 * (s.start[0] + s.end[0]),
                                     0.5 * (s.start[1] + s.end[1]),
                                     0.5 * (s.start[2] + s.end[2]),
                                 ];
-                                flow_slew_violations.push((s.node_idx, mid_xyz, dq_dt));
+                                let hard_thresh = 2.5 * machine.extruder.max_flow_slew_rate;
+                                if flow_slew_violations.len() < 20 {
+                                    flow_slew_violations.push((s.node_idx, mid_xyz, dq_dt));
+                                } else if dq_dt > hard_thresh {
+                                    // Never let earlier warning-level Arachne spikes starve later hard errors.
+                                    if let Some(slot) = flow_slew_violations
+                                        .iter_mut()
+                                        .find(|(_, _, prev_rate)| *prev_rate <= hard_thresh)
+                                    {
+                                        *slot = (s.node_idx, mid_xyz, dq_dt);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            prev_ext = Some((s.node_idx, s.area_flow, q_cur, dt, s.length));
+            prev_ext = Some((s.node_idx, s.area_flow, q_cur, v_avg, dt, s.length));
             if s.length < 0.3 && v_avg < 0.4 * s.v_req {
                 stutter_count += 1;
             }

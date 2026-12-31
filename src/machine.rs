@@ -64,6 +64,10 @@ fn default_min_width_to_height_ratio() -> f64 {
     1.05
 }
 
+fn default_pressure_advance() -> f64 {
+    0.020
+}
+
 /// Physical thermal, retraction, and bead-geometry limits of the extruder/hotend.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ExtruderLimits {
@@ -79,6 +83,8 @@ pub struct ExtruderLimits {
     pub max_flow_slew_rate: f64,
     #[serde(default = "default_min_width_to_height_ratio")]
     pub min_width_to_height_ratio: f64,
+    #[serde(default = "default_pressure_advance")]
+    pub pressure_advance: f64,
 }
 
 impl Default for ExtruderLimits {
@@ -94,6 +100,7 @@ impl Default for ExtruderLimits {
             max_layer_height_ratio: 0.85,
             max_flow_slew_rate: 80.0,
             min_width_to_height_ratio: 1.05,
+            pressure_advance: default_pressure_advance(),
         }
     }
 }
@@ -338,6 +345,19 @@ impl MachineProfile {
     pub fn with_5axis(mut self, max_tilt_deg: f64) -> Self {
         self.max_tilt_deg = max_tilt_deg.max(0.0);
         self
+    }
+
+    /// Effective extruder pressure-advance time constant (seconds) used as the
+    /// minimum physical response window for volumetric flow-slew evaluation.
+    #[inline]
+    pub fn flow_slew_time_constant_s(&self) -> f64 {
+        let pa = self.extruder.pressure_advance;
+        let base = if pa.is_finite() && pa > 0.0 {
+            pa
+        } else {
+            0.020
+        };
+        base.clamp(0.015, 0.080)
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, serde_json::Error> {

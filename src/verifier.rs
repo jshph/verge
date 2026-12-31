@@ -861,7 +861,13 @@ struct DepositInterval {
 
 /// Effective FDM bead cooling time constant (seconds) grounded in Bellehumeur et al. (2004),
 /// Costa et al. (2015, 2017), Nusselt-Reynolds sublinear fan convection, and Heisler Biot core lag.
-fn bead_thermal_tau_s(lw_mm: f64, lh_mm: f64, fan_pct: f64, machine: &MachineProfile) -> f64 {
+fn bead_thermal_tau_s(
+    lw_mm: f64,
+    lh_mm: f64,
+    fan_pct: f64,
+    aux_fan_pct: f64,
+    machine: &MachineProfile,
+) -> f64 {
     let nd = machine.nozzle_diameter.max(0.1);
     let w = if lw_mm.is_finite() && lw_mm > 1e-3 {
         lw_mm
@@ -892,9 +898,10 @@ fn bead_thermal_tau_s(lw_mm: f64, lh_mm: f64, fan_pct: f64, machine: &MachinePro
 
     let mat = &machine.material;
     let f = (fan_pct / 100.0).clamp(0.0, 1.0);
+    let f_aux = (aux_fan_pct / 100.0).clamp(0.0, 1.0);
     let h_nat = mat.h_nat_w_m2k.max(1.0);
     let h_forced = mat.h_forced_w_m2k.max(0.0);
-    let h_eff = h_nat + h_forced * f.powf(0.65);
+    let h_eff = h_nat + h_forced * f.powf(0.65) + 0.60 * h_forced * f_aux.powf(0.65);
     let f_ref = (mat.max_fan_speed_pct / 100.0).clamp(0.0, 1.0);
     let h_ref = h_nat + h_forced * f_ref.powf(0.65);
 
@@ -903,6 +910,15 @@ fn bead_thermal_tau_s(lw_mm: f64, lh_mm: f64, fan_pct: f64, machine: &MachinePro
     let biot_factor = 1.0 + bi / 3.0;
 
     (mat.tau_cool_s.max(0.5) * lc_ratio * (h_ref / h_eff) * biot_factor).clamp(0.5, 300.0)
+}
+
+/// Minimum interface time above Tg (seconds) required for reptation weld healing,
+/// derived from material glass-transition temperature (low-Tg PLA/TPU <= 60 C: 8.0 s,
+/// scaling linearly up to high-Tg amorphous ABS/ASA >= 105 C: 11.5 s).
+#[inline]
+fn material_min_weld_time_s(t_glass_c: f64) -> f64 {
+    let frac = ((t_glass_c - 60.0) / 45.0).clamp(0.0, 1.0);
+    8.0 + 3.5 * frac
 }
 
 /// Local equilibrium temperature (C) blending ambient air and heated-bed thermal boundary layer
@@ -1202,6 +1218,8 @@ pub fn verify_program_with_stress(
     let mut weld_score_sum = 0.0_f64;
     let mut weld_contact_count = 0usize;
     let mut cold_weld_contacts = 0usize;
+    let mut quenched_weld_contacts = 0usize;
+    let mut quenched_time_sum_s = 0.0_f64;
     let mut thermal_slump_contacts = 0usize;
     let mut unthrottled_slump_contacts = 0usize;
 
@@ -1572,6 +1590,30 @@ pub fn verify_program_with_stress(
                                     let hot_span = (path.recipe.nozzle_temp - t_slump).max(10.0);
                                     let weld_score = if t_sub < t_glass {
                                         cold_weld_contacts += 1;
+                                        let aux_pct = if machine.fans.has_aux_fan {
+                                            path.recipe.aux_fan_speed.unwrap_or(0.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let tau_new = bead_thermal_tau_s(
+                                            lw_k,
+                                            lh_k,
+                                            path.recipe.fan_speed,
+                                            aux_pct,
+                                            machine,
+                                        );
+                                        let t_int = 0.5 * (path.recipe.nozzle_temp + t_sub);
+                                        let t_above_tg = if t_int <= t_glass {
+                                            0.0
+                                        } else if t_eq >= t_glass {
+                                            f64::INFINITY
+                                        } else {
+                                            tau_new * ((t_int - t_eq) / (t_glass - t_eq)).ln()
+                                        };
+                                        if t_above_tg < material_min_weld_time_s(t_glass) {
+                                            quenched_weld_contacts += 1;
+                                            quenched_time_sum_s += t_above_tg;
+                                        }
                                         ((t_sub - t_amb) / cold_span).clamp(0.1, 1.0)
                                     } else if t_sub > t_slump {
                                         thermal_slump_contacts += 1;
@@ -1611,9 +1653,19 @@ pub fn verify_program_with_stress(
                                     }
                                 }
                             }
+                            let aux_pct = if machine.fans.has_aux_fan {
+                                path.recipe.aux_fan_speed.unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
                             s_dep_temp[k] = dep_temp_0;
-                            s_tau_eff[k] =
-                                bead_thermal_tau_s(lw_k, lh_k, path.recipe.fan_speed, machine);
+                            s_tau_eff[k] = bead_thermal_tau_s(
+                                lw_k,
+                                lh_k,
+                                path.recipe.fan_speed,
+                                aux_pct,
+                                machine,
+                            );
                         }
 
                         // Lateral adjacent-bead overlap check before stamping chunk
@@ -2201,18 +2253,31 @@ pub fn verify_program_with_stress(
         }
     }
 
-    let (mean_weld_strength, cold_weld_ratio, thermal_slump_ratio, unthrottled_slump_ratio) =
-        if weld_contact_count > 0 {
-            let denom = weld_contact_count as f64;
-            (
-                Some((weld_score_sum / denom).clamp(0.0, 1.0)),
-                cold_weld_contacts as f64 / denom,
-                thermal_slump_contacts as f64 / denom,
-                unthrottled_slump_contacts as f64 / denom,
-            )
+    let (
+        mean_weld_strength,
+        cold_weld_ratio,
+        quenched_weld_ratio,
+        mean_quenched_time_s,
+        thermal_slump_ratio,
+        unthrottled_slump_ratio,
+    ) = if weld_contact_count > 0 {
+        let denom = weld_contact_count as f64;
+        let mean_q_t = if quenched_weld_contacts > 0 {
+            quenched_time_sum_s / quenched_weld_contacts as f64
         } else {
-            (None, 0.0, 0.0, 0.0)
+            0.0
         };
+        (
+            Some((weld_score_sum / denom).clamp(0.0, 1.0)),
+            cold_weld_contacts as f64 / denom,
+            quenched_weld_contacts as f64 / denom,
+            mean_q_t,
+            thermal_slump_contacts as f64 / denom,
+            unthrottled_slump_contacts as f64 / denom,
+        )
+    } else {
+        (None, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
 
     if thermal_slump_ratio > 0.25 && unthrottled_slump_ratio > 0.25 {
         warnings.push(Issue {
@@ -2229,19 +2294,23 @@ pub fn verify_program_with_stress(
             metric: Some(thermal_slump_ratio),
         });
     }
-    if cold_weld_ratio > 0.45 {
+    if quenched_weld_ratio > 0.45 {
+        let min_weld_time_s = material_min_weld_time_s(machine.material.t_glass_c);
         warnings.push(Issue {
             severity: Severity::Warning,
             code: "cold_weld_delamination_risk".into(),
             message: format!(
-                "Cold-weld delamination risk: {:.1}% of inter-layer contacts deposited on substrate cooled below {:.0} C",
-                cold_weld_ratio * 100.0,
-                machine.material.t_glass_c
+                "Cold-weld delamination risk ({}): {:.1}% of inter-layer contacts quenched below Tg={:.0} C in mean {:.1} s (< {:.1} s min weld time); reduce part/aux fan cooling or raise nozzle/chamber temp",
+                machine.material.name,
+                quenched_weld_ratio * 100.0,
+                machine.material.t_glass_c,
+                mean_quenched_time_s,
+                min_weld_time_s,
             ),
             node_index: None,
             feature_id: None,
             location_xyz: None,
-            metric: Some(cold_weld_ratio),
+            metric: Some(quenched_weld_ratio),
         });
     }
 
@@ -3032,6 +3101,7 @@ pub fn verify_program_with_stress(
                         )
                     });
 
+                    let is_lifted_unmodified = path.provenance.source_tag == "lifted_gcode";
                     let non_pos_bad =
                         has_non_pos_or_nan(&r.line_width) || has_non_pos_or_nan(&r.layer_height);
                     let lw_hard_bad = !is_ironing
@@ -3041,7 +3111,11 @@ pub fn verify_program_with_stress(
                             lo < hard_lw_min - 1e-6 || hi > hard_lw_max + 1e-6
                         });
 
-                    if non_pos_bad || lw_hard_bad {
+                    // Hard IR integrity (non-positive/NaN) is always a Severity::Error.
+                    // Extreme line widths on unmodified stock slicer paths (e.g. OrcaSlicer
+                    // Arachne slivers) are downgraded to warnings while Verge-authored paths
+                    // remain strict hard errors.
+                    if non_pos_bad || (lw_hard_bad && !is_lifted_unmodified) {
                         geom_err_count += 1;
                         if geom_err_count <= 5 {
                             errors.push(Issue {
@@ -3062,7 +3136,7 @@ pub fn verify_program_with_stress(
                             .is_some_and(|(lo, hi)| lo < eff_lw_min - 1e-6 || hi > lw_max + 1e-6);
                         let lh_bad = segment_value_min_max(&r.layer_height)
                             .is_some_and(|(lo, hi)| lo < eff_lh_min - 1e-6 || hi > eff_lh_max + 1e-6);
-                        if (lw_bad || lh_bad) && !intentional_under_ext {
+                        if (lw_bad || lh_bad || lw_hard_bad) && !intentional_under_ext {
                             geom_warn_count += 1;
                             if geom_warn_count <= 5 {
                                 warnings.push(Issue {
@@ -3178,15 +3252,21 @@ pub fn verify_program_with_stress(
                 if slew_emitted >= 5 {
                     break;
                 }
-                let is_err = dq_dt > 2.5 * ext.max_flow_slew_rate;
+                let (feature_id, is_lifted_unmodified) = match nodes.get(node_idx) {
+                    Some(IRNode::Extrude(p)) => (
+                        Some(p.provenance.feature_id.clone()),
+                        p.provenance.source_tag == "lifted_gcode",
+                    ),
+                    _ => (None, false),
+                };
+                // Stock slicer Arachne / texture-displacement walls at high speed can produce
+                // brief millisecond flow-slew spikes handled natively by firmware PA; report as
+                // warnings on unmodified lifted paths while keeping hard errors on Verge-authored paths.
+                let is_err = !is_lifted_unmodified && dq_dt > 2.5 * ext.max_flow_slew_rate;
                 if is_err != is_err_pass {
                     continue;
                 }
                 slew_emitted += 1;
-                let feature_id = match nodes.get(node_idx) {
-                    Some(IRNode::Extrude(p)) => Some(p.provenance.feature_id.clone()),
-                    _ => None,
-                };
                 let issue = Issue {
                     severity: if is_err {
                         Severity::Error
