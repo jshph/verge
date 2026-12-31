@@ -10,8 +10,51 @@ permissions:
   contents: read
 
 jobs:
+  verify-tag:
+    name: Verify versions & tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check manifest versions match each other and tag
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+
+          files = {
+              "Cargo.toml": ("package", "version"),
+              "crates/verge-py/Cargo.toml": ("package", "version"),
+              "crates/verge-py/pyproject.toml": ("project", "version"),
+          }
+          versions = {}
+          for path, (section, key) in files.items():
+              data = tomllib.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+              versions[path] = data[section][key]
+
+          for path, ver in versions.items():
+              print(f"  {path}: {ver}")
+
+          unique = set(versions.values())
+          if len(unique) != 1:
+              raise SystemExit(f"ERROR: Manifest version mismatch: {versions}")
+
+          manifest_ver = next(iter(unique))
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref_name[1:]
+              if tag_ver != manifest_ver:
+                  raise SystemExit(
+                      f"ERROR: Tag {ref_name} (version {tag_ver}) does not match manifests ({manifest_ver})"
+                  )
+              print(f"OK: Tag {ref_name} matches all 3 manifests ({manifest_ver})")
+          else:
+              print(f"OK: Dry-run ({ref_name}); all 3 manifests agree on {manifest_ver}")
+          PY
+
   build-cli:
     name: CLI (${{ matrix.target }})
+    needs: [verify-tag]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -87,38 +130,9 @@ jobs:
           name: cli-${{ matrix.target }}
           path: release-assets/*
 
-  release-github:
-    name: Publish GitHub Release
-    needs: [build-cli]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download CLI archives
-        uses: actions/download-artifact@v4
-        with:
-          pattern: cli-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: |
-          sha256sum verge-*.tar.gz verge-*.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            release-assets/verge-*.tar.gz
-            release-assets/verge-*.zip
-            release-assets/SHA256SUMS.txt
-
   build-wheels:
     name: Wheel (${{ matrix.label }})
+    needs: [verify-tag]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -168,6 +182,7 @@ jobs:
 
   build-sdist:
     name: Source distribution (sdist)
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -184,9 +199,40 @@ jobs:
           name: pypi-sdist
           path: dist/*.tar.gz
 
+  release-github:
+    name: Publish GitHub Release
+    needs: [verify-tag, build-cli, build-wheels, build-sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum verge-*.tar.gz verge-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/verge-*.tar.gz
+            release-assets/verge-*.zip
+            release-assets/SHA256SUMS.txt
+
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
+    needs: [verify-tag, build-cli, build-wheels, build-sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
