@@ -41,9 +41,16 @@ from typing import Any, Mapping
 
 import orca  # Provided by OrcaSlicer 2.5.0+ embedded CPython runtime
 
+# Eagerly import `verge` at plugin-load time so it is already cached in `sys.modules`
+# and never triggers CPython import `open` audit prompts during `execute(ctx)`.
+try:
+    import verge as _verge_preloaded  # noqa: F401
+except ImportError:
+    pass
+
 
 def _load_verge():
-    """Import `verge` in-process, raising a clear ImportError if unavailable."""
+    """Return `verge` from `sys.modules` / in-process, raising a clear ImportError if unavailable."""
     try:
         import verge as vg
     except ImportError as exc:
@@ -321,15 +328,12 @@ def _mat4_det3(m: list[list[float]]) -> float:
     )
 
 
-def _node_matrix_fallback(node: Any) -> list[list[float]]:
-    """Return a 4x4 float matrix for a ModelInstance or ModelVolume without requiring numpy."""
-    matrix_fn = getattr(node, "matrix", None)
-    if callable(matrix_fn):
-        try:
-            mat = matrix_fn()
-            return [[float(mat[r][c]) for c in range(4)] for r in range(4)]
-        except Exception:
-            pass
+def _node_matrix_trs(node: Any) -> list[list[float]]:
+    """Build a 4x4 float matrix for a ModelInstance or ModelVolume using pure-Python TRS getters.
+
+    Deliberately avoids `node.matrix()` / `import numpy` so OrcaSlicer's CPython audit hook
+    never fires `open` permission prompts for numpy submodules during slicing.
+    """
     offset = node.offset() if callable(getattr(node, "offset", None)) else (0.0, 0.0, 0.0)
     rotation = node.rotation() if callable(getattr(node, "rotation", None)) else (0.0, 0.0, 0.0)
     scale = (
@@ -356,19 +360,14 @@ def _extract_live_plate_stl_bytes(ctx_print: Any) -> bytes | None:
     """Capture the live plate's printable model-part triangles from OrcaSlicer's `ctx.print`.
 
     Uses OrcaSlicer 2.5+'s worker-thread-safe `Print.objects()` -> `PrintObject.model_object()`
-    snapshot (fast numpy path when available, pure-Python fallback otherwise) and packs all
-    world-space triangles into binary STL bytes in memory (zero disk I/O).
+    snapshot via pure-Python `vertex(i)` / `triangle(i)` + TRS getters (zero `numpy` imports,
+    zero disk I/O, zero audit-hook `open` prompts) and packs world-space triangles into binary STL bytes.
     """
     if ctx_print is None:
         return None
     objects_fn = getattr(ctx_print, "objects", None)
     if not callable(objects_fn):
         return None
-
-    try:
-        import numpy as np  # type: ignore[import-not-found]
-    except ImportError:
-        np = None  # type: ignore[assignment]
 
     stl_chunks: list[bytes] = []
     total_tris = 0
@@ -412,7 +411,7 @@ def _extract_live_plate_stl_bytes(ctx_print: Any) -> bytes | None:
             continue
 
         for inst in printable_instances:
-            inst_m = _node_matrix_fallback(inst)
+            inst_m = _node_matrix_trs(inst)
             for vol in part_volumes:
                 mesh_fn = getattr(vol, "mesh", None)
                 mesh = mesh_fn() if callable(mesh_fn) else None
@@ -421,60 +420,25 @@ def _extract_live_plate_stl_bytes(ctx_print: Any) -> bytes | None:
                 tri_count_fn = getattr(mesh, "triangle_count", None) or getattr(
                     mesh, "facets_count", None
                 )
-                if callable(tri_count_fn) and int(tri_count_fn()) == 0:
-                    continue
-
-                vol_m = _node_matrix_fallback(vol)
-                world_m = _mat4_mul(inst_m, vol_m)
-                flip_winding = _mat4_det3(world_m) < 0.0
-
-                # Fast vectorized numpy path (standard in OrcaSlicer's embedded Python)
-                if (
-                    np is not None
-                    and callable(getattr(mesh, "vertices", None))
-                    and callable(getattr(mesh, "triangles", None))
-                ):
-                    try:
-                        verts = np.asarray(mesh.vertices(), dtype=np.float64)
-                        tris = np.asarray(mesh.triangles(), dtype=np.int64)
-                        if verts.size == 0 or tris.size == 0:
-                            continue
-                        m_np = np.asarray(world_m, dtype=np.float64)
-                        world_v = (verts @ m_np[:3, :3].T + m_np[:3, 3]).astype(
-                            np.float32, copy=False
-                        )
-                        if flip_winding:
-                            tris = tris[:, [0, 2, 1]]
-                        n_t = int(tris.shape[0])
-                        stl_dtype = np.dtype(
-                            [
-                                ("n", "<f4", (3,)),
-                                ("v0", "<f4", (3,)),
-                                ("v1", "<f4", (3,)),
-                                ("v2", "<f4", (3,)),
-                                ("attr", "<u2"),
-                            ]
-                        )
-                        rec = np.zeros(n_t, dtype=stl_dtype)
-                        rec["v0"] = world_v[tris[:, 0]]
-                        rec["v1"] = world_v[tris[:, 1]]
-                        rec["v2"] = world_v[tris[:, 2]]
-                        stl_chunks.append(rec.tobytes())
-                        total_tris += n_t
-                        continue
-                    except Exception:
-                        pass
-
-                # Pure-Python fallback (no numpy required)
                 v_count_fn = getattr(mesh, "vertex_count", None)
                 v_get = getattr(mesh, "vertex", None)
                 t_get = getattr(mesh, "triangle", None)
-                if not (callable(v_count_fn) and callable(v_get) and callable(t_get) and callable(tri_count_fn)):
+                if not (
+                    callable(v_count_fn)
+                    and callable(v_get)
+                    and callable(t_get)
+                    and callable(tri_count_fn)
+                ):
                     continue
                 n_v = int(v_count_fn())
                 n_t = int(tri_count_fn())
                 if n_v == 0 or n_t == 0:
                     continue
+
+                vol_m = _node_matrix_trs(vol)
+                world_m = _mat4_mul(inst_m, vol_m)
+                flip_winding = _mat4_det3(world_m) < 0.0
+
                 m00, m01, m02, m03 = world_m[0]
                 m10, m11, m12, m13 = world_m[1]
                 m20, m21, m22, m23 = world_m[2]
@@ -584,7 +548,7 @@ def _run_conformal_in_process(
 class VergeConformalTopCapability(_VergePostProcessCapabilityBase):
     """Non-planar conformal top skin from the live OrcaSlicer mesh + physical verification."""
 
-    _display_name = "Verge: Non-Planar Conformal Top Skin (from Mesh)"
+    _display_name = "Verge: Non-Planar Top Skin"
 
     def __init__(self) -> None:
         super().__init__()
@@ -605,21 +569,8 @@ class VergeConformalTopCapability(_VergePostProcessCapabilityBase):
 
     def execute(self, ctx) -> "orca.ExecutionResult":
         ps_skirt_brim = getattr(orca.slicing.Step, "psSkirtBrim", None)
-        pos_slice = getattr(orca.slicing.Step, "posSlice", None)
-        pos_perimeters = getattr(orca.slicing.Step, "posPerimeters", None)
-
         if ps_skirt_brim is not None and ctx.step == ps_skirt_brim:
             self._capture_live_mesh(ctx)
-            return orca.ExecutionResult.success()
-        if pos_slice is not None and ctx.step == pos_slice:
-            self._capture_live_mesh(ctx)
-            return orca.ExecutionResult.success()
-        if pos_perimeters is not None and ctx.step == pos_perimeters:
-            self._inspect_live_slicing_graph(ctx)
-            with self._mesh_lock:
-                has_mesh = self._cached_stl_bytes is not None
-            if not has_mesh:
-                self._capture_live_mesh(ctx)
             return orca.ExecutionResult.success()
 
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
@@ -671,9 +622,4 @@ class VergeOverhangsAutoFanCapability(_VergePostProcessCapabilityBase):
 @orca.plugin
 class VergePlugin(orca.base):
     def register_capabilities(self):
-        orca.register_capability(VergePaintCapability)
-        orca.register_capability(VergeDisplacedSafetyCapability)
         orca.register_capability(VergeConformalTopCapability)
-        orca.register_capability(VergeVerifyCapability)
-        orca.register_capability(VergeBricklayersCapability)
-        orca.register_capability(VergeOverhangsAutoFanCapability)

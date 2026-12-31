@@ -30,6 +30,11 @@ use verge::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,
 };
 
+#[pyfunction]
+fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
 #[inline]
 fn json_err(err: serde_json::Error) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -430,6 +435,7 @@ fn conformal_top_stl_json(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(machine_preset_json, m)?)?;
     m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_program_json, m)?)?;

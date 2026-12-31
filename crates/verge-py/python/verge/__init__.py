@@ -7,7 +7,6 @@ Works with plain Python lists/tuples or NumPy arrays without requiring NumPy.
 from __future__ import annotations
 
 import copy
-from importlib import metadata as _metadata
 import json
 import math
 import zipfile
@@ -17,10 +16,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 from . import _native
 
-try:
-    __version__: str = _metadata.version("verge-3d")
-except _metadata.PackageNotFoundError:
-    __version__ = "0.0.0"
+__version__: str = _native.version()
 
 __all__ = [
     "__version__",
@@ -1531,7 +1527,7 @@ class Program:
         """
         p = _FsPath(path)
         if p.suffix.lower() == ".3mf":
-            with zipfile.ZipFile(p, "r") as zf:
+            with zipfile.ZipFile(str(p), "r") as zf:
                 names = zf.namelist()
                 if "Metadata/plate_1.gcode" in names:
                     member = "Metadata/plate_1.gcode"
@@ -1548,7 +1544,8 @@ class Program:
                     member = plate_candidates[0]
                 gcode = zf.read(member).decode("utf-8", errors="replace")
         else:
-            gcode = p.read_text(encoding="utf-8")
+            with open(str(p), "r", encoding="utf-8") as fh:
+                gcode = fh.read()
         return cls.from_gcode(gcode, machine=machine)
 
     @classmethod
@@ -1572,7 +1569,7 @@ class Program:
         ):
             p = _FsPath(source)
             if p.suffix.lower() == ".3mf":
-                with zipfile.ZipFile(p, "r") as zf:
+                with zipfile.ZipFile(str(p), "r") as zf:
                     names = zf.namelist()
                     if "Metadata/plate_1.gcode" in names:
                         member = "Metadata/plate_1.gcode"
@@ -1589,7 +1586,8 @@ class Program:
                         member = plate_candidates[0]
                     gcode = zf.read(member).decode("utf-8", errors="replace")
             else:
-                gcode = p.read_text(encoding="utf-8")
+                with open(str(p), "r", encoding="utf-8") as fh:
+                    gcode = fh.read()
         else:
             gcode = str(source)
 
@@ -1682,7 +1680,7 @@ class Program:
 
         suffix = p.suffix.lower()
         if suffix == ".3mf":
-            with zipfile.ZipFile(p, "r") as zf:
+            with zipfile.ZipFile(str(p), "r") as zf:
                 names = zf.namelist()
                 root_member: str | None = None
                 for n in names:
@@ -1707,7 +1705,8 @@ class Program:
                 options_json,
             )
         elif suffix == ".stl":
-            stl_bytes = p.read_bytes()
+            with open(str(p), "rb") as fh:
+                stl_bytes = fh.read()
             new_prog_json, report_json = _native.conformal_top_stl_json(
                 self.to_json(),
                 stl_bytes,
