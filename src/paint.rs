@@ -1151,3 +1151,197 @@ pub fn lift_and_apply_painted(
 
     Ok((program, report))
 }
+
+/// Which surface roles `--texture` / `apply_texture_to_program` targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextureSurface {
+    /// Both outer walls and top surfaces (default).
+    All,
+    /// Vertical / sloped outer walls only.
+    Walls,
+    /// Top surfaces / explicit texture paths only.
+    Top,
+}
+
+impl TextureSurface {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "both" => Some(Self::All),
+            "wall" | "walls" | "outer" | "outer_wall" => Some(Self::Walls),
+            "top" | "tops" | "top_surface" | "skin" => Some(Self::Top),
+            _ => None,
+        }
+    }
+}
+
+/// Compact spatial summary of a sliced plate for agent-friendly texture & patch targeting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlateGeometrySummary {
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub center_xy: [f64; 2],
+    pub z_range: [f64; 2],
+    pub layer_count: usize,
+    pub top_surface_z_levels: Vec<f64>,
+    pub painted_tools: Vec<(u8, String)>,
+}
+
+/// Compute a compact 3D spatial summary of `program` (plus any OrcaSlicer painted tools in `gcode`).
+pub fn summarize_plate_geometry(program: &Program, gcode: &str) -> PlateGeometrySummary {
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    let mut max_layer = 0usize;
+    let mut has_any = false;
+    let mut top_zs: BTreeSet<i64> = BTreeSet::new();
+
+    for node in &program.nodes {
+        if let IRNode::Extrude(path) = node {
+            if path.points.is_empty() {
+                continue;
+            }
+            has_any = true;
+            if let Some(li) = path.provenance.layer_index {
+                max_layer = max_layer.max(li + 1);
+            }
+            for pt in &path.points {
+                for d in 0..3 {
+                    if pt[d] < min_p[d] {
+                        min_p[d] = pt[d];
+                    }
+                    if pt[d] > max_p[d] {
+                        max_p[d] = pt[d];
+                    }
+                }
+            }
+            if matches!(path.role, Role::Texture)
+                || path
+                    .provenance
+                    .feature_id
+                    .to_ascii_lowercase()
+                    .contains("top")
+            {
+                let z_avg = path.points.iter().map(|p| p[2]).sum::<f64>()
+                    / (path.points.len() as f64);
+                top_zs.insert((z_avg * 100.0).round() as i64);
+            }
+        }
+    }
+
+    if !has_any {
+        min_p = [0.0; 3];
+        max_p = [0.0; 3];
+    }
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let bounds_min = [r2(min_p[0]), r2(min_p[1]), r2(min_p[2])];
+    let bounds_max = [r2(max_p[0]), r2(max_p[1]), r2(max_p[2])];
+    let center_xy = [
+        r2(0.5 * (min_p[0] + max_p[0])),
+        r2(0.5 * (min_p[1] + max_p[1])),
+    ];
+    let z_range = [bounds_min[2], bounds_max[2]];
+    let top_surface_z_levels: Vec<f64> = top_zs.into_iter().map(|z| z as f64 / 100.0).collect();
+    let painted_tools: Vec<(u8, String)> = detect_virtual_tools(gcode)
+        .into_iter()
+        .map(|(t, d)| (t, d.label()))
+        .collect();
+
+    PlateGeometrySummary {
+        bounds_min,
+        bounds_max,
+        center_xy,
+        z_range,
+        layer_count: max_layer,
+        top_surface_z_levels,
+        painted_tools,
+    }
+}
+
+/// Parse a Z-band selector in either absolute mm (`"10..40"`) or relative percentages
+/// (`"25%..75%"`) of `[z_min_part, z_max_part]`.
+pub fn parse_z_band_spec(spec: &str, z_min_part: f64, z_max_part: f64) -> Result<(f64, f64), String> {
+    let Some((lo_s, hi_s)) = spec.split_once("..") else {
+        return Err(format!(
+            "Invalid --z-band '{spec}': expected <min>..<max> (e.g. 10..40 or 25%..75%)"
+        ));
+    };
+    let span = (z_max_part - z_min_part).max(0.0);
+    let parse_bound = |s: &str| -> Result<f64, String> {
+        let t = s.trim();
+        if let Some(pct_s) = t.strip_suffix('%') {
+            let pct: f64 = pct_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid percentage '{t}' in --z-band '{spec}'"))?;
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                return Err(format!(
+                    "Percentage '{t}' in --z-band must be within 0%..100%"
+                ));
+            }
+            Ok(z_min_part + span * (pct / 100.0))
+        } else {
+            let mm: f64 = t
+                .parse()
+                .map_err(|_| format!("Invalid Z value '{t}' in --z-band '{spec}'"))?;
+            if !mm.is_finite() {
+                return Err(format!("Non-finite Z value '{t}' in --z-band"));
+            }
+            Ok(mm)
+        }
+    };
+    let lo = parse_bound(lo_s)?;
+    let hi = parse_bound(hi_s)?;
+    if hi < lo {
+        return Err(format!(
+            "Invalid --z-band '{spec}': upper bound ({hi:.2}) < lower bound ({lo:.2})"
+        ));
+    }
+    Ok((lo, hi))
+}
+
+/// Apply a built-in texture directly to an unpainted (or lifted) `Program`, optionally
+/// restricted to `surface` (`All` / `Walls` / `Top`) and `z_band` (`(z_min, z_max)` mm).
+///
+/// Returns the number of paths modified.
+pub fn apply_texture_to_program(
+    program: &mut Program,
+    kind: TextureKind,
+    surface: TextureSurface,
+    z_band: Option<(f64, f64)>,
+) -> usize {
+    let machine = program.machine.clone();
+    let mut modified = 0usize;
+
+    for node in &mut program.nodes {
+        let IRNode::Extrude(path) = node else {
+            continue;
+        };
+        let is_top = matches!(path.role, Role::Texture)
+            || path
+                .provenance
+                .feature_id
+                .to_ascii_lowercase()
+                .contains("top");
+        let role_matches = match surface {
+            TextureSurface::All => matches!(path.role, Role::OuterWall) || is_top,
+            TextureSurface::Walls => matches!(path.role, Role::OuterWall),
+            TextureSurface::Top => is_top,
+        };
+        if !role_matches || path.points.is_empty() {
+            continue;
+        }
+        if let Some((z_lo, z_hi)) = z_band {
+            let z_avg =
+                path.points.iter().map(|p| p[2]).sum::<f64>() / (path.points.len() as f64);
+            if z_avg < z_lo - 1e-6 || z_avg > z_hi + 1e-6 {
+                continue;
+            }
+        }
+        if apply_texture_to_path(path, kind, &machine) {
+            path.provenance.source_tag = format!("verge_texture:{}", kind.as_str());
+            modified += 1;
+        }
+    }
+
+    modified
+}

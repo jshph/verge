@@ -1584,6 +1584,26 @@ class Program:
         )
         return cls._from_dict(json.loads(prog_json)), json.loads(report_json)
 
+    def apply_texture(
+        self,
+        kind: str,
+        *,
+        surface: str = "all",
+        z_band: tuple[float, float] | None = None,
+    ) -> tuple[Program, int]:
+        """Apply a built-in texture (``oak``, ``knurl``, ``scales``, ``ripple``) directly to this ``Program``.
+
+        ``surface`` can be ``"all"``, ``"walls"``, or ``"top"``.
+        ``z_band`` optionally restricts the texture to ``(z_min_mm, z_max_mm)``.
+        Returns ``(textured_program, modified_path_count)`` without mutating ``self``.
+        """
+        z_min = None if z_band is None else float(z_band[0])
+        z_max = None if z_band is None else float(z_band[1])
+        out_json, count = _native.apply_texture_program_json(
+            self.to_json(), str(kind), str(surface), z_min, z_max
+        )
+        return Program._from_dict(json.loads(out_json)), int(count)
+
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """Axis-aligned 3D bounding box ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""

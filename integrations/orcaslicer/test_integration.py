@@ -410,7 +410,7 @@ def _load_plugin_with_stub_orca():
 
 def test_orca_25_plugin_pep723_metadata_and_background_thread_safety() -> None:
     source = (INTEGRATION_DIR / "verge_orca_plugin.py").read_text(encoding="utf-8")
-    assert 'dependencies = ["verge-3d>=0.2.0"]' in source
+    assert 'dependencies = ["verge-3d>=0.3.0"]' in source
     assert "import subprocess" not in source
     assert "orca.host.ui" not in source.split('"""', 2)[-1]
 
@@ -607,7 +607,7 @@ def test_orca_25_plugin_graceful_error_when_verge_missing_or_gcode_missing(
             )
         )
     assert res_no_verge.ok is False
-    assert "verge-3d>=0.2.0" in res_no_verge.message
+    assert "verge-3d>=0.3.0" in res_no_verge.message
 
 
 # ---------------------------------------------------------------------------

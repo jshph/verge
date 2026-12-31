@@ -17,7 +17,9 @@ use verge::geometry::{
 use verge::ir::{Program, StressField, TargetGeometry};
 use verge::lifter::{LiftStats, infer_machine_from_gcode, lift_gcode, splice_region};
 use verge::machine::{MachineProfile, MaterialProfile};
-use verge::paint::lift_and_apply_painted;
+use verge::paint::{
+    TextureKind, TextureSurface, apply_texture_to_program, lift_and_apply_painted,
+};
 use verge::patch::{PatchSpec, RegionSelector, patch_program};
 use verge::verifier::{
     VerificationReport, audit_raw_gcode, verify_program, verify_program_with_stress,
@@ -294,6 +296,40 @@ fn apply_painted_gcode_json(
     Ok((prog_json, rep_json))
 }
 
+#[pyfunction]
+#[pyo3(signature = (program_json, kind, surface="all", z_min=None, z_max=None))]
+fn apply_texture_program_json(
+    program_json: &str,
+    kind: &str,
+    surface: &str,
+    z_min: Option<f64>,
+    z_max: Option<f64>,
+) -> PyResult<(String, usize)> {
+    let mut prog: Program = serde_json::from_str(program_json).map_err(json_err)?;
+    let tex_kind = TextureKind::from_name(kind).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "Unknown texture '{kind}' (expected oak|knurl|scales|ripple)"
+        ))
+    })?;
+    let tex_surface = TextureSurface::from_name(surface).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "Unknown surface '{surface}' (expected all|walls|top)"
+        ))
+    })?;
+    let z_band = match (z_min, z_max) {
+        (Some(lo), Some(hi)) => Some((lo, hi)),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "z_min and z_max must both be provided or both omitted",
+            ))
+        }
+    };
+    let n = apply_texture_to_program(&mut prog, tex_kind, tex_surface, z_band);
+    let out_json = serde_json::to_string(&prog).map_err(json_err)?;
+    Ok((out_json, n))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_preset_json, m)?)?;
@@ -305,6 +341,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(splice_region_json, m)?)?;
     m.add_function(wrap_pyfunction!(patch_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(apply_painted_gcode_json, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_texture_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_env_json, m)?)?;
     m.add_function(wrap_pyfunction!(attribute_defect_json, m)?)?;
     m.add_function(wrap_pyfunction!(offset_polygon_native, m)?)?;

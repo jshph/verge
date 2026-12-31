@@ -26,6 +26,7 @@ use verge::verifier::{VerificationReport, audit_raw_gcode, verify_program};
 struct CheckJsonOutput {
     file: String,
     machine: String,
+    geometry: verge::paint::PlateGeometrySummary,
     lift_stats: LiftStats,
     report: VerificationReport,
 }
@@ -133,6 +134,9 @@ OPTIONS (postprocess):
     --travel-opt            Enable island reordering and keep-out combing
     --bricklayers           Stagger alternating intermediate inner walls by +0.5*layer_height (BrickLayers)
     --apply-painted         Apply OrcaSlicer painted textures/fixes (; VERGE:TEXTURE=... / Verge: Oak) & strip virtual toolchanges
+    --texture <name>        Apply a texture directly to unpainted parts: oak|knurl|scales|ripple
+    --surface <kind>        Surface target for --texture: all|walls|top (default: all)
+    --z-band <min..max>     Optional Z range for --texture in mm or % (e.g. 10..40 or 25%..75%)
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
@@ -1082,6 +1086,9 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_travel = false;
     let mut opt_bricklayers = false;
     let mut opt_apply_painted = false;
+    let mut opt_texture: Option<verge::paint::TextureKind> = None;
+    let mut opt_surface = verge::paint::TextureSurface::All;
+    let mut opt_z_band: Option<String> = None;
     let mut opt_reverse_overhangs = false;
     let mut opt_spiral_zhop = false;
     let mut pause_at_zs: Vec<f64> = Vec::new();
@@ -1103,6 +1110,48 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             "--travel-opt" => opt_travel = true,
             "--bricklayers" => opt_bricklayers = true,
             "--apply-painted" => opt_apply_painted = true,
+            "--texture" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --texture requires a value (oak|knurl|scales|ripple)");
+                    return ExitCode::from(2);
+                }
+                match verge::paint::TextureKind::from_name(&args[i]) {
+                    Some(k) => opt_texture = Some(k),
+                    None => {
+                        eprintln!(
+                            "Error: unknown --texture '{}' (expected oak|knurl|scales|ripple)",
+                            args[i]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--surface" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --surface requires a value (all|walls|top)");
+                    return ExitCode::from(2);
+                }
+                match verge::paint::TextureSurface::from_name(&args[i]) {
+                    Some(s) => opt_surface = s,
+                    None => {
+                        eprintln!(
+                            "Error: unknown --surface '{}' (expected all|walls|top)",
+                            args[i]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--z-band" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --z-band requires <min..max> (e.g. 10..40 or 25%..75%)");
+                    return ExitCode::from(2);
+                }
+                opt_z_band = Some(args[i].clone());
+            }
             "--reverse-overhangs" => opt_reverse_overhangs = true,
             "--spiral-zhop" => opt_spiral_zhop = true,
             "--pause-at-z" => {
@@ -1217,6 +1266,7 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         || opt_travel
         || opt_bricklayers
         || opt_apply_painted
+        || opt_texture.is_some()
         || opt_reverse_overhangs
         || opt_spiral_zhop
         || !pause_at_zs.is_empty();
@@ -1314,6 +1364,33 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                 "Error: no extrusion paths found in '{plate_name}'; refusing to overwrite with empty boilerplate."
             );
             return ExitCode::from(1);
+        }
+
+        if let Some(tex_kind) = opt_texture {
+            let geom = verge::paint::summarize_plate_geometry(&prog, &gcode_text);
+            let z_band = match opt_z_band.as_deref() {
+                Some(spec) => match verge::paint::parse_z_band_spec(
+                    spec,
+                    geom.z_range[0],
+                    geom.z_range[1],
+                ) {
+                    Ok(band) => Some(band),
+                    Err(msg) => {
+                        eprintln!("Error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+            let n_mod =
+                verge::paint::apply_texture_to_program(&mut prog, tex_kind, opt_surface, z_band);
+            eprintln!(
+                "[verge] texture '{}': modified {} path(s) (surface={:?}, z_band={:?})",
+                tex_kind.as_str(),
+                n_mod,
+                opt_surface,
+                z_band
+            );
         }
 
         if opt_scarf {
@@ -1539,9 +1616,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
         };
 
         if as_json {
+            let geometry = verge::paint::summarize_plate_geometry(&prog, &text);
             json_outputs.push(CheckJsonOutput {
                 file: label,
                 machine: prog.machine.name.clone(),
+                geometry,
                 lift_stats: stats,
                 report,
             });

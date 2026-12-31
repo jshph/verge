@@ -1,13 +1,13 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["verge-3d>=0.2.0"]
+# dependencies = ["verge-3d>=0.3.0"]
 #
 # [tool.orcaslicer.plugin]
 # id = "verge_gcode_postprocessor"
 # name = "Verge G-code Verifier & Post-Processor"
 # description = "1-click in-process Paint-to-Texture/Fix, physical G-code verifier, and post-processor powered by verge-3d."
 # author = "Verge"
-# version = "0.2.0"
+# version = "0.3.0"
 # ///
 """Native OrcaSlicer 2.5.0+ 1-click Python plugin for Verge.
 
@@ -45,10 +45,10 @@ def _load_verge():
         import verge as vg
     except ImportError as exc:
         raise ImportError(
-            "Verge plugin requires the 'verge-3d>=0.2.0' Python package in OrcaSlicer's "
+            "Verge plugin requires the 'verge-3d>=0.3.0' Python package in OrcaSlicer's "
             "embedded Python environment. Reinstall this plugin via File -> Plugins so "
-            "OrcaSlicer installs its PEP 723 dependency (`verge-3d>=0.2.0`), or run "
-            "`pip install \"verge-3d>=0.2.0\"` in that environment."
+            "OrcaSlicer installs its PEP 723 dependency (`verge-3d>=0.3.0`), or run "
+            "`pip install \"verge-3d>=0.3.0\"` in that environment."
         ) from exc
     return vg
 

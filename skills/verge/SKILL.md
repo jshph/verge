@@ -9,18 +9,28 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
 
 ## Pick the right workflow
 
-1. **Lint or inspect an existing sliced file (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with the CLI:
+1. **Lint & inspect plate geometry (`.gcode`, `.bgcode`, or `.gcode.3mf`)** — start with `verge check --json`:
    ```sh
-   verge check plate.gcode.3mf --json
+   verge check plate.gcode.3mf --json   # returns geometry (bounds_min/max, center_xy, z_range, top_surface_z_levels, painted_tools) + errors/warnings
    verge machine list
    verge machine dump cc2-cosmos --material petg > my_machine.json
    ```
    - `verge check` auto-infers the printer and material from slicer headers / `SLIC3R_*` env vars and exits `0` on pass, `1` on physical errors.
+   - **With existing OrcaSlicer CLI (2-command workflow):**
+     ```sh
+     orca-slicer --slice 0 --export-3mf plate.gcode.3mf project.3mf
+     verge postprocess --texture oak --surface walls --z-band 25%..75% --auto-fan plate.gcode.3mf -o textured.gcode.3mf
+     ```
+     *(On headless Linux wrap with `xvfb-run -a`; on macOS binary is `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`.)*
 
-2. **Apply OrcaSlicer painted textures/fixes, surgically patch (`verge patch`), or add slicer passes (`verge postprocess`)** — all support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
+2. **Apply OrcaSlicer painted textures/fixes, unpainted `--texture`, surgical `verge patch`, or slicer passes (`verge postprocess`)** — all support `.gcode`, `.bgcode`, and `.gcode.3mf`, verify by default before writing (`--no-verify` to opt out), and preserve start/end G-code verbatim:
    ```sh
    # Paint-to-Texture & Paint-to-Fix (OrcaSlicer virtual filaments like "Verge: Oak" or "; VERGE:TEXTURE=oak"):
    verge postprocess --apply-painted --auto-fan plate.gcode.3mf -o textured.gcode.3mf
+
+   # Unpainted texture targeting (check `verge check --json` geometry first; --z-band accepts mm or %):
+   verge postprocess --texture knurl --surface walls --z-band 25%..75% plate.gcode.3mf -o knurled.gcode.3mf
+   verge postprocess --texture oak --surface top plate.gcode.3mf -o oak_top.gcode.3mf
 
    # Localized repair by 3D point (--at/--radius), --z-band, --box, or --feature:
    verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
