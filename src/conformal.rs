@@ -3655,15 +3655,19 @@ pub fn apply_conformal_top_skin(
                     }
 
                     let mut tail = retained.split_off(ins_idx);
-                    let mut tail_skip = 0usize;
-                    while tail_skip < tail.len()
-                        && (is_unretract_passthrough(&tail[tail_skip])
-                            || (!has_later_extrude && is_wipe_passthrough(&tail[tail_skip])))
-                    {
-                        tail_skip += 1;
-                    }
-                    if tail_skip > 0 {
-                        tail.drain(0..tail_skip);
+                    if !has_later_extrude {
+                        // Drop any orphaned wipe/unretract passthroughs left after the final
+                        // spliced conformal paths (even if separated by `; stop printing object`
+                        // or other metadata comments).
+                        tail.retain(|n| !is_wipe_passthrough(n) && !is_unretract_passthrough(n));
+                    } else {
+                        let mut tail_skip = 0usize;
+                        while tail_skip < tail.len() && is_unretract_passthrough(&tail[tail_skip]) {
+                            tail_skip += 1;
+                        }
+                        if tail_skip > 0 {
+                            tail.drain(0..tail_skip);
+                        }
                     }
                     retained.extend(band_nodes);
                     retained.extend(tail);
