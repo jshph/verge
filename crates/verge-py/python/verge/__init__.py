@@ -409,6 +409,14 @@ class Machine:
         return float(self._data.get("max_tilt_deg", 0.0))
 
     @property
+    def max_volumetric_flow(self) -> float:
+        return float(self._data.get("max_volumetric_flow", 21.0))
+
+    @property
+    def extruder(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data.get("extruder", {}))
+
+    @property
     def material(self) -> dict[str, Any]:
         return copy.deepcopy(self._data.get("material", _MATERIALS["pla"]))
 
@@ -716,13 +724,34 @@ class Path:
         def _expand_per_seg(val: Any) -> Any:
             if isinstance(val, (int, float)):
                 return val
+            if isinstance(val, dict):
+                if "Scalar" in val:
+                    return val
+                if "PerSegment" in val:
+                    return {"PerSegment": _expand_per_seg(val["PerSegment"])}
+                return val
             if hasattr(val, "tolist"):
                 val = val.tolist()
             if isinstance(val, (list, tuple)):
+                if not val:
+                    return []
+                vals = [_segment_value_at(val, i) for i in range(n_segs)]
                 out: list[float] = []
                 for i, k in enumerate(counts):
-                    v = _segment_value_at(val, i)
-                    out.extend([v] * k)
+                    v_i = vals[i]
+                    if k <= 1:
+                        out.append(v_i)
+                        continue
+                    v_prev = vals[i - 1] if i > 0 else v_i
+                    v_next = vals[i + 1] if i + 1 < n_segs else v_i
+                    for j in range(k):
+                        u = (j + 0.5) / k
+                        if u < 0.5:
+                            out.append(v_i + (0.5 - u) * (v_prev - v_i))
+                        elif u > 0.5:
+                            out.append(v_i + (u - 0.5) * (v_next - v_i))
+                        else:
+                            out.append(v_i)
                 return out
             return val
 
@@ -1661,6 +1690,99 @@ class Program:
                     recipe=deformed.recipe.replace(layer_height=new_lhs)
                 )
             new_nodes.append(deformed)
+
+        return Program(
+            nodes=new_nodes,
+            machine=Machine(self.machine.to_dict()),
+            keepouts=copy.deepcopy(self.keepouts),
+            metadata=dict(self.metadata),
+            preamble_raw=self.preamble_raw,
+            epilogue_raw=self.epilogue_raw,
+        )
+
+    def modulate_width(
+        self,
+        fn: Callable[[float, float, float], float],
+        *,
+        max_seg_len: float | None = None,
+        clamp_to_nozzle: bool = False,
+        adapt_speed: bool = False,
+        roles: Sequence[str] | None = None,
+    ) -> Program:
+        """Modulate per-segment ``line_width`` across ``Path``s via ``fn(x, y, z) -> width_mm``.
+
+        If ``max_seg_len`` is set (> 0), each matching ``Path`` is subdivided *before*
+        evaluating ``fn`` at segment midpoints so width variations smoothly follow the
+        spatial field.
+
+        When ``clamp_to_nozzle=True``, widths are clamped to the machine's extruder
+        nozzle-ratio envelope (and at least ``min_width_to_height_ratio * layer_height``).
+
+        When ``adapt_speed=True``, per-segment ``print_speed`` is capped so the exact
+        stadium volumetric flow never exceeds ``self.machine.max_volumetric_flow``.
+        """
+        extruder = self.machine._data.get("extruder", {})
+        nozzle = self.machine.nozzle_diameter
+        w_min_nozzle = nozzle * float(extruder.get("min_line_width_ratio", 0.6))
+        w_max_nozzle = nozzle * float(extruder.get("max_line_width_ratio", 2.2))
+        min_wh_ratio = float(extruder.get("min_width_to_height_ratio", 1.05))
+        max_flow = self.machine.max_volumetric_flow
+        role_filter = (
+            {str(r).strip().lower() for r in roles} if roles is not None else None
+        )
+
+        def _stadium_area(w: float, h: float) -> float:
+            if w <= 0.0 or h <= 0.0:
+                return 0.0
+            if w >= h:
+                return (w - h) * h + math.pi * (0.5 * h) ** 2
+            return math.pi * (0.5 * w) * (0.5 * h)
+
+        new_nodes: list[Any] = []
+        for node in self.nodes:
+            if not isinstance(node, Path):
+                new_nodes.append(copy.deepcopy(node))
+                continue
+            if role_filter is not None and node.role.strip().lower() not in role_filter:
+                new_nodes.append(node._clone())
+                continue
+
+            work_node = (
+                node.subdivide(float(max_seg_len))
+                if (max_seg_len is not None and max_seg_len > 0.0)
+                else node
+            )
+            if len(work_node.points) < 2:
+                new_nodes.append(work_node._clone())
+                continue
+
+            midpoints = work_node._segment_midpoints()
+            flow_ratio = float(work_node.recipe.flow_ratio)
+            widths: list[float] = []
+            new_speeds: list[float] | None = [] if adapt_speed else None
+
+            for i, (mx, my, mz) in enumerate(midpoints):
+                w = float(fn(mx, my, mz))
+                seg_lh = _segment_value_at(work_node.recipe.layer_height, i)
+                if clamp_to_nozzle:
+                    lo = min(w_max_nozzle, max(w_min_nozzle, min_wh_ratio * seg_lh))
+                    w = max(lo, min(w_max_nozzle, w))
+                widths.append(w)
+
+                if new_speeds is not None:
+                    seg_speed = _segment_value_at(work_node.recipe.print_speed, i)
+                    denom = _stadium_area(w, seg_lh) * flow_ratio
+                    if denom > 1e-12 and max_flow > 0.0:
+                        seg_speed = min(seg_speed, max_flow / denom)
+                    new_speeds.append(seg_speed)
+
+            if new_speeds is not None:
+                new_recipe = work_node.recipe.replace(
+                    line_width=widths, print_speed=new_speeds
+                )
+            else:
+                new_recipe = work_node.recipe.replace(line_width=widths)
+            new_nodes.append(work_node._clone(recipe=new_recipe))
 
         return Program(
             nodes=new_nodes,

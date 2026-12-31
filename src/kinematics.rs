@@ -25,6 +25,10 @@ pub struct KinematicReport {
     pub node_start_times_s: HashMap<usize, f64>,
     #[serde(default)]
     pub node_durations_s: HashMap<usize, f64>,
+    #[serde(default)]
+    pub max_flow_slew_rate: f64,
+    #[serde(default)]
+    pub flow_slew_violations: Vec<(usize, [f64; 3], f64)>,
 }
 
 /// Cross-sectional area (mm^2) of an extruded bead using the Slic3r/OrcaSlicer stadium formula.
@@ -388,6 +392,8 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
             layer_extrude_speeds: HashMap::new(),
             node_start_times_s,
             node_durations_s,
+            max_flow_slew_rate: 0.0,
+            flow_slew_violations: Vec::new(),
         };
     }
 
@@ -467,6 +473,10 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
     let mut node_durations_s: HashMap<usize, f64> = HashMap::new();
     let mut sim_time_s = 0.0;
     let mut dwell_cursor = 0usize;
+    let mut max_flow_slew_rate = 0.0_f64;
+    let mut flow_slew_violations: Vec<(usize, [f64; 3], f64)> = Vec::new();
+    // (node_idx, area_flow, q_vol, seg_time, seg_len)
+    let mut prev_ext: Option<(usize, f64, f64, f64, f64)> = None;
 
     for i in 0..n_seg {
         let s = &segs[i];
@@ -511,10 +521,43 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
                 peak_flow = flow;
                 max_flow_node = Some(s.node_idx);
             }
+            let q_cur = s.area_flow * v_avg;
+            if s.break_before {
+                prev_ext = None;
+            }
+            if let Some((prev_node, prev_area, prev_q, prev_dt, prev_len)) = prev_ext {
+                if prev_node == s.node_idx && prev_len >= 0.1 && s.length >= 0.1 {
+                    let dt_avg = 0.5 * (prev_dt + dt);
+                    let area_max = s.area_flow.max(prev_area);
+                    if dt_avg >= 0.005
+                        && area_max > 1e-12
+                        && (s.area_flow - prev_area).abs() / area_max > 0.08
+                    {
+                        let dq_dt = (q_cur - prev_q).abs() / dt_avg;
+                        if dq_dt.is_finite() {
+                            if dq_dt > max_flow_slew_rate {
+                                max_flow_slew_rate = dq_dt;
+                            }
+                            if dq_dt > machine.extruder.max_flow_slew_rate
+                                && flow_slew_violations.len() < 20
+                            {
+                                let mid_xyz = [
+                                    0.5 * (s.start[0] + s.end[0]),
+                                    0.5 * (s.start[1] + s.end[1]),
+                                    0.5 * (s.start[2] + s.end[2]),
+                                ];
+                                flow_slew_violations.push((s.node_idx, mid_xyz, dq_dt));
+                            }
+                        }
+                    }
+                }
+            }
+            prev_ext = Some((s.node_idx, s.area_flow, q_cur, dt, s.length));
             if s.length < 0.3 && v_avg < 0.4 * s.v_req {
                 stutter_count += 1;
             }
         } else {
+            prev_ext = None;
             travel_time += dt;
         }
     }
@@ -554,5 +597,7 @@ pub fn simulate_kinematics(nodes: &[IRNode], machine: &MachineProfile) -> Kinema
         layer_extrude_speeds,
         node_start_times_s,
         node_durations_s,
+        max_flow_slew_rate,
+        flow_slew_violations,
     }
 }

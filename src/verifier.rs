@@ -848,37 +848,117 @@ fn audit_compiled_gcode(
     warnings.extend(warns);
 }
 
-/// Insert `(z_lo, z_hi, stamp, deposit_time_s)` into a cell's sorted Z-interval list, merging overlapping intervals.
+/// Deposited Z-interval and thermal state for an XY cell in the 3D occupancy grid.
+#[derive(Debug, Clone, Copy)]
+struct DepositInterval {
+    z_lo: f64,
+    z_hi: f64,
+    step_id: i32,
+    dep_t: f64,
+    dep_temp_c: f64,
+    tau_eff_s: f64,
+}
+
+/// Effective FDM bead cooling time constant (seconds) grounded in Bellehumeur et al. (2004),
+/// Costa et al. (2015, 2017), Nusselt-Reynolds sublinear fan convection, and Heisler Biot core lag.
+fn bead_thermal_tau_s(lw_mm: f64, lh_mm: f64, fan_pct: f64, machine: &MachineProfile) -> f64 {
+    let nd = machine.nozzle_diameter.max(0.1);
+    let w = if lw_mm.is_finite() && lw_mm > 1e-3 {
+        lw_mm
+    } else {
+        1.05 * nd
+    };
+    let h = if lh_mm.is_finite() && lh_mm > 1e-3 {
+        lh_mm
+    } else {
+        0.50 * nd
+    };
+
+    let bead_lc = |bw: f64, bh: f64| -> f64 {
+        let area = if bw >= bh {
+            (bw - bh) * bh + std::f64::consts::PI * (0.5 * bh) * (0.5 * bh)
+        } else {
+            std::f64::consts::PI * (0.5 * bw) * (0.5 * bh)
+        };
+        let p_exp = (bw + std::f64::consts::PI * bh).max(1e-6);
+        area / p_exp
+    };
+
+    let w0 = 1.05 * nd;
+    let h0 = 0.50 * nd;
+    let lc = bead_lc(w, h);
+    let lc0 = bead_lc(w0, h0).max(1e-6);
+    let lc_ratio = (lc / lc0).clamp(0.25, 4.0);
+
+    let mat = &machine.material;
+    let f = (fan_pct / 100.0).clamp(0.0, 1.0);
+    let h_nat = mat.h_nat_w_m2k.max(1.0);
+    let h_forced = mat.h_forced_w_m2k.max(0.0);
+    let h_eff = h_nat + h_forced * f.powf(0.65);
+    let f_ref = (mat.max_fan_speed_pct / 100.0).clamp(0.0, 1.0);
+    let h_ref = h_nat + h_forced * f_ref.powf(0.65);
+
+    let k = mat.thermal_conductivity_w_mk.max(0.05);
+    let bi = h_eff * (lc * 1e-3) / k;
+    let biot_factor = 1.0 + bi / 3.0;
+
+    (mat.tau_cool_s.max(0.5) * lc_ratio * (h_ref / h_eff) * biot_factor).clamp(0.5, 300.0)
+}
+
+/// Local equilibrium temperature (C) blending ambient air and heated-bed thermal boundary layer
+/// (Costa et al. 2015; Compton & Post 2017).
+#[inline]
+fn equilibrium_temp_c(z_mm: f64, t_amb: f64, t_bed: f64) -> f64 {
+    let bed_weight = (-z_mm.max(0.0) / 1.2).exp();
+    t_amb + bed_weight * (t_bed - t_amb)
+}
+
+/// Insert a `DepositInterval` into a cell's sorted Z-interval list, merging overlapping intervals.
+#[allow(clippy::too_many_arguments)]
 fn stamp_z_interval(
-    cell: &mut Vec<(f64, f64, i32, f64)>,
+    cell: &mut Vec<DepositInterval>,
     z_lo: f64,
     z_hi: f64,
     stamp: i32,
     deposit_time_s: f64,
+    dep_temp_c: f64,
+    tau_eff_s: f64,
 ) {
     let mut lo = z_lo;
     let mut hi = z_hi;
     let mut st = stamp;
     let mut dep_t = deposit_time_s;
+    let mut dep_temp = dep_temp_c;
+    let mut tau_eff = tau_eff_s;
     let mut i = 0;
     while i < cell.len() {
-        let (a_lo, a_hi, a_st, a_t) = cell[i];
-        if a_lo <= hi + 1e-6 && lo <= a_hi + 1e-6 {
-            lo = lo.min(a_lo);
-            hi = hi.max(a_hi);
-            if a_st > st {
-                st = a_st;
-                dep_t = a_t;
-            } else if a_st == st {
-                dep_t = dep_t.max(a_t);
+        let iv = cell[i];
+        if iv.z_lo <= hi + 1e-6 && lo <= iv.z_hi + 1e-6 {
+            lo = lo.min(iv.z_lo);
+            hi = hi.max(iv.z_hi);
+            if iv.step_id > st || (iv.step_id == st && iv.dep_t > dep_t) {
+                st = iv.step_id;
+                dep_t = iv.dep_t;
+                dep_temp = iv.dep_temp_c;
+                tau_eff = iv.tau_eff_s;
             }
             cell.remove(i);
         } else {
             i += 1;
         }
     }
-    let pos = cell.partition_point(|&(a_lo, _, _, _)| a_lo < lo);
-    cell.insert(pos, (lo, hi, st, dep_t));
+    let pos = cell.partition_point(|iv| iv.z_lo < lo);
+    cell.insert(
+        pos,
+        DepositInterval {
+            z_lo: lo,
+            z_hi: hi,
+            step_id: st,
+            dep_t,
+            dep_temp_c: dep_temp,
+            tau_eff_s: tau_eff,
+        },
+    );
 }
 
 fn infer_path_layer_bucket(path: &ExtrudePath) -> i32 {
@@ -1143,8 +1223,8 @@ pub fn verify_program_with_stress(
 
         let nx = (span_x / cell).ceil() as usize + 2;
         let ny = (span_y / cell).ceil() as usize + 2;
-        // Multi-interval 3D Z-occupancy per XY cell: sorted non-overlapping (z_lo, z_hi, stamp, deposit_time_s)
-        let mut z_grid: Vec<Vec<(f64, f64, i32, f64)>> = vec![Vec::new(); ny * nx];
+        // Multi-interval 3D Z-occupancy per XY cell: sorted non-overlapping DepositInterval entries
+        let mut z_grid: Vec<Vec<DepositInterval>> = vec![Vec::new(); ny * nx];
 
         let tip_kernel = disk_offsets(machine.printhead.tip_radius, cell, 0.0, 1);
         let shroud_kernel = build_shroud_kernel(machine, cell);
@@ -1188,12 +1268,16 @@ pub fn verify_program_with_stress(
         let mut s_lw: Vec<f64> = Vec::with_capacity(512);
         let mut s_spd: Vec<f64> = Vec::with_capacity(512);
         let mut s_time: Vec<f64> = Vec::with_capacity(512);
+        let mut s_dep_temp: Vec<f64> = Vec::with_capacity(512);
+        let mut s_tau_eff: Vec<f64> = Vec::with_capacity(512);
         let mut iy_all: Vec<isize> = Vec::with_capacity(512);
         let mut ix_all: Vec<isize> = Vec::with_capacity(512);
         let mut in_air_flags: Vec<bool> = Vec::with_capacity(512);
         let mut steep_flags: Vec<bool> = Vec::with_capacity(512);
+        let mut lat_hit_flags: Vec<bool> = Vec::with_capacity(512);
+        let mut lateral_collision_warn_count = 0usize;
 
-        let check_shroud_slice = |z_grid: &[Vec<(f64, f64, i32, f64)>],
+        let check_shroud_slice = |z_grid: &[Vec<DepositInterval>],
                                   pts: &[Vec3],
                                   iys: &[isize],
                                   ixs: &[isize],
@@ -1215,8 +1299,8 @@ pub fn verify_program_with_stress(
                         let xx = cx + dx;
                         if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
                             let intervals = &z_grid[yy as usize * nx + xx as usize];
-                            if let Some(&(_, z_hi, _, _)) = intervals.last() {
-                                let pen = z_hi - (p[2] + cz);
+                            if let Some(iv) = intervals.last() {
+                                let pen = iv.z_hi - (p[2] + cz);
                                 if pen > worst_pen {
                                     worst_pen = pen;
                                     worst_loc = Some(p);
@@ -1269,6 +1353,10 @@ pub fn verify_program_with_stress(
                     };
                     s_time.clear();
                     s_time.resize(n_samp, 0.0);
+                    s_dep_temp.clear();
+                    s_dep_temp.resize(n_samp, 0.0);
+                    s_tau_eff.clear();
+                    s_tau_eff.resize(n_samp, 0.0);
                     iy_all.clear();
                     ix_all.clear();
                     for &p in &s_pts {
@@ -1282,6 +1370,14 @@ pub fn verify_program_with_stress(
                     in_air_flags.resize(n_samp, false);
                     steep_flags.clear();
                     steep_flags.resize(n_samp, false);
+                    let check_lateral = matches!(path.recipe.line_width, SegmentValue::PerSegment(_))
+                        && matches!(path.role, Role::OuterWall | Role::InnerWall)
+                        && n_samp >= 2;
+                    if check_lateral {
+                        lat_hit_flags.clear();
+                        lat_hit_flags.resize(n_samp, false);
+                    }
+                    let path_start_step = global_step;
 
                     let mut tip_hit_loc: Option<Vec3> = None;
                     let mut tip_hit_pen = 0.0_f64;
@@ -1352,12 +1448,12 @@ pub fn verify_program_with_stress(
                                 let xx = ix_k + dx;
                                 if yy >= 0 && (yy as usize) < ny && xx >= 0 && (xx as usize) < nx {
                                     let cell_idx = yy as usize * nx + xx as usize;
-                                    for &(z_lo, z_hi, st, _) in &z_grid[cell_idx] {
-                                        if st < cutoff_step
-                                            && z_lo <= z_tip_tol
-                                            && z_hi > z_tip_tol + 0.02
+                                    for iv in &z_grid[cell_idx] {
+                                        if iv.step_id < cutoff_step
+                                            && iv.z_lo <= z_tip_tol
+                                            && iv.z_hi > z_tip_tol + 0.02
                                         {
-                                            let pen = z_hi - z_tip_tol;
+                                            let pen = iv.z_hi - z_tip_tol;
                                             if pen > tip_hit_pen {
                                                 tip_hit_pen = pen;
                                                 tip_hit_loc = Some(p);
@@ -1368,6 +1464,8 @@ pub fn verify_program_with_stress(
                             }
 
                             // Check 3: Order-aware overhang, bridge & sideways-ledge + Local Thermal Weld History
+                            let mut dep_temp_0 =
+                                0.85 * path.recipe.nozzle_temp + 0.15 * path.recipe.bed_temp;
                             let is_first_layer_bed = path.provenance.layer_index == Some(0)
                                 && z_k <= 1.25 * lh_k;
                             let is_ironing = path.provenance.feature_id.contains("ironing");
@@ -1388,6 +1486,8 @@ pub fn verify_program_with_stress(
                                 let mut min_any_step = f64::INFINITY;
                                 let mut weld_sub_z = f64::NEG_INFINITY;
                                 let mut weld_sub_t: Option<f64> = None;
+                                let mut weld_sub_temp = path.recipe.nozzle_temp;
+                                let mut weld_sub_tau = machine.material.tau_cool_s.max(0.5);
 
                                 let z_floor = z_k - 2.2 * lh_k;
                                 let z_below_ceil = z_k - 0.05 * lh_k;
@@ -1405,26 +1505,28 @@ pub fn verify_program_with_stress(
                                         && (xx as usize) < nx
                                     {
                                         let cell_idx = yy as usize * nx + xx as usize;
-                                        for &(_z_lo, z_hi, st, dep_t) in &z_grid[cell_idx] {
-                                            if st < cutoff_step {
+                                        for iv in &z_grid[cell_idx] {
+                                            if iv.step_id < cutoff_step {
                                                 any_old = true;
                                                 // Strictly below/at z_k, or a BrickLayers-staggered adjacent wall (up to +0.6*lh)
                                                 // whose merged Z-interval extends below z_k; ignore much taller walls.
                                                 if d <= near_r {
-                                                    if z_hi <= z_near_ceil {
-                                                        if !has_near || z_hi > z_near {
-                                                            z_near = z_hi;
+                                                    if iv.z_hi <= z_near_ceil {
+                                                        if !has_near || iv.z_hi > z_near {
+                                                            z_near = iv.z_hi;
                                                             has_near = true;
                                                         }
-                                                        if z_hi >= z_floor
-                                                            && z_hi < z_below_ceil
-                                                            && z_hi > weld_sub_z
+                                                        if iv.z_hi >= z_floor
+                                                            && iv.z_hi < z_below_ceil
+                                                            && iv.z_hi > weld_sub_z
                                                         {
-                                                            weld_sub_z = z_hi;
-                                                            weld_sub_t = Some(dep_t);
+                                                            weld_sub_z = iv.z_hi;
+                                                            weld_sub_t = Some(iv.dep_t);
+                                                            weld_sub_temp = iv.dep_temp_c;
+                                                            weld_sub_tau = iv.tau_eff_s;
                                                         }
-                                                    } else if _z_lo < z_below_ceil
-                                                        && z_hi <= z_k + 0.6 * lh_k
+                                                    } else if iv.z_lo < z_below_ceil
+                                                        && iv.z_hi <= z_k + 0.6 * lh_k
                                                     {
                                                         if !has_near || z_below_ceil > z_near {
                                                             z_near = z_below_ceil;
@@ -1432,14 +1534,16 @@ pub fn verify_program_with_stress(
                                                         }
                                                     }
                                                 }
-                                                if z_hi >= z_floor && z_hi <= z_wall_ceil {
+                                                if iv.z_hi >= z_floor && iv.z_hi <= z_wall_ceil {
                                                     if d < min_any_step {
                                                         min_any_step = d;
                                                     }
                                                     if d <= ledge_r {
                                                         has_ledge_sup = true;
                                                     }
-                                                    if z_hi < z_below_ceil && d < min_below_step {
+                                                    if iv.z_hi < z_below_ceil
+                                                        && d < min_below_step
+                                                    {
                                                         min_below_step = d;
                                                     }
                                                 }
@@ -1454,12 +1558,16 @@ pub fn verify_program_with_stress(
                                     let t_amb = mat.t_ambient_c;
                                     let t_glass = mat.t_glass_c;
                                     let t_slump = mat.t_slump_c;
-                                    let fan_frac = (path.recipe.fan_speed / 100.0).clamp(0.0, 1.0);
-                                    let tau_eff = mat.tau_cool_s.max(0.5)
-                                        * (1.0 + 0.5 * (1.0 - fan_frac));
-                                    let t_sub = t_amb
-                                        + (path.recipe.nozzle_temp - t_amb)
-                                            * (-dt_sub / tau_eff).exp();
+                                    let t_eq = equilibrium_temp_c(
+                                        weld_sub_z,
+                                        t_amb,
+                                        path.recipe.bed_temp,
+                                    );
+                                    let t_sub = t_eq
+                                        + (weld_sub_temp - t_eq)
+                                            * (-dt_sub / weld_sub_tau.max(0.5)).exp();
+                                    dep_temp_0 =
+                                        0.80 * path.recipe.nozzle_temp + 0.20 * t_sub;
                                     let cold_span = (t_glass - t_amb).max(5.0);
                                     let hot_span = (path.recipe.nozzle_temp - t_slump).max(10.0);
                                     let weld_score = if t_sub < t_glass {
@@ -1503,9 +1611,77 @@ pub fn verify_program_with_stress(
                                     }
                                 }
                             }
+                            s_dep_temp[k] = dep_temp_0;
+                            s_tau_eff[k] =
+                                bead_thermal_tau_s(lw_k, lh_k, path.recipe.fan_speed, machine);
                         }
 
-                        // Stamp chunk into 3D Z-interval grid
+                        // Lateral adjacent-bead overlap check before stamping chunk
+                        if check_lateral && lateral_collision_warn_count < 5 {
+                            let lat_cutoff = path_start_step.min(global_step - 20);
+                            for k in start_k..end_k {
+                                let p = s_pts[k];
+                                let lw_k = s_lw[k];
+                                let lh_k = s_lh[k];
+                                if !lw_k.is_finite() || lw_k <= 0.0 || !lh_k.is_finite() || lh_k <= 0.0
+                                {
+                                    continue;
+                                }
+                                let (mut tx, mut ty) = if k + 1 < n_samp {
+                                    (s_pts[k + 1][0] - p[0], s_pts[k + 1][1] - p[1])
+                                } else {
+                                    (p[0] - s_pts[k - 1][0], p[1] - s_pts[k - 1][1])
+                                };
+                                let mut t_len = tx.hypot(ty);
+                                if t_len <= 1e-9 && k > 0 {
+                                    tx = p[0] - s_pts[k - 1][0];
+                                    ty = p[1] - s_pts[k - 1][1];
+                                    t_len = tx.hypot(ty);
+                                }
+                                if t_len <= 1e-9 {
+                                    continue;
+                                }
+                                let nx_v = -ty / t_len;
+                                let ny_v = tx / t_len;
+                                let z_k = p[2];
+                                if path_has_scarf_ramp && z_k < layer_z_hi - 0.01 {
+                                    continue;
+                                }
+                                let z_lo = (z_k - lh_k).max(0.0);
+                                let off = 0.45 * lw_k;
+                                let mut hit = false;
+                                for sign in [-1.0_f64, 1.0_f64] {
+                                    let sx = p[0] + sign * off * nx_v;
+                                    let sy = p[1] + sign * off * ny_v;
+                                    let s_ix = ((sx - gx_min) * inv_cell) as isize;
+                                    let s_iy = ((sy - gy_min) * inv_cell) as isize;
+                                    if s_iy >= 0
+                                        && (s_iy as usize) < ny
+                                        && s_ix >= 0
+                                        && (s_ix as usize) < nx
+                                    {
+                                        let cidx = s_iy as usize * nx + s_ix as usize;
+                                        for iv in &z_grid[cidx] {
+                                            if iv.step_id < lat_cutoff
+                                                && iv.z_hi >= z_k - 0.25 * lh_k
+                                                && iv.z_lo <= z_lo + 0.25 * lh_k
+                                            {
+                                                hit = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if hit {
+                                        break;
+                                    }
+                                }
+                                if hit {
+                                    lat_hit_flags[k] = true;
+                                }
+                            }
+                        }
+
+                        // Stamp chunk into 3D Z-interval grid (true radius-based circular disk stamp)
                         for k in start_k..end_k {
                             let z_k = s_pts[k][2];
                             let z_lo = (z_k - s_lh[k]).max(0.0);
@@ -1513,17 +1689,27 @@ pub fn verify_program_with_stress(
                             let ix_k = ix_all[k];
                             let step_id = global_step + (k - start_k) as i32;
                             let dep_t = s_time[k];
-                            let cidx = iy_k as usize * nx + ix_k as usize;
-                            stamp_z_interval(&mut z_grid[cidx], z_lo, z_k, step_id, dep_t);
-
-                            if s_lw[k] > 1.1 * cell {
-                                for &(dy_n, dx_n) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                                    let ny_i = iy_k + dy_n;
+                            let dep_temp = s_dep_temp[k];
+                            let tau_eff = s_tau_eff[k];
+                            let half_w = if s_lw[k].is_finite() {
+                                (0.5 * s_lw[k]).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let r_cells = ((half_w / cell).ceil() as isize).clamp(0, 3);
+                            let stamp_r = half_w + 0.25 * cell;
+                            for dy_n in -r_cells..=r_cells {
+                                let ny_i = iy_k + dy_n;
+                                if ny_i < 0 || (ny_i as usize) >= ny {
+                                    continue;
+                                }
+                                for dx_n in -r_cells..=r_cells {
                                     let nx_i = ix_k + dx_n;
-                                    if ny_i >= 0
-                                        && (ny_i as usize) < ny
-                                        && nx_i >= 0
-                                        && (nx_i as usize) < nx
+                                    if nx_i < 0 || (nx_i as usize) >= nx {
+                                        continue;
+                                    }
+                                    if ((dx_n as f64) * cell).hypot((dy_n as f64) * cell)
+                                        <= stamp_r
                                     {
                                         let nidx = ny_i as usize * nx + nx_i as usize;
                                         stamp_z_interval(
@@ -1532,6 +1718,8 @@ pub fn verify_program_with_stress(
                                             z_k,
                                             step_id,
                                             dep_t,
+                                            dep_temp,
+                                            tau_eff,
                                         );
                                     }
                                 }
@@ -1550,6 +1738,39 @@ pub fn verify_program_with_stress(
                         kin.node_durations_s.get(&idx),
                     ) {
                         sim_time_s = t_start + dur;
+                    }
+
+                    if check_lateral && lateral_collision_warn_count < 5 {
+                        let mut k = 0usize;
+                        while k < n_samp && lateral_collision_warn_count < 5 {
+                            if !lat_hit_flags[k] {
+                                k += 1;
+                                continue;
+                            }
+                            let mut j = k;
+                            let mut run_len = 0.0_f64;
+                            while j < n_samp && lat_hit_flags[j] {
+                                run_len += s_ds[j];
+                                j += 1;
+                            }
+                            if run_len > 2.0 {
+                                lateral_collision_warn_count += 1;
+                                let mid_loc = s_pts[(k + j - 1) / 2];
+                                warnings.push(Issue {
+                                    severity: Severity::Warning,
+                                    code: "lateral_bead_collision".into(),
+                                    message: format!(
+                                        "Variable-width wall overlaps adjacent same-layer bead for {:.1} mm",
+                                        run_len
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: Some(mid_loc),
+                                    metric: Some(run_len),
+                                });
+                            }
+                            k = j;
+                        }
                     }
 
                     if let Some(loc) = tip_hit_loc {
@@ -1902,11 +2123,9 @@ pub fn verify_program_with_stress(
                                         && xx >= 0
                                         && (xx as usize) < nx
                                     {
-                                        for &(z_lo, z_hi, _, _) in
-                                            &z_grid[yy as usize * nx + xx as usize]
-                                        {
-                                            if z_lo <= z_tip_tol && z_hi > z_tip_tol {
-                                                let pen = z_hi - z_tip_tol;
+                                        for iv in &z_grid[yy as usize * nx + xx as usize] {
+                                            if iv.z_lo <= z_tip_tol && iv.z_hi > z_tip_tol {
+                                                let pen = iv.z_hi - z_tip_tol;
                                                 if pen > t_tip_pen {
                                                     t_tip_pen = pen;
                                                     t_tip_loc = Some(p);
@@ -2687,9 +2906,22 @@ pub fn verify_program_with_stress(
         let lw_max = ext.max_line_width_ratio * nd;
         let lh_min = ext.min_layer_height_ratio * nd;
         let lh_max = ext.max_layer_height_ratio * nd;
+        let hard_lw_min = 0.35 * nd;
+        let hard_lw_max = 3.0 * nd;
+        let default_lh = (0.5 * nd).max(0.2);
         let mut retract_err_count = 0usize;
         let mut temp_err_count = 0usize;
+        let mut mismatch_err_count = 0usize;
+        let mut geom_err_count = 0usize;
         let mut geom_warn_count = 0usize;
+        let mut aspect_warn_count = 0usize;
+
+        let has_non_pos_or_nan = |sv: &SegmentValue| -> bool {
+            match sv {
+                SegmentValue::Scalar(v) => !v.is_finite() || *v <= 0.0,
+                SegmentValue::PerSegment(arr) => arr.iter().any(|&v| !v.is_finite() || v <= 0.0),
+            }
+        };
 
         for (idx, node) in nodes.iter().enumerate() {
             match node {
@@ -2748,8 +2980,40 @@ pub fn verify_program_with_stress(
                             });
                         }
                     }
+                    if path.points.len() >= 2 {
+                        let n_segs = path.points.len() - 1;
+                        for (field_name, sv) in [
+                            ("line_width", &r.line_width),
+                            ("layer_height", &r.layer_height),
+                            ("print_speed", &r.print_speed),
+                        ] {
+                            if let SegmentValue::PerSegment(arr) = sv {
+                                if arr.len() != n_segs {
+                                    mismatch_err_count += 1;
+                                    if mismatch_err_count <= 5 {
+                                        errors.push(Issue {
+                                            severity: Severity::Error,
+                                            code: "segment_array_length_mismatch".into(),
+                                            message: format!(
+                                                "PerSegment {} length {} does not match segment count {}",
+                                                field_name,
+                                                arr.len(),
+                                                n_segs
+                                            ),
+                                            node_index: Some(idx),
+                                            feature_id: Some(path.provenance.feature_id.clone()),
+                                            location_xyz: path.points.first().copied(),
+                                            metric: Some(arr.len() as f64),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let is_ironing = path.provenance.feature_id.contains("ironing");
-                    let eff_lw_min = if path.provenance.feature_id == "gap_infill" || is_ironing {
+                    let is_gap_infill = path.provenance.feature_id == "gap_infill";
+                    let eff_lw_min = if is_gap_infill || is_ironing {
                         (0.20 * machine.nozzle_diameter).min(lw_min)
                     } else {
                         lw_min
@@ -2760,10 +3024,6 @@ pub fn verify_program_with_stress(
                     } else {
                         lh_max
                     };
-                    let lw_bad = segment_value_min_max(&r.line_width)
-                        .is_some_and(|(lo, hi)| lo < eff_lw_min - 1e-6 || hi > lw_max + 1e-6);
-                    let lh_bad = segment_value_min_max(&r.layer_height)
-                        .is_some_and(|(lo, hi)| lo < eff_lh_min - 1e-6 || hi > eff_lh_max + 1e-6);
                     let intentional_under_ext = path.contracts.iter().any(|c| {
                         matches!(
                             c,
@@ -2771,20 +3031,98 @@ pub fn verify_program_with_stress(
                                 if r.flow_ratio >= *min_flow_ratio - 1e-9
                         )
                     });
-                    if (lw_bad || lh_bad) && !intentional_under_ext {
-                        geom_warn_count += 1;
-                        if geom_warn_count <= 5 {
-                            warnings.push(Issue {
-                                severity: Severity::Warning,
-                                code: "unsafe_extrusion_geometry".into(),
+
+                    let non_pos_bad =
+                        has_non_pos_or_nan(&r.line_width) || has_non_pos_or_nan(&r.layer_height);
+                    let lw_hard_bad = !is_ironing
+                        && !is_gap_infill
+                        && !intentional_under_ext
+                        && segment_value_min_max(&r.line_width).is_some_and(|(lo, hi)| {
+                            lo < hard_lw_min - 1e-6 || hi > hard_lw_max + 1e-6
+                        });
+
+                    if non_pos_bad || lw_hard_bad {
+                        geom_err_count += 1;
+                        if geom_err_count <= 5 {
+                            errors.push(Issue {
+                                severity: Severity::Error,
+                                code: "invalid_extrusion_geometry".into(),
                                 message: format!(
-                                    "Extrusion geometry outside safe nozzle envelope (line_width [{:.2}, {:.2}] mm, layer_height [{:.2}, {:.2}] mm)",
-                                    lw_min, lw_max, lh_min, lh_max
+                                    "Invalid extrusion geometry (non-positive/NaN value or line_width outside hard physical bounds [{:.2}, {:.2}] mm)",
+                                    hard_lw_min, hard_lw_max
                                 ),
                                 node_index: Some(idx),
                                 feature_id: Some(path.provenance.feature_id.clone()),
                                 location_xyz: path.points.first().copied(),
                                 metric: None,
+                            });
+                        }
+                    } else {
+                        let lw_bad = segment_value_min_max(&r.line_width)
+                            .is_some_and(|(lo, hi)| lo < eff_lw_min - 1e-6 || hi > lw_max + 1e-6);
+                        let lh_bad = segment_value_min_max(&r.layer_height)
+                            .is_some_and(|(lo, hi)| lo < eff_lh_min - 1e-6 || hi > eff_lh_max + 1e-6);
+                        if (lw_bad || lh_bad) && !intentional_under_ext {
+                            geom_warn_count += 1;
+                            if geom_warn_count <= 5 {
+                                warnings.push(Issue {
+                                    severity: Severity::Warning,
+                                    code: "unsafe_extrusion_geometry".into(),
+                                    message: format!(
+                                        "Extrusion geometry outside safe nozzle envelope (line_width [{:.2}, {:.2}] mm, layer_height [{:.2}, {:.2}] mm)",
+                                        lw_min, lw_max, lh_min, lh_max
+                                    ),
+                                    node_index: Some(idx),
+                                    feature_id: Some(path.provenance.feature_id.clone()),
+                                    location_xyz: path.points.first().copied(),
+                                    metric: None,
+                                });
+                            }
+                        }
+                    }
+
+                    if !non_pos_bad
+                        && path.points.len() >= 2
+                        && path.role != Role::Bridge
+                        && !is_ironing
+                        && !is_gap_infill
+                        && !intentional_under_ext
+                        && aspect_warn_count < 5
+                    {
+                        let n_segs = path.points.len() - 1;
+                        let mut worst_ratio = f64::INFINITY;
+                        let mut worst_loc: Option<Vec3> = None;
+                        for k in 0..n_segs {
+                            let lw = r.line_width.at(k);
+                            let lh = r.layer_height.at(k);
+                            if r.scarf_seam_length > 0.0 && lh < 0.5 * default_lh {
+                                continue;
+                            }
+                            let ratio = lw / lh.max(1e-6);
+                            if ratio < ext.min_width_to_height_ratio - 1e-6 && ratio < worst_ratio {
+                                worst_ratio = ratio;
+                                let p0 = path.points[k];
+                                let p1 = path.points[k + 1];
+                                worst_loc = Some([
+                                    0.5 * (p0[0] + p1[0]),
+                                    0.5 * (p0[1] + p1[1]),
+                                    0.5 * (p0[2] + p1[2]),
+                                ]);
+                            }
+                        }
+                        if let Some(loc) = worst_loc {
+                            aspect_warn_count += 1;
+                            warnings.push(Issue {
+                                severity: Severity::Warning,
+                                code: "bead_aspect_ratio_risk".into(),
+                                message: format!(
+                                    "Bead width-to-height ratio {:.2} is below minimum squish ratio {:.2}",
+                                    worst_ratio, ext.min_width_to_height_ratio
+                                ),
+                                node_index: Some(idx),
+                                feature_id: Some(path.provenance.feature_id.clone()),
+                                location_xyz: Some(loc),
+                                metric: Some(worst_ratio),
                             });
                         }
                     }
@@ -2830,6 +3168,46 @@ pub fn verify_program_with_stress(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Flow slew rate violations (prioritize hard errors, cap total emitted at 5)
+        let mut slew_emitted = 0usize;
+        for is_err_pass in [true, false] {
+            for &(node_idx, loc, dq_dt) in &kin.flow_slew_violations {
+                if slew_emitted >= 5 {
+                    break;
+                }
+                let is_err = dq_dt > 2.5 * ext.max_flow_slew_rate;
+                if is_err != is_err_pass {
+                    continue;
+                }
+                slew_emitted += 1;
+                let feature_id = match nodes.get(node_idx) {
+                    Some(IRNode::Extrude(p)) => Some(p.provenance.feature_id.clone()),
+                    _ => None,
+                };
+                let issue = Issue {
+                    severity: if is_err {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                    code: "extruder_flow_slew_exceeded".into(),
+                    message: format!(
+                        "Volumetric flow slew rate {:.1} mm^3/s^2 exceeds machine limit {:.1} mm^3/s^2",
+                        dq_dt, ext.max_flow_slew_rate
+                    ),
+                    node_index: Some(node_idx),
+                    feature_id,
+                    location_xyz: Some(loc),
+                    metric: Some(dq_dt),
+                };
+                if is_err {
+                    errors.push(issue);
+                } else {
+                    warnings.push(issue);
+                }
             }
         }
     }

@@ -12,6 +12,9 @@ struct PreviewPath {
     layer: usize,
     /// Flat `[x0, y0, z0, x1, y1, z1, ...]` coordinates rounded to 2 decimals.
     pts: Vec<f64>,
+    /// Per-segment extrusion line widths (mm, rounded to 3 decimals); omitted for travels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    widths: Option<Vec<f64>>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +57,11 @@ struct PreviewPayload {
 #[inline]
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[inline]
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 fn role_bucket(role: Role) -> &'static str {
@@ -184,10 +192,16 @@ pub fn render_preview_html(
                     flat.push(round2(pt[1]));
                     flat.push(round2(pt[2]));
                 }
+                let n_segs = p.points.len() - 1;
+                let mut widths = Vec::with_capacity(n_segs);
+                for k in 0..n_segs {
+                    widths.push(round3(p.recipe.line_width.at(k)));
+                }
                 paths.push(PreviewPath {
                     role: role_bucket(p.role),
                     layer,
                     pts: flat,
+                    widths: Some(widths),
                 });
             }
             IRNode::Travel(t) => {
@@ -215,6 +229,7 @@ pub fn render_preview_html(
                     role: "travel",
                     layer,
                     pts: flat,
+                    widths: None,
                 });
             }
             _ => {}
@@ -362,8 +377,18 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   button:hover { background: #293548; border-color: #4b5563; }
   button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
   button.primary:hover { background: #0369a1; }
+  select {
+    background: #1f2937; color: var(--text); border: 1px solid #374151;
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; font-weight: 500;
+  }
+  select:hover { background: #293548; border-color: #4b5563; }
   .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .width-grad {
+    display: inline-block; width: 120px; height: 10px; border-radius: 4px;
+    background: linear-gradient(90deg, #38bdf8 0%, #34d399 33%, #facc15 67%, #f97316 100%);
+    vertical-align: middle; border: 1px solid rgba(255,255,255,0.15);
+  }
   #sidebar {
     width: 320px; max-width: 38vw; height: 100%;
     background: var(--panel); border-left: 1px solid var(--panel-border);
@@ -423,7 +448,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         <input id="rng-prog" type="range" min="0" max="1000" value="1000">
       </div>
       <div class="ctrl-row" style="justify-content: space-between;">
-        <div class="legend">
+        <div class="legend" id="legend-role">
           <span><i class="swatch" style="background:#f97316"></i>OuterWall</span>
           <span><i class="swatch" style="background:#38bdf8"></i>InnerWall</span>
           <span><i class="swatch" style="background:#facc15"></i>Infill</span>
@@ -432,7 +457,20 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           <span><i class="swatch" style="background:#64748b"></i>Travel</span>
           <span><i class="swatch" style="background:#ef4444;border-radius:50%"></i>Issue</span>
         </div>
+        <div class="legend" id="legend-width" style="display:none;">
+          <span>Bead Width:</span>
+          <span>0.25 mm</span>
+          <i class="width-grad"></i>
+          <span>0.85 mm</span>
+          <span id="lbl-width-range" style="color:#e5e7eb;"></span>
+        </div>
         <div class="ctrl-row">
+          <label>Color
+            <select id="sel-color">
+              <option value="role">Role</option>
+              <option value="width">Bead Width</option>
+            </select>
+          </label>
           <label><input type="checkbox" id="chk-travel" checked> Travel</label>
           <label><input type="checkbox" id="chk-bed" checked> Bed Grid</label>
           <label><input type="checkbox" id="chk-issues" checked> Issue Markers</label>
@@ -465,6 +503,53 @@ const ROLE_COLORS = {
   other:      '#94a3b8'
 };
 
+const WIDTH_MIN_MM = 0.25;
+const WIDTH_MAX_MM = 0.85;
+const WIDTH_STOPS = [
+  [0.00, [56, 189, 248]],   // #38bdf8 cyan (thin)
+  [0.33, [52, 211, 153]],   // #34d399 emerald (nominal)
+  [0.67, [250, 204, 21]],   // #facc15 yellow (wide)
+  [1.00, [249, 115, 22]],   // #f97316 amber (extra wide)
+];
+
+function widthColor(w) {
+  const t = Math.max(0, Math.min(1, (w - WIDTH_MIN_MM) / (WIDTH_MAX_MM - WIDTH_MIN_MM)));
+  for (let i = 0; i < WIDTH_STOPS.length - 1; i++) {
+    const [t0, c0] = WIDTH_STOPS[i];
+    const [t1, c1] = WIDTH_STOPS[i + 1];
+    if (t <= t1 || i === WIDTH_STOPS.length - 2) {
+      const u = Math.max(0, Math.min(1, (t - t0) / (t1 - t0)));
+      const r = Math.round(c0[0] + u * (c1[0] - c0[0]));
+      const g = Math.round(c0[1] + u * (c1[1] - c0[1]));
+      const b = Math.round(c0[2] + u * (c1[2] - c0[2]));
+      return `rgb(${r},${g},${b})`;
+    }
+  }
+  return 'rgb(249,115,22)';
+}
+
+// Compute observed extruded bead width statistics
+let obsMinW = Infinity;
+let obsMaxW = -Infinity;
+for (let i = 0; i < DATA.paths.length; i++) {
+  const ws = DATA.paths[i].widths;
+  if (!ws) continue;
+  for (let k = 0; k < ws.length; k++) {
+    const w = ws[k];
+    if (w < obsMinW) obsMinW = w;
+    if (w > obsMaxW) obsMaxW = w;
+  }
+}
+const hasObservedWidths = Number.isFinite(obsMinW) && Number.isFinite(obsMaxW);
+const widthRangeText = hasObservedWidths
+  ? (Math.abs(obsMaxW - obsMinW) < 0.005
+      ? `${obsMinW.toFixed(2)} mm`
+      : `${obsMinW.toFixed(2)}–${obsMaxW.toFixed(2)} mm`)
+  : 'n/a';
+document.getElementById('lbl-width-range').textContent = hasObservedWidths
+  ? `(Observed: ${widthRangeText})`
+  : '';
+
 // Populate header & sidebar
 document.getElementById('hdr-title').textContent = DATA.title;
 document.getElementById('hdr-machine').textContent =
@@ -493,6 +578,9 @@ if (DATA.metrics) {
     ['Travels', `${m.travel_count.toLocaleString()}`],
     ['Retractions', `${m.retraction_count.toLocaleString()}`],
   ];
+  if (hasObservedWidths) {
+    cards.push(['Bead Width', widthRangeText]);
+  }
   for (const [lbl, val] of cards) {
     const d = document.createElement('div');
     d.className = 'metric-card';
@@ -564,6 +652,16 @@ const btnPlay = document.getElementById('btn-play');
 const chkTravel = document.getElementById('chk-travel');
 const chkBed = document.getElementById('chk-bed');
 const chkIssues = document.getElementById('chk-issues');
+const selColor = document.getElementById('sel-color');
+const legendRole = document.getElementById('legend-role');
+const legendWidth = document.getElementById('legend-width');
+
+function updateLegendVisibility() {
+  const isWidth = selColor.value === 'width';
+  legendRole.style.display = isWidth ? 'none' : 'flex';
+  legendWidth.style.display = isWidth ? 'flex' : 'none';
+}
+updateLegendVisibility();
 
 const maxLayerIdx = Math.max(0, DATA.layer_count - 1);
 rngLayer.max = String(maxLayerIdx);
@@ -580,6 +678,7 @@ rngProg.addEventListener('input', () => { updateLabels(); requestDraw(); });
 chkTravel.addEventListener('change', requestDraw);
 chkBed.addEventListener('change', requestDraw);
 chkIssues.addEventListener('change', requestDraw);
+selColor.addEventListener('change', () => { updateLegendVisibility(); requestDraw(); });
 document.getElementById('btn-reset').addEventListener('click', resetCamera);
 
 let playing = false;
@@ -760,27 +859,64 @@ function draw() {
   }
   const limitCount = Math.ceil(visible.length * (Number(rngProg.value) / 1000));
 
+  const colorMode = selColor.value;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
   for (let i = 0; i < limitCount; i++) {
     const path = visible[i];
     const pts = path.pts;
     if (pts.length < 6) continue;
     const isTop = path.layer === maxLayer;
-    ctx.strokeStyle = ROLE_COLORS[path.role] || ROLE_COLORS.other;
-    ctx.lineWidth = path.role === 'travel' ? 0.9 : (isTop ? 2.1 : 1.35);
-    ctx.globalAlpha = path.role === 'travel' ? 0.55 : (isTop ? 1.0 : 0.78);
-    ctx.beginPath();
+    if (path.role === 'travel' || !path.widths || path.widths.length === 0) {
+      ctx.strokeStyle = ROLE_COLORS[path.role] || ROLE_COLORS.other;
+      ctx.lineWidth = path.role === 'travel' ? 0.9 : (isTop ? 2.1 : 1.35);
+      ctx.globalAlpha = path.role === 'travel' ? 0.55 : (isTop ? 1.0 : 0.78);
+      ctx.beginPath();
+      let started = false;
+      for (let k = 0; k < pts.length; k += 3) {
+        const sp = proj(pts[k], pts[k + 1], pts[k + 2]);
+        if (!sp) { started = false; continue; }
+        if (!started) {
+          ctx.moveTo(sp[0], sp[1]);
+          started = true;
+        } else {
+          ctx.lineTo(sp[0], sp[1]);
+        }
+      }
+      ctx.stroke();
+      continue;
+    }
+
+    const baseWidth = isTop ? 2.1 : 1.35;
+    const widths = path.widths;
+    ctx.globalAlpha = isTop ? 1.0 : 0.78;
+    const nSegs = Math.floor(pts.length / 3) - 1;
+    let curW = -1;
     let started = false;
-    for (let k = 0; k < pts.length; k += 3) {
-      const sp = proj(pts[k], pts[k + 1], pts[k + 2]);
-      if (!sp) { started = false; continue; }
-      if (!started) {
-        ctx.moveTo(sp[0], sp[1]);
+    for (let s = 0; s < nSegs; s++) {
+      const w = widths[Math.min(s, widths.length - 1)];
+      const p0 = proj(pts[s * 3], pts[s * 3 + 1], pts[s * 3 + 2]);
+      const p1 = proj(pts[(s + 1) * 3], pts[(s + 1) * 3 + 1], pts[(s + 1) * 3 + 2]);
+      if (!p0 || !p1) {
+        if (started) { ctx.stroke(); started = false; curW = -1; }
+        continue;
+      }
+      if (!started || Math.abs(w - curW) > 0.004) {
+        if (started) ctx.stroke();
+        curW = w;
+        ctx.strokeStyle = colorMode === 'width'
+          ? widthColor(w)
+          : (ROLE_COLORS[path.role] || ROLE_COLORS.other);
+        ctx.lineWidth = Math.max(0.6, Math.min(7.5, baseWidth * (w / 0.42)));
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
         started = true;
       } else {
-        ctx.lineTo(sp[0], sp[1]);
+        ctx.lineTo(p1[0], p1[1]);
       }
     }
-    ctx.stroke();
+    if (started) ctx.stroke();
   }
   ctx.globalAlpha = 1.0;
 

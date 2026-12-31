@@ -80,6 +80,19 @@ pub struct CompiledProgram {
     pub stats: CompileStats,
 }
 
+/// Computes stadium cross-sectional area (mm^2) for a bead of `width` x `height`.
+#[inline]
+pub fn stadium_area_mm2(width: f64, height: f64) -> f64 {
+    if width <= 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    if width >= height {
+        (width - height) * height + PI * (0.5 * height).powi(2)
+    } else {
+        PI * (0.5 * width) * (0.5 * height)
+    }
+}
+
 /// Computes filament extrusion length `E` (mm) for a stadium-shaped bead cross-section.
 pub fn stadium_extrusion_e(
     length: f64,
@@ -92,11 +105,7 @@ pub fn stadium_extrusion_e(
     {
         return 0.0;
     }
-    let bead_area = if width >= height {
-        (width - height) * height + PI * (0.5 * height).powi(2)
-    } else {
-        PI * (0.5 * width) * (0.5 * height)
-    };
+    let bead_area = stadium_area_mm2(width, height);
     let fil_area = PI * (0.5 * filament_diameter).powi(2);
     if fil_area <= 1e-12 {
         return 0.0;
@@ -2331,6 +2340,25 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                 // Emit extrusion segments (preserving intact native G2/G3 arcs).
                 let ox = program.machine.origin[0];
                 let oy = program.machine.origin[1];
+                let has_per_seg_wh =
+                    matches!(path.recipe.line_width, SegmentValue::PerSegment(_))
+                        || matches!(path.recipe.layer_height, SegmentValue::PerSegment(_));
+                let is_nonplanar = {
+                    let mut z_min = f64::INFINITY;
+                    let mut z_max = f64::NEG_INFINITY;
+                    for pt in &path.points {
+                        if pt[2] < z_min {
+                            z_min = pt[2];
+                        }
+                        if pt[2] > z_max {
+                            z_max = pt[2];
+                        }
+                    }
+                    (z_max - z_min) > 0.01
+                };
+                let emit_wh_hints = has_per_seg_wh || is_nonplanar;
+                let mut last_hint_w: Option<f64> = None;
+                let mut last_hint_h: Option<f64> = None;
                 let mut i = 0usize;
                 let mut arc_cursor = 0usize;
                 while i + 1 < path.points.len() {
@@ -2339,7 +2367,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     }
                     if arc_cursor < path.arcs.len() && path.arcs[arc_cursor].start_idx == i {
                         let span = &path.arcs[arc_cursor];
-                        if let Some((arc_len_3d, total_chord_len, w0, h0, spd0, flow_scale)) =
+                        if let Some((arc_len_3d, total_chord_len, w0, h0, mut spd0, flow_scale)) =
                             validate_arc_span(
                                 path,
                                 span,
@@ -2358,6 +2386,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                                     (0.85 + 0.15 * (arc_len_3d / 4.0)).clamp(0.85, 1.0);
                                 effective_flow *= safc_factor;
                                 stats.safc_adjusted_segments += 1;
+                            }
+                            if has_per_seg_wh && program.machine.max_volumetric_flow > 0.0 {
+                                let area = stadium_area_mm2(w0, h0) * effective_flow;
+                                if area > 1e-9 {
+                                    spd0 = spd0
+                                        .min(program.machine.max_volumetric_flow / area)
+                                        .max(1.0);
+                                }
                             }
                             let e = stadium_extrusion_e(
                                 total_chord_len,
@@ -2386,8 +2422,23 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                             if need_f {
                                 line.push_str(&format!(" F{:.0}", f));
                             }
+                            if emit_wh_hints {
+                                let need_hint = match (last_hint_w, last_hint_h) {
+                                    (Some(lw), Some(lh)) => {
+                                        (w0 - lw).abs() > 0.002 || (h0 - lh).abs() > 0.002
+                                    }
+                                    _ => true,
+                                };
+                                if need_hint {
+                                    line.push_str(&format!(" ;W{:.3} H{:.3}", w0, h0));
+                                    last_hint_w = Some(w0);
+                                    last_hint_h = Some(h0);
+                                }
+                            }
                             emit(&mut lines, &mut provenance_map, line, prov);
-                            cur_feedrate = Some(f);
+                            if need_f || !has_per_seg_wh {
+                                cur_feedrate = Some(f);
+                            }
                             cur_pos = Some(p_end);
                             stats.total_extrusion_mm += e;
                             stats.extrude_moves += 1;
@@ -2406,7 +2457,7 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     }
                     let w = path.recipe.line_width.at(i);
                     let h = path.recipe.layer_height.at(i);
-                    let spd = path
+                    let mut spd = path
                         .recipe
                         .print_speed
                         .at(i)
@@ -2424,6 +2475,14 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         let safc_factor = (0.85 + 0.15 * (seg_len / 4.0)).clamp(0.85, 1.0);
                         effective_flow *= safc_factor;
                         stats.safc_adjusted_segments += 1;
+                    }
+                    if has_per_seg_wh && program.machine.max_volumetric_flow > 0.0 {
+                        let area = stadium_area_mm2(w, h) * effective_flow;
+                        if area > 1e-9 {
+                            spd = spd
+                                .min(program.machine.max_volumetric_flow / area)
+                                .max(1.0);
+                        }
                     }
                     let e = stadium_extrusion_e(
                         seg_len,
@@ -2467,8 +2526,23 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                     if let Some(tilt) = tilt_suffix {
                         line.push_str(&tilt);
                     }
+                    if emit_wh_hints {
+                        let need_hint = match (last_hint_w, last_hint_h) {
+                            (Some(lw), Some(lh)) => {
+                                (w - lw).abs() > 0.002 || (h - lh).abs() > 0.002
+                            }
+                            _ => true,
+                        };
+                        if need_hint {
+                            line.push_str(&format!(" ;W{:.3} H{:.3}", w, h));
+                            last_hint_w = Some(w);
+                            last_hint_h = Some(h);
+                        }
+                    }
                     emit(&mut lines, &mut provenance_map, line, prov);
-                    cur_feedrate = Some(f);
+                    if need_f || !has_per_seg_wh {
+                        cur_feedrate = Some(f);
+                    }
                     cur_pos = Some(p1);
                     stats.total_extrusion_mm += e;
                     stats.extrude_moves += 1;

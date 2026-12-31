@@ -56,6 +56,14 @@ pub struct MachineExclusionZone {
     pub polygon_xy: Vec<[f64; 2]>,
 }
 
+fn default_max_flow_slew_rate() -> f64 {
+    80.0
+}
+
+fn default_min_width_to_height_ratio() -> f64 {
+    1.05
+}
+
 /// Physical thermal, retraction, and bead-geometry limits of the extruder/hotend.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ExtruderLimits {
@@ -67,6 +75,10 @@ pub struct ExtruderLimits {
     pub max_line_width_ratio: f64,
     pub min_layer_height_ratio: f64,
     pub max_layer_height_ratio: f64,
+    #[serde(default = "default_max_flow_slew_rate")]
+    pub max_flow_slew_rate: f64,
+    #[serde(default = "default_min_width_to_height_ratio")]
+    pub min_width_to_height_ratio: f64,
 }
 
 impl Default for ExtruderLimits {
@@ -80,6 +92,8 @@ impl Default for ExtruderLimits {
             max_line_width_ratio: 2.2,
             min_layer_height_ratio: 0.15,
             max_layer_height_ratio: 0.85,
+            max_flow_slew_rate: 80.0,
+            min_width_to_height_ratio: 1.05,
         }
     }
 }
@@ -100,6 +114,18 @@ fn default_layer0_fan_speed_pct() -> f64 {
     0.0
 }
 
+fn default_thermal_conductivity_w_mk() -> f64 {
+    0.16
+}
+
+fn default_h_nat_w_m2k() -> f64 {
+    18.0
+}
+
+fn default_h_forced_w_m2k() -> f64 {
+    55.0
+}
+
 /// Thermal and polymer-specific material parameters for weld-strength and cooling physics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialProfile {
@@ -116,6 +142,12 @@ pub struct MaterialProfile {
     pub max_fan_speed_pct: f64,
     #[serde(default = "default_layer0_fan_speed_pct")]
     pub layer0_fan_speed_pct: f64,
+    #[serde(default = "default_thermal_conductivity_w_mk")]
+    pub thermal_conductivity_w_mk: f64,
+    #[serde(default = "default_h_nat_w_m2k")]
+    pub h_nat_w_m2k: f64,
+    #[serde(default = "default_h_forced_w_m2k")]
+    pub h_forced_w_m2k: f64,
 }
 
 impl MaterialProfile {
@@ -130,6 +162,9 @@ impl MaterialProfile {
             default_bed_temp_c: 60.0,
             max_fan_speed_pct: 100.0,
             layer0_fan_speed_pct: 0.0,
+            thermal_conductivity_w_mk: 0.15,
+            h_nat_w_m2k: 18.0,
+            h_forced_w_m2k: 55.0,
         }
     }
 
@@ -144,6 +179,9 @@ impl MaterialProfile {
             default_bed_temp_c: 80.0,
             max_fan_speed_pct: 50.0,
             layer0_fan_speed_pct: 0.0,
+            thermal_conductivity_w_mk: 0.17,
+            h_nat_w_m2k: 18.0,
+            h_forced_w_m2k: 55.0,
         }
     }
 
@@ -158,6 +196,9 @@ impl MaterialProfile {
             default_bed_temp_c: 105.0,
             max_fan_speed_pct: 30.0,
             layer0_fan_speed_pct: 0.0,
+            thermal_conductivity_w_mk: 0.19,
+            h_nat_w_m2k: 18.0,
+            h_forced_w_m2k: 55.0,
         }
     }
 
@@ -172,6 +213,9 @@ impl MaterialProfile {
             default_bed_temp_c: 50.0,
             max_fan_speed_pct: 80.0,
             layer0_fan_speed_pct: 0.0,
+            thermal_conductivity_w_mk: 0.18,
+            h_nat_w_m2k: 18.0,
+            h_forced_w_m2k: 55.0,
         }
     }
 }

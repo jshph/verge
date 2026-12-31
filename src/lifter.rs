@@ -41,6 +41,8 @@ struct ActiveExtrude {
     accel: Option<f64>,
     pressure_advance: Option<f64>,
     arcs: Vec<ArcSpan>,
+    hinted_width: Option<f64>,
+    hinted_height: Option<f64>,
 }
 
 impl ActiveExtrude {
@@ -52,7 +54,7 @@ impl ActiveExtrude {
             self.points.len() >= 3 && dist3(self.points[0], *self.points.last().unwrap()) <= 0.05;
 
         let line_width = collapse_segment_values(&self.seg_widths, 0.01, 0.42);
-        let layer_height = collapse_segment_values(&self.seg_heights, 0.01, 0.20);
+        let layer_height = collapse_segment_values(&self.seg_heights, 0.005, 0.20);
         let print_speed = collapse_segment_values(&self.seg_speeds, 0.5, 60.0);
         let flow_ratio = if self.seg_flows.is_empty() {
             1.0
@@ -203,6 +205,84 @@ fn estimate_width_and_flow(
         };
         (default_w, flow)
     }
+}
+
+/// Estimates `flow_ratio` for a segment when both `line_width` and `layer_height` are known
+/// (e.g. from Verge `;W<width> H<height>` inline hints).
+fn estimate_flow_for_wh(
+    de: f64,
+    seg_len: f64,
+    line_width: f64,
+    layer_height: f64,
+    filament_diameter: f64,
+) -> f64 {
+    if !de.is_finite()
+        || !seg_len.is_finite()
+        || de <= 0.0
+        || seg_len <= 1e-6
+        || filament_diameter <= 0.0
+    {
+        return 1.0;
+    }
+    let fil_area = PI * (0.5 * filament_diameter).powi(2);
+    if fil_area <= 1e-12 {
+        return 1.0;
+    }
+    let actual_area = (de * fil_area) / seg_len;
+    if !actual_area.is_finite() || actual_area <= 0.0 {
+        return 1.0;
+    }
+    let w = line_width.max(0.05);
+    let h = layer_height.max(0.01);
+    let nom_area = if w >= h {
+        (w - h) * h + PI * (0.5 * h).powi(2)
+    } else {
+        PI * (0.5 * w) * (0.5 * h)
+    };
+    if nom_area > 1e-12 {
+        (actual_area / nom_area).clamp(0.01, 10.0)
+    } else {
+        1.0
+    }
+}
+
+/// Parses Verge inline bead-geometry hints `;W<width> H<height>` (or `;W<width>`).
+///
+/// Matches strictly so unrelated slicer comments like `; perimeter` or `;WIPE_START`
+/// are never misparsed: the trimmed comment must start with `W` immediately followed by
+/// a finite positive float in `[0.05, 5.0]`, and optionally ` H` immediately followed by
+/// a finite positive float in `[0.01, 3.0]` with no trailing tokens.
+fn parse_verge_wh_hint(comment: &str) -> Option<(f64, Option<f64>)> {
+    let trimmed = comment.trim();
+    let mut parts = trimmed.split_whitespace();
+    let w_tok = parts.next()?;
+    let w_str = w_tok.strip_prefix('W')?;
+    let first_w = w_str.as_bytes().first().copied()?;
+    if !first_w.is_ascii_digit() && first_w != b'.' {
+        return None;
+    }
+    let w = w_str.parse::<f64>().ok()?;
+    if !w.is_finite() || !(0.05..=5.0).contains(&w) {
+        return None;
+    }
+    let h_opt = if let Some(h_tok) = parts.next() {
+        let h_str = h_tok.strip_prefix('H')?;
+        let first_h = h_str.as_bytes().first().copied()?;
+        if !first_h.is_ascii_digit() && first_h != b'.' {
+            return None;
+        }
+        let h = h_str.parse::<f64>().ok()?;
+        if !h.is_finite() || !(0.01..=3.0).contains(&h) {
+            return None;
+        }
+        Some(h)
+    } else {
+        None
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((w, h_opt))
 }
 
 fn map_comment_to_role(label: &str) -> Role {
@@ -1120,6 +1200,11 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
             {
                 flush_extrude(&mut active_extrude, &mut nodes, &mut stats);
                 cur_layer_idx = Some(cur_layer_idx.map_or(0, |n| n + 1));
+            } else if c_upper.starts_with("Z:") {
+                if let Some(ext) = active_extrude.as_mut() {
+                    ext.hinted_width = None;
+                    ext.hinted_height = None;
+                }
             } else if c_upper.starts_with("HEIGHT:") {
                 if let Ok(h) = c[7..].trim().parse::<f64>() {
                     if h.is_finite() && (0.02..=1.5).contains(&h) {
@@ -1308,6 +1393,7 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         .sum::<f64>()
                         .max(1e-9);
 
+                    let line_wh_hint = comment_opt.and_then(parse_verge_wh_hint);
                     let mut arc_start_idx: Option<usize> = None;
 
                     for pt in sub_targets {
@@ -1316,13 +1402,6 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                             continue;
                         }
                         let seg_de = de * (seg_len / total_sub_len);
-                        let (w, flow) = estimate_width_and_flow(
-                            seg_de,
-                            seg_len,
-                            cur_layer_height,
-                            machine.nozzle_diameter,
-                            machine.filament_diameter,
-                        );
 
                         let need_new = match active_extrude.as_ref() {
                             None => true,
@@ -1354,6 +1433,8 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                                 accel: cur_accel,
                                 pressure_advance: cur_pa,
                                 arcs: Vec::new(),
+                                hinted_width: None,
+                                hinted_height: None,
                             });
                         }
 
@@ -1364,9 +1445,36 @@ pub fn lift_gcode(gcode: &str, machine: MachineProfile) -> (Program, LiftStats) 
                         }
 
                         if let Some(ext) = active_extrude.as_mut() {
+                            if let Some((hw, hh_opt)) = line_wh_hint {
+                                ext.hinted_width = Some(hw);
+                                if let Some(hh) = hh_opt {
+                                    ext.hinted_height = Some(hh);
+                                }
+                            }
+                            let seg_h = ext.hinted_height.unwrap_or(cur_layer_height);
+                            let (w, flow) = if let Some(hw) = ext.hinted_width {
+                                (
+                                    hw,
+                                    estimate_flow_for_wh(
+                                        seg_de,
+                                        seg_len,
+                                        hw,
+                                        seg_h,
+                                        machine.filament_diameter,
+                                    ),
+                                )
+                            } else {
+                                estimate_width_and_flow(
+                                    seg_de,
+                                    seg_len,
+                                    seg_h,
+                                    machine.nozzle_diameter,
+                                    machine.filament_diameter,
+                                )
+                            };
                             ext.points.push(pt);
                             ext.seg_widths.push(w);
-                            ext.seg_heights.push(cur_layer_height);
+                            ext.seg_heights.push(seg_h);
                             ext.seg_speeds.push(cur_f);
                             ext.seg_flows.push(flow);
                         }
@@ -2583,5 +2691,76 @@ M82
         let (_prog, stats) = lift_gcode(gcode, MachineProfile::voron_24_klipper());
         assert_eq!(stats.lines_parsed, 5);
         assert_eq!(stats.unknown_commands, 1);
+    }
+
+    #[test]
+    fn parses_verge_wh_hints_strictly() {
+        assert_eq!(parse_verge_wh_hint("W0.520 H0.215"), Some((0.520, Some(0.215))));
+        assert_eq!(parse_verge_wh_hint("  W0.600  "), Some((0.600, None)));
+        assert_eq!(parse_verge_wh_hint("perimeter"), None);
+        assert_eq!(parse_verge_wh_hint("WIPE_START"), None);
+        assert_eq!(parse_verge_wh_hint("W0.01 H0.20"), None);
+        assert_eq!(parse_verge_wh_hint("W0.42 H4.50"), None);
+        assert_eq!(parse_verge_wh_hint("W0.42 H0.20 extra"), None);
+        assert_eq!(parse_verge_wh_hint("W+0.42 H0.20"), None);
+    }
+
+    #[test]
+    fn lifts_variable_wh_hints_and_resets_across_paths() {
+        let gcode = "\
+G90
+M83
+;LAYER_CHANGE
+;Z:0.200
+;HEIGHT:0.200
+;TYPE:Outer wall
+G0 X118 Y118 Z0.200 F9000
+G1 X128 Y118 Z0.220 E0.31000 F1800 ;W0.420 H0.200
+G1 X138 Y118 Z0.260 E0.45000 ;W0.560 H0.240
+G1 X148 Y118 Z0.300 E0.45000
+;LAYER_CHANGE
+;Z:0.500
+;HEIGHT:0.200
+G0 X118 Y128 Z0.500 F9000
+G1 X128 Y128 Z0.500 E0.31350 F1800
+G1 X138 Y128 Z0.500 E0.31350
+";
+        let (prog, stats) = lift_gcode(gcode, MachineProfile::bambu_p1s());
+        assert_eq!(stats.extrude_paths, 2);
+
+        let extrudes: Vec<&ExtrudePath> = prog
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                IRNode::Extrude(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(extrudes.len(), 2);
+
+        match &extrudes[0].recipe.line_width {
+            SegmentValue::PerSegment(ws) => {
+                assert_eq!(ws.len(), 3);
+                assert!((ws[0] - 0.42).abs() < 1e-6);
+                assert!((ws[1] - 0.56).abs() < 1e-6);
+                assert!((ws[2] - 0.56).abs() < 1e-6);
+            }
+            other => panic!("expected PerSegment line_width, got {:?}", other),
+        }
+        match &extrudes[0].recipe.layer_height {
+            SegmentValue::PerSegment(hs) => {
+                assert_eq!(hs.len(), 3);
+                assert!((hs[0] - 0.20).abs() < 1e-6);
+                assert!((hs[1] - 0.24).abs() < 1e-6);
+                assert!((hs[2] - 0.24).abs() < 1e-6);
+            }
+            other => panic!("expected PerSegment layer_height, got {:?}", other),
+        }
+
+        // Second planar path has no hints and must collapse cleanly to Scalar(0.20).
+        match &extrudes[1].recipe.layer_height {
+            SegmentValue::Scalar(h) => assert!((h - 0.20).abs() < 1e-6),
+            other => panic!("expected Scalar layer_height on planar path, got {:?}", other),
+        }
     }
 }
