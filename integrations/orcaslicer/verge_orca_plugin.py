@@ -295,7 +295,9 @@ def _run_conformal_in_process(
         conf_summary = (
             f"Conformal top skin: {conf_report.get('conformal_paths_added', 0)} path(s) added, "
             f"{conf_report.get('terrace_paths_replaced', 0)} terrace path(s) replaced, "
-            f"relief {conf_report.get('relief_depth_mm', 0.0):.2f} mm"
+            f"relief {conf_report.get('relief_depth_mm', 0.0):.2f} mm, "
+            f"pattern={conf_report.get('pattern_selected', 'auto')}, "
+            f"perimeters={conf_report.get('conformal_perimeters_added', 0)}"
         )
         if not report.ok:
             msg = f"{conf_summary}\n{_format_report_message(label, new_prog, report, wrote=False)}"

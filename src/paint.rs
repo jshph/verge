@@ -1546,6 +1546,10 @@ pub struct SpecMods {
     pub conformal_top: bool,
     #[serde(default)]
     pub conformal_max_slope_deg: Option<f64>,
+    #[serde(default)]
+    pub conformal_pattern: Option<crate::conformal::ConformalPattern>,
+    #[serde(default)]
+    pub conformal_perimeters: Option<usize>,
 }
 
 impl SpecMods {

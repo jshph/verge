@@ -36,7 +36,7 @@ Use `verge` as a closed-loop compiler and physical verifier: **never hand unveri
    # Quick unpainted texture or surgical repair (--at/--radius, --z-band, --box, --feature):
    verge postprocess --texture oak --surface top plate.gcode.3mf -o oak_top.gcode.3mf
    verge patch part.gcode.3mf --at 125,110,14.2 --radius 8 --fix overhang -o fixed.gcode.3mf
-   # Non-planar conformal top skin from embedded .gcode.3mf mesh (optional --mesh <file.3mf|file.stl> --max-slope <deg>):
+   # Non-planar conformal top skin from embedded .gcode.3mf mesh (optional --mesh <file.3mf|file.stl> --max-slope <deg> --conformal-pattern auto|aligned|contour|streamline|fermat):
    verge postprocess --conformal-top plate.gcode.3mf -o smooth_top.gcode.3mf
    # Whole-file passes: --scarf --fan-lookahead --bricklayers --reverse-overhangs --spiral-zhop --auto-fan --pause-at-z 12.4
    ```

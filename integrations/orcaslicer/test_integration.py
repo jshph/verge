@@ -774,6 +774,8 @@ def test_orca_25_plugin_conformal_top_3mf_and_plain_gcode(tmp_path: Path) -> Non
     )
     assert res_3mf.ok is True, res_3mf.message
     assert "Conformal top skin:" in res_3mf.message
+    assert "pattern=" in res_3mf.message
+    assert "perimeters=" in res_3mf.message
     assert "Verification: PASS" in res_3mf.message
     assert "written atomically" in res_3mf.message
 

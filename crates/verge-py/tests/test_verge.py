@@ -470,15 +470,34 @@ def test_program_conformal_top_3mf_and_stl(tmp_path: FsPath) -> None:
     assert report_3mf["mesh_triangles"] == len(tris)
     assert report_3mf["conformal_paths_added"] > 0
     assert report_3mf["relief_depth_mm"] > 0.5
+    assert report_3mf["pattern_selected"] in {"aligned", "contour", "streamline", "fermat"}
     ver_3mf = new_prog_3mf.verify()
     assert ver_3mf.ok is True, f"3MF conformal verify failed: {ver_3mf.errors}"
 
-    # 2. Test .stl file
+    # 2. Test explicit pattern="contour" and pattern="streamline"
+    prog_contour, rep_contour = prog.conformal_top(
+        threemf_path, pattern="contour", conformal_perimeters=1
+    )
+    assert rep_contour["pattern_selected"] == "contour"
+    assert rep_contour["conformal_paths_added"] > 0
+    ver_contour = prog_contour.verify()
+    assert ver_contour.ok is True, f"Contour conformal verify failed: {ver_contour.errors}"
+
+    prog_stream, rep_stream = prog.conformal_top(
+        threemf_path, pattern="streamline", conformal_perimeters=1
+    )
+    assert rep_stream["pattern_selected"] == "streamline"
+    assert rep_stream["conformal_paths_added"] > 0
+    ver_stream = prog_stream.verify()
+    assert ver_stream.ok is True, f"Streamline conformal verify failed: {ver_stream.errors}"
+
+    # 3. Test .stl file
     stl_path = tmp_path / "dome.stl"
     stl_path.write_bytes(_triangles_to_ascii_stl(tris))
 
     new_prog_stl, report_stl = prog.conformal_top(stl_path)
     assert report_stl["mesh_triangles"] == len(tris)
     assert report_stl["conformal_paths_added"] > 0
+    assert report_stl["pattern_selected"] in {"aligned", "contour", "streamline", "fermat"}
     ver_stl = new_prog_stl.verify()
     assert ver_stl.ok is True, f"STL conformal verify failed: {ver_stl.errors}"

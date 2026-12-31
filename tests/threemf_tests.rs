@@ -642,6 +642,13 @@ fn test_3mf_postprocess_conformal_top_skin() {
         paths_added > 0,
         "expected conformal_paths_added > 0, got report: {parsed}"
     );
+    let pattern_selected = parsed["plates"][0]["conformal"]["pattern_selected"]
+        .as_str()
+        .expect("conformal.pattern_selected should be present in JSON report");
+    assert!(
+        !pattern_selected.is_empty(),
+        "expected non-empty pattern_selected, got report: {parsed}"
+    );
 
     // Output .gcode.3mf must be a valid zip archive with updated G-code and matching MD5
     assert!(out_path.exists(), "output .gcode.3mf should exist");
@@ -653,6 +660,41 @@ fn test_3mf_postprocess_conformal_top_skin() {
     assert_eq!(
         String::from_utf8_lossy(&entries["Metadata/plate_1.gcode.md5"].bytes).trim(),
         md5_hex_upper(out_gcode)
+    );
+
+    // Also verify explicit `--conformal-pattern contour` works cleanly
+    let out_contour_path = tmp.join("bumped_conformal_contour.gcode.3mf");
+    let output_contour = Command::new(bin)
+        .args([
+            "postprocess",
+            "--conformal-top",
+            "--conformal-pattern",
+            "contour",
+            "--json",
+            "-o",
+            out_contour_path.to_str().unwrap(),
+            src_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verge postprocess --conformal-top --conformal-pattern contour --json");
+    assert!(
+        output_contour.status.success(),
+        "postprocess --conformal-pattern contour failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output_contour.stdout),
+        String::from_utf8_lossy(&output_contour.stderr)
+    );
+    let parsed_contour: serde_json::Value = serde_json::from_slice(&output_contour.stdout)
+        .expect("postprocess --conformal-pattern contour --json should be valid JSON");
+    assert_eq!(parsed_contour["ok"], serde_json::Value::Bool(true));
+    assert_eq!(
+        parsed_contour["plates"][0]["conformal"]["pattern_selected"],
+        serde_json::Value::String("contour".to_string())
+    );
+    assert!(
+        parsed_contour["plates"][0]["conformal"]["conformal_paths_added"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
     );
 
     let _ = fs::remove_dir_all(&tmp);

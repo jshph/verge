@@ -11,7 +11,8 @@ use verge::compiler::{
     CompileOptions, CompileStats, CompiledProgram, compile_program, insert_pause_at_z,
 };
 use verge::conformal::{
-    ConformalOptions, apply_conformal_top_skin, load_mesh_from_3mf_xml, load_mesh_from_stl_bytes,
+    ConformalOptions, ConformalPattern, apply_conformal_top_skin, load_mesh_from_3mf_xml,
+    load_mesh_from_stl_bytes,
 };
 use verge::env::{DefectReport, TaskSpec, ToolpathEnv};
 use verge::geometry::{
@@ -353,6 +354,8 @@ struct PartialConformalOptions {
     max_seg_len_mm: Option<f64>,
     skin_layers: Option<usize>,
     allow_xy_auto_align: Option<bool>,
+    pattern: Option<ConformalPattern>,
+    conformal_perimeters: Option<usize>,
 }
 
 fn parse_conformal_options(options_json: &str) -> PyResult<ConformalOptions> {
@@ -379,6 +382,12 @@ fn parse_conformal_options(options_json: &str) -> PyResult<ConformalOptions> {
     }
     if let Some(v) = partial.allow_xy_auto_align {
         opts.allow_xy_auto_align = v;
+    }
+    if let Some(v) = partial.pattern {
+        opts.pattern = v;
+    }
+    if let Some(v) = partial.conformal_perimeters {
+        opts.conformal_perimeters = v;
     }
     Ok(opts)
 }

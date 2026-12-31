@@ -536,10 +536,15 @@ fn test_cli_postprocess_spec_stdin_and_json() {
 #[test]
 fn test_spec_mods_conformal_top_parses() {
     let spec: PostProcessSpec = serde_json::from_str(
-        r#"{"mods": {"conformal_top": true, "conformal_max_slope_deg": 30.0}}"#,
+        r#"{"mods": {"conformal_top": true, "conformal_max_slope_deg": 30.0, "conformal_pattern": "streamline", "conformal_perimeters": 2}}"#,
     )
     .expect("conformal_top spec mods should parse cleanly");
     assert!(spec.mods.conformal_top);
     assert_eq!(spec.mods.conformal_max_slope_deg, Some(30.0));
+    assert_eq!(
+        spec.mods.conformal_pattern,
+        Some(verge::conformal::ConformalPattern::Streamline)
+    );
+    assert_eq!(spec.mods.conformal_perimeters, Some(2));
     assert!(spec.mods.any_enabled());
 }

@@ -12,11 +12,12 @@
 //!    and volumetric-flow / flow-slew-safe speed scheduling.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::f64::consts::PI;
 
 use crate::compiler::stadium_area_mm2;
-use crate::geometry::compute_wipe_points;
+use crate::geometry::{compute_wipe_points, point_in_polygon, polygon_signed_area};
 use crate::ir::{
     ExtrudePath, IRNode, ProcessRecipe, Program, Provenance, Role, SegmentValue, TravelMove, Vec2,
     Vec3, dist2, dist3,
@@ -697,8 +698,42 @@ pub fn load_mesh_from_stl_bytes(bytes: &[u8]) -> Result<TriangleMesh, String> {
 // Primitive 2, 3, 4: Conformal Top-Skin Configuration & Report
 // ============================================================================
 
+/// Top-skin fill pattern strategy for non-planar conformal surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConformalPattern {
+    /// Physics-driven automatic selection from surface radial score, local coherence, and global anisotropy.
+    #[default]
+    Auto,
+    /// Globally structure-tensor-aligned rectilinear scanlines (optimal for straight ramps & ribs).
+    Aligned,
+    /// 3D geodesic concentric iso-contour loops (optimal for domes, bowls, and radial peaks).
+    Contour,
+    /// Curved local ridge-following RK2 streamlines with adaptive line width (optimal for S-waves & wood grain).
+    Streamline,
+    /// Single-path connected Fermat spiral over nested geodesic rings (optimal for isotropic stipple/noise).
+    Fermat,
+}
+
+impl ConformalPattern {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConformalPattern::Auto => "auto",
+            ConformalPattern::Aligned => "aligned",
+            ConformalPattern::Contour => "contour",
+            ConformalPattern::Streamline => "streamline",
+            ConformalPattern::Fermat => "fermat",
+        }
+    }
+}
+
+fn default_conformal_perimeters() -> usize {
+    1
+}
+
 /// Configuration for the non-planar conformal top-skin engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConformalOptions {
     /// Maximum upward-facing surface slope (degrees from horizontal) eligible for conformal skinning.
     pub max_slope_deg: f64,
@@ -712,6 +747,12 @@ pub struct ConformalOptions {
     pub skin_layers: usize,
     /// Automatically translate the mesh in XY when dimensions match and only a constant bed offset exists.
     pub allow_xy_auto_align: bool,
+    /// Conformal top-skin fill pattern (`Auto`, `Aligned`, `Contour`, `Streamline`, `Fermat`).
+    #[serde(default)]
+    pub pattern: ConformalPattern,
+    /// Number of conformal boundary & hole perimeter loops on top skin layers (clamped `0..=3`).
+    #[serde(default = "default_conformal_perimeters")]
+    pub conformal_perimeters: usize,
 }
 
 impl Default for ConformalOptions {
@@ -723,12 +764,15 @@ impl Default for ConformalOptions {
             max_seg_len_mm: 0.65,
             skin_layers: 2,
             allow_xy_auto_align: true,
+            pattern: ConformalPattern::Auto,
+            conformal_perimeters: 1,
         }
     }
 }
 
 /// Summary metrics emitted by `apply_conformal_top_skin`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConformalReport {
     pub mesh_triangles: usize,
     pub aligned_offset_xy: [f64; 2],
@@ -739,6 +783,10 @@ pub struct ConformalReport {
     pub dominant_angle_deg: f64,
     pub anisotropy: f64,
     pub nozzle_clipped_cells: usize,
+    #[serde(default)]
+    pub pattern_selected: String,
+    #[serde(default)]
+    pub conformal_perimeters_added: usize,
 }
 
 // ============================================================================
@@ -1521,12 +1569,987 @@ fn solve_morph_stack(
     (n, z_start)
 }
 
-/// Build one or more verification-safe conformal `ExtrudePath`s from a 2D scanline segment,
-/// splitting at Z-band boundaries of width `band_h` so every point in band `b` prints before
-/// any point in band `b + 1` (preventing uphill-to-downhill nozzle-tip collisions on slopes).
+/// Select the optimal top-skin fill pattern from surface geometry when `requested == Auto`.
+fn select_conformal_pattern(
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    global_anisotropy: f64,
+    requested: ConformalPattern,
+) -> ConformalPattern {
+    if requested != ConformalPattern::Auto {
+        return requested;
+    }
+
+    let n_cells = grid.nx * grid.ny;
+    let two_step = 2.0 * grid.step;
+    let mut grad_x = vec![f64::NAN; n_cells];
+    let mut grad_y = vec![f64::NAN; n_cells];
+
+    let mut peak_z = f64::NEG_INFINITY;
+    let mut peak_xy = [0.0_f64; 2];
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut valid_cnt = 0usize;
+
+    for iy in 0..grid.ny {
+        for ix in 0..grid.nx {
+            let idx = iy * grid.nx + ix;
+            let zc = z_printable[idx];
+            if !zc.is_finite() {
+                continue;
+            }
+            let (cx, cy) = grid.cell_center(ix, iy);
+            sum_x += cx;
+            sum_y += cy;
+            valid_cnt += 1;
+            if zc > peak_z {
+                peak_z = zc;
+                peak_xy = [cx, cy];
+            }
+            if ix > 0 && ix + 1 < grid.nx && iy > 0 && iy + 1 < grid.ny {
+                let zl = z_printable[idx - 1];
+                let zr = z_printable[idx + 1];
+                let zd = z_printable[idx - grid.nx];
+                let zu = z_printable[idx + grid.nx];
+                if zl.is_finite() && zr.is_finite() && zd.is_finite() && zu.is_finite() {
+                    grad_x[idx] = (zr - zl) / two_step;
+                    grad_y[idx] = (zu - zd) / two_step;
+                }
+            }
+        }
+    }
+
+    if valid_cnt == 0 {
+        return ConformalPattern::Aligned;
+    }
+    let centroid_xy = [sum_x / valid_cnt as f64, sum_y / valid_cnt as f64];
+
+    // 1. Local coherence: mean 5x5 local structure-tensor anisotropy.
+    let mut coh_sum = 0.0_f64;
+    let mut coh_cnt = 0usize;
+    for iy in 2..grid.ny.saturating_sub(2) {
+        for ix in 2..grid.nx.saturating_sub(2) {
+            let idx = iy * grid.nx + ix;
+            if !grad_x[idx].is_finite() {
+                continue;
+            }
+            let mut jxx = 0.0_f64;
+            let mut jxy = 0.0_f64;
+            let mut jyy = 0.0_f64;
+            let mut w_cnt = 0usize;
+            for dy in -2isize..=2 {
+                for dx in -2isize..=2 {
+                    let n_idx = (iy as isize + dy) as usize * grid.nx + (ix as isize + dx) as usize;
+                    let gx = grad_x[n_idx];
+                    let gy = grad_y[n_idx];
+                    if gx.is_finite() && gy.is_finite() {
+                        jxx += gx * gx;
+                        jxy += gx * gy;
+                        jyy += gy * gy;
+                        w_cnt += 1;
+                    }
+                }
+            }
+            let trace = jxx + jyy;
+            if w_cnt >= 5 && trace > 1e-6 {
+                let diff = jxx - jyy;
+                let disc = (diff * diff + 4.0 * jxy * jxy).sqrt();
+                let l1 = 0.5 * (trace + disc);
+                let l2 = (0.5 * (trace - disc)).max(0.0);
+                coh_sum += ((l1 - l2) / (l1 + l2)).clamp(0.0, 1.0);
+                coh_cnt += 1;
+            }
+        }
+    }
+    let local_coherence = if coh_cnt > 0 {
+        coh_sum / coh_cnt as f64
+    } else {
+        global_anisotropy
+    };
+
+    // 2. Radial score: max mean |dot(unit_grad, unit_radial)| about peak or centroid.
+    let radial_about = |center: [f64; 2]| -> f64 {
+        let mut r_sum = 0.0_f64;
+        let mut r_cnt = 0usize;
+        let min_r = 1.5 * grid.step;
+        for iy in 1..grid.ny.saturating_sub(1) {
+            for ix in 1..grid.nx.saturating_sub(1) {
+                let idx = iy * grid.nx + ix;
+                let gx = grad_x[idx];
+                let gy = grad_y[idx];
+                if !gx.is_finite() || !gy.is_finite() {
+                    continue;
+                }
+                let g_mag = gx.hypot(gy);
+                if g_mag < 0.025 {
+                    continue;
+                }
+                let (cx, cy) = grid.cell_center(ix, iy);
+                let rx = cx - center[0];
+                let ry = cy - center[1];
+                let r_mag = rx.hypot(ry);
+                if r_mag < min_r {
+                    continue;
+                }
+                let dot = (gx * rx + gy * ry) / (g_mag * r_mag);
+                r_sum += dot;
+                r_cnt += 1;
+            }
+        }
+        if r_cnt > 0 { (r_sum / r_cnt as f64).abs() } else { 0.0 }
+    };
+    let radial_score = radial_about(peak_xy).max(radial_about(centroid_xy));
+
+    if radial_score >= 0.62 && global_anisotropy < 0.55 {
+        ConformalPattern::Contour
+    } else if local_coherence >= 0.40 && (local_coherence - global_anisotropy) >= 0.14 {
+        ConformalPattern::Streamline
+    } else if global_anisotropy < 0.28 {
+        ConformalPattern::Fermat
+    } else {
+        ConformalPattern::Aligned
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DistState {
+    dist: f64,
+    idx: usize,
+}
+
+impl PartialEq for DistState {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist == other.dist && self.idx == other.idx
+    }
+}
+
+impl Eq for DistState {}
+
+impl Ord for DistState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .dist
+            .total_cmp(&self.dist)
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+impl PartialOrd for DistState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Multi-source Dijkstra distance transform inward from `!mask` cells.
+/// When `z_field` is `None`, computes 2D Euclidean distance; when `Some(z)`,
+/// computes 3D geodesic surface arc-length distance `sqrt(dx^2 + dy^2 + dz^2)`.
+fn compute_distance_field(
+    grid: &HeightfieldGrid,
+    mask: &[bool],
+    z_field: Option<&[f64]>,
+) -> Vec<f64> {
+    let n = grid.nx * grid.ny;
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = BinaryHeap::new();
+    let nbrs8: [(isize, isize, f64); 8] = [
+        (-1, 0, grid.step),
+        (1, 0, grid.step),
+        (0, -1, grid.step),
+        (0, 1, grid.step),
+        (-1, -1, grid.step * std::f64::consts::SQRT_2),
+        (1, -1, grid.step * std::f64::consts::SQRT_2),
+        (-1, 1, grid.step * std::f64::consts::SQRT_2),
+        (1, 1, grid.step * std::f64::consts::SQRT_2),
+    ];
+
+    for iy in 0..grid.ny {
+        for ix in 0..grid.nx {
+            let idx = iy * grid.nx + ix;
+            if !mask[idx] {
+                dist[idx] = 0.0;
+                // Push invalid cells adjacent (8-connected) to at least one valid cell
+                let adj_valid = nbrs8.iter().any(|&(dx, dy, _)| {
+                    let nx_i = ix as isize + dx;
+                    let ny_i = iy as isize + dy;
+                    nx_i >= 0
+                        && nx_i < grid.nx as isize
+                        && ny_i >= 0
+                        && ny_i < grid.ny as isize
+                        && mask[ny_i as usize * grid.nx + nx_i as usize]
+                });
+                if adj_valid {
+                    heap.push(DistState { dist: 0.0, idx });
+                }
+            } else if ix == 0 || iy == 0 || ix + 1 == grid.nx || iy + 1 == grid.ny {
+                dist[idx] = 0.5 * grid.step;
+                heap.push(DistState {
+                    dist: 0.5 * grid.step,
+                    idx,
+                });
+            }
+        }
+    }
+
+    while let Some(DistState { dist: d, idx }) = heap.pop() {
+        if d > dist[idx] + 1e-12 {
+            continue;
+        }
+        let ix = idx % grid.nx;
+        let iy = idx / grid.nx;
+        let z_cur = z_field.and_then(|zf| {
+            let v = zf[idx];
+            if v.is_finite() { Some(v) } else { None }
+        });
+        for &(dx, dy, xy_len) in &nbrs8 {
+            let nx_i = ix as isize + dx;
+            let ny_i = iy as isize + dy;
+            if nx_i < 0
+                || nx_i >= grid.nx as isize
+                || ny_i < 0
+                || ny_i >= grid.ny as isize
+            {
+                continue;
+            }
+            let n_idx = ny_i as usize * grid.nx + nx_i as usize;
+            if !mask[n_idx] {
+                continue;
+            }
+            let w = if let (Some(zc), Some(zf)) = (z_cur, z_field) {
+                let zn = zf[n_idx];
+                if zn.is_finite() {
+                    xy_len.hypot(zn - zc)
+                } else {
+                    xy_len
+                }
+            } else {
+                xy_len
+            };
+            let nd = d + w;
+            if nd < dist[n_idx] - 1e-12 {
+                dist[n_idx] = nd;
+                heap.push(DistState { dist: nd, idx: n_idx });
+            }
+        }
+    }
+
+    for v in &mut dist {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    dist
+}
+
+/// Extract closed iso-contour polylines at `field == iso` via Marching Squares.
+fn extract_marching_squares_loops(
+    grid: &HeightfieldGrid,
+    field: &[f64],
+    iso: f64,
+    min_perimeter: f64,
+) -> Vec<Vec<Vec2>> {
+    let mut segs: Vec<[Vec2; 2]> = Vec::new();
+    let interp = |a: Vec2, b: Vec2, va: f64, vb: f64| -> Vec2 {
+        let denom = vb - va;
+        let t = if denom.abs() > 1e-12 {
+            ((iso - va) / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+    };
+
+    for iy in 0..grid.ny.saturating_sub(1) {
+        for ix in 0..grid.nx.saturating_sub(1) {
+            let v00 = field[iy * grid.nx + ix];
+            let v10 = field[iy * grid.nx + (ix + 1)];
+            let v11 = field[(iy + 1) * grid.nx + (ix + 1)];
+            let v01 = field[(iy + 1) * grid.nx + ix];
+
+            let b0 = if v00 >= iso { 1u8 } else { 0u8 };
+            let b1 = if v10 >= iso { 2u8 } else { 0u8 };
+            let b2 = if v11 >= iso { 4u8 } else { 0u8 };
+            let b3 = if v01 >= iso { 8u8 } else { 0u8 };
+            let case = b0 | b1 | b2 | b3;
+            if case == 0 || case == 15 {
+                continue;
+            }
+
+            let c00 = grid.cell_center(ix, iy);
+            let c10 = grid.cell_center(ix + 1, iy);
+            let c11 = grid.cell_center(ix + 1, iy + 1);
+            let c01 = grid.cell_center(ix, iy + 1);
+            let p00 = [c00.0, c00.1];
+            let p10 = [c10.0, c10.1];
+            let p11 = [c11.0, c11.1];
+            let p01 = [c01.0, c01.1];
+
+            // Edge crossings: e0=bottom(00-10), e1=right(10-11), e2=top(01-11), e3=left(00-01)
+            let e0 = || interp(p00, p10, v00, v10);
+            let e1 = || interp(p10, p11, v10, v11);
+            let e2 = || interp(p01, p11, v01, v11);
+            let e3 = || interp(p00, p01, v00, v01);
+
+            // Directed segments with interior (>= iso) on the right (CW outer, CCW holes).
+            match case {
+                1 => segs.push([e3(), e0()]),
+                2 => segs.push([e0(), e1()]),
+                3 => segs.push([e3(), e1()]),
+                4 => segs.push([e1(), e2()]),
+                5 => {
+                    let avg = 0.25 * (v00 + v10 + v11 + v01);
+                    if avg >= iso {
+                        segs.push([e3(), e2()]);
+                        segs.push([e1(), e0()]);
+                    } else {
+                        segs.push([e3(), e0()]);
+                        segs.push([e1(), e2()]);
+                    }
+                }
+                6 => segs.push([e0(), e2()]),
+                7 => segs.push([e3(), e2()]),
+                8 => segs.push([e2(), e3()]),
+                9 => segs.push([e2(), e0()]),
+                10 => {
+                    let avg = 0.25 * (v00 + v10 + v11 + v01);
+                    if avg >= iso {
+                        segs.push([e0(), e3()]);
+                        segs.push([e2(), e1()]);
+                    } else {
+                        segs.push([e0(), e1()]);
+                        segs.push([e2(), e3()]);
+                    }
+                }
+                11 => segs.push([e2(), e1()]),
+                12 => segs.push([e1(), e3()]),
+                13 => segs.push([e1(), e0()]),
+                14 => segs.push([e0(), e3()]),
+                _ => {}
+            }
+        }
+    }
+
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    // Chain directed segments into closed loops by quantized endpoint key.
+    let qkey = |p: Vec2| -> (i64, i64) { ((p[0] * 10_000.0).round() as i64, (p[1] * 10_000.0).round() as i64) };
+    let mut start_map: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(segs.len());
+    for (i, s) in segs.iter().enumerate() {
+        let k0 = qkey(s[0]);
+        let k1 = qkey(s[1]);
+        if k0 != k1 {
+            start_map.entry(k0).or_default().push(i);
+        }
+    }
+
+    let mut used = vec![false; segs.len()];
+    let mut loops = Vec::new();
+
+    for i in 0..segs.len() {
+        let start_k = qkey(segs[i][0]);
+        let mut cur_k = qkey(segs[i][1]);
+        if used[i] || start_k == cur_k {
+            continue;
+        }
+        used[i] = true;
+        let mut ring = vec![segs[i][0], segs[i][1]];
+
+        while cur_k != start_k {
+            let next_idx = start_map
+                .get(&cur_k)
+                .and_then(|list| list.iter().copied().find(|&idx| !used[idx]));
+            let Some(ni) = next_idx else {
+                break;
+            };
+            used[ni] = true;
+            let nxt_pt = segs[ni][1];
+            if dist2(*ring.last().unwrap(), nxt_pt) > 1e-5 {
+                ring.push(nxt_pt);
+            }
+            cur_k = qkey(nxt_pt);
+        }
+
+        // Keep only closed loops with meaningful perimeter
+        if cur_k == start_k && ring.len() >= 4 {
+            if dist2(ring[0], *ring.last().unwrap()) < 1e-3 {
+                ring.pop();
+            }
+            if ring.len() >= 3 {
+                let perim: f64 = (0..ring.len())
+                    .map(|k| dist2(ring[k], ring[(k + 1) % ring.len()]))
+                    .sum();
+                if perim >= min_perimeter {
+                    loops.push(ring);
+                }
+            }
+        }
+    }
+
+    loops
+}
+
+/// 1-pass Laplacian smoothing (clamped to valid surface mask) + segment resampling.
+fn smooth_and_resample_loop(
+    ring: &[Vec2],
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    max_seg_len: f64,
+) -> Vec<Vec2> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut smoothed = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = ring[(i + n - 1) % n];
+        let curr = ring[i];
+        let next = ring[(i + 1) % n];
+        let cand = [
+            0.25 * prev[0] + 0.5 * curr[0] + 0.25 * next[0],
+            0.25 * prev[1] + 0.5 * curr[1] + 0.25 * next[1],
+        ];
+        if sample_surface_and_grad(grid, z_printable, cand[0], cand[1]).is_some() {
+            smoothed.push(cand);
+        } else {
+            smoothed.push(curr);
+        }
+    }
+
+    // Resample to merge ultra-short segments (< 0.14 mm) and subdivide long ones (> max_seg_len).
+    let target_step = max_seg_len.clamp(0.20, 0.80);
+    let mut out: Vec<Vec2> = Vec::with_capacity(n);
+    out.push(smoothed[0]);
+    for i in 0..n {
+        let a = smoothed[i];
+        let b = smoothed[(i + 1) % n];
+        let d = dist2(a, b);
+        if d > target_step {
+            let sub = (d / target_step).ceil() as usize;
+            for k in 1..=sub {
+                let t = k as f64 / sub as f64;
+                let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                if dist2(*out.last().unwrap(), p) >= 0.12 {
+                    out.push(p);
+                }
+            }
+        } else if i + 1 < n && dist2(*out.last().unwrap(), b) >= 0.14 {
+            out.push(b);
+        }
+    }
+    if out.len() >= 2 && dist2(out[0], *out.last().unwrap()) < 0.10 {
+        out.pop();
+    }
+    out
+}
+
+/// Generate concentric 3D geodesic iso-contour loops at `D_geo = (k + 0.5) * w0`.
+fn generate_contour_loops(
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    d_geo: &[f64],
+    w0: f64,
+    max_seg_len: f64,
+) -> Vec<Vec<Vec2>> {
+    let d_max = d_geo.iter().copied().fold(0.0_f64, f64::max);
+    let boundary_off = 0.5 * grid.step;
+    let mut all_loops = Vec::new();
+    let mut k = 0usize;
+    loop {
+        let iso = boundary_off + (k as f64 + 0.5) * w0;
+        if iso >= d_max - 0.20 * w0 {
+            break;
+        }
+        let raw_loops = extract_marching_squares_loops(grid, d_geo, iso, 2.5 * w0);
+        for ring in raw_loops {
+            let clean = smooth_and_resample_loop(&ring, grid, z_printable, max_seg_len);
+            if clean.len() >= 3 {
+                all_loops.push(clean);
+            }
+        }
+        k += 1;
+        if k > 256 {
+            break;
+        }
+    }
+    all_loops
+}
+
+/// Generate curved local ridge-following RK2 streamlines with adaptive line width.
+fn generate_streamline_paths(
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    interior_mask: &[bool],
+    w0: f64,
+    dom_rad: f64,
+    nozzle_d: f64,
+) -> Vec<(Vec<Vec2>, Vec<f64>)> {
+    let n_cells = grid.nx * grid.ny;
+    let two_step = 2.0 * grid.step;
+    let mut raw_gx = vec![0.0_f64; n_cells];
+    let mut raw_gy = vec![0.0_f64; n_cells];
+    let mut has_grad = vec![false; n_cells];
+
+    for iy in 1..grid.ny.saturating_sub(1) {
+        for ix in 1..grid.nx.saturating_sub(1) {
+            let idx = iy * grid.nx + ix;
+            if !z_printable[idx].is_finite() {
+                continue;
+            }
+            let zl = z_printable[idx - 1];
+            let zr = z_printable[idx + 1];
+            let zd = z_printable[idx - grid.nx];
+            let zu = z_printable[idx + grid.nx];
+            if zl.is_finite() && zr.is_finite() && zd.is_finite() && zu.is_finite() {
+                raw_gx[idx] = (zr - zl) / two_step;
+                raw_gy[idx] = (zu - zd) / two_step;
+                has_grad[idx] = true;
+            }
+        }
+    }
+
+    // 1-pass 3x3 smoothed gradient field to suppress triangle faceting noise.
+    let mut sm_gx = raw_gx.clone();
+    let mut sm_gy = raw_gy.clone();
+    for iy in 1..grid.ny.saturating_sub(1) {
+        for ix in 1..grid.nx.saturating_sub(1) {
+            let idx = iy * grid.nx + ix;
+            if !has_grad[idx] {
+                continue;
+            }
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let n_idx = (iy as isize + dy) as usize * grid.nx + (ix as isize + dx) as usize;
+                    if has_grad[n_idx] {
+                        let wt = if dx == 0 && dy == 0 { 4.0 } else if dx == 0 || dy == 0 { 2.0 } else { 1.0 };
+                        sx += wt * raw_gx[n_idx];
+                        sy += wt * raw_gy[n_idx];
+                        w_sum += wt;
+                    }
+                }
+            }
+            if w_sum > 0.0 {
+                sm_gx[idx] = sx / w_sum;
+                sm_gy[idx] = sy / w_sum;
+            }
+        }
+    }
+
+    let fallback_t = [dom_rad.cos(), dom_rad.sin()];
+    let sample_tangent = |x: f64, y: f64, prev_dir: Option<Vec2>| -> Vec2 {
+        let Some((ix, iy)) = grid.xy_to_cell(x, y) else {
+            return prev_dir.unwrap_or(fallback_t);
+        };
+        let idx = iy * grid.nx + ix;
+        let gx = sm_gx[idx];
+        let gy = sm_gy[idx];
+        let mag = gx.hypot(gy);
+        let mut t = if mag > 1e-4 {
+            [-gy / mag, gx / mag]
+        } else {
+            prev_dir.unwrap_or(fallback_t)
+        };
+        if let Some(pd) = prev_dir {
+            if t[0] * pd[0] + t[1] * pd[1] < 0.0 {
+                t = [-t[0], -t[1]];
+            }
+        }
+        t
+    };
+
+    let in_interior = |x: f64, y: f64| -> bool {
+        grid.xy_to_cell(x, y)
+            .is_some_and(|(ix, iy)| interior_mask[iy * grid.nx + ix])
+    };
+
+    // Spatial hash grid for O(1) nearest-streamline occupancy & adaptive width queries.
+    let hash_cell = w0.max(0.25);
+    let mut occ_hash: HashMap<(i32, i32), Vec<(u32, Vec2)>> = HashMap::new();
+    let hkey = |p: Vec2| -> (i32, i32) {
+        ((p[0] / hash_cell).floor() as i32, (p[1] / hash_cell).floor() as i32)
+    };
+    let nearest_other_dist = |occ: &HashMap<(i32, i32), Vec<(u32, Vec2)>>,
+                              p: Vec2,
+                              exclude_sid: Option<u32>|
+     -> f64 {
+        let (hx, hy) = hkey(p);
+        let mut best_sq = f64::INFINITY;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                if let Some(bucket) = occ.get(&(hx + dx, hy + dy)) {
+                    for &(sid, q) in bucket {
+                        if exclude_sid == Some(sid) {
+                            continue;
+                        }
+                        let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+                        if d2 < best_sq {
+                            best_sq = d2;
+                        }
+                    }
+                }
+            }
+        }
+        best_sq.sqrt()
+    };
+
+    // Collect candidate seeds on a spacing ~ 0.90 * w0 inside `interior_mask`.
+    let seed_stride = ((0.90 * w0) / grid.step).round().max(1.0) as usize;
+    let mut seeds = Vec::new();
+    let mut iy = 0;
+    while iy < grid.ny {
+        let mut ix = 0;
+        while ix < grid.nx {
+            let idx = iy * grid.nx + ix;
+            if interior_mask[idx] {
+                let (cx, cy) = grid.cell_center(ix, iy);
+                seeds.push([cx, cy]);
+            }
+            ix += seed_stride;
+        }
+        iy += seed_stride;
+    }
+
+    let ds = 0.5 * w0;
+    let min_sep = 0.68 * w0;
+    let seed_sep = 0.72 * w0;
+    let mut streamlines: Vec<(u32, Vec<Vec2>)> = Vec::new();
+    let mut next_sid: u32 = 1;
+
+    for seed in seeds {
+        if nearest_other_dist(&occ_hash, seed, None) < seed_sep {
+            continue;
+        }
+        let sid = next_sid;
+        let t_init = sample_tangent(seed[0], seed[1], None);
+
+        let trace_dir = |start_dir: Vec2, other_branch: &[Vec2]| -> Vec<Vec2> {
+            let mut pts = Vec::new();
+            let mut cur = seed;
+            let mut dir = start_dir;
+            for _ in 0..320 {
+                let t0 = sample_tangent(cur[0], cur[1], Some(dir));
+                let mid = [cur[0] + 0.5 * ds * t0[0], cur[1] + 0.5 * ds * t0[1]];
+                let t_mid = sample_tangent(mid[0], mid[1], Some(t0));
+                if t_mid[0] * dir[0] + t_mid[1] * dir[1] < 0.2 {
+                    break;
+                }
+                let nxt = [cur[0] + ds * t_mid[0], cur[1] + ds * t_mid[1]];
+                if !in_interior(nxt[0], nxt[1]) {
+                    break;
+                }
+                if nearest_other_dist(&occ_hash, nxt, Some(sid)) < min_sep {
+                    break;
+                }
+                // Prevent closed-loop bidirectional double-printing (CW + CCW)
+                if other_branch.len() > 4
+                    && other_branch[4..].iter().any(|&q| dist2(q, nxt) < min_sep)
+                {
+                    break;
+                }
+                // Prevent tight self-looping
+                if pts.len() > 3 && pts[..pts.len() - 3].iter().any(|&q| dist2(q, nxt) < min_sep) {
+                    break;
+                }
+                pts.push(nxt);
+                cur = nxt;
+                dir = t_mid;
+            }
+            pts
+        };
+
+        let mut back = trace_dir([-t_init[0], -t_init[1]], &[]);
+        let fwd = trace_dir(t_init, &back);
+        back.reverse();
+        back.push(seed);
+        back.extend(fwd);
+
+        let arc_len: f64 = back.windows(2).map(|w| dist2(w[0], w[1])).sum();
+        if back.len() >= 3 && arc_len >= 2.0 * w0 {
+            for &p in &back {
+                occ_hash.entry(hkey(p)).or_default().push((sid, p));
+            }
+            streamlines.push((sid, back));
+            next_sid += 1;
+        }
+    }
+
+    // Compute smooth adaptive line width per vertex based on nearest-other-streamline distance.
+    let w_min = 0.85 * nozzle_d;
+    let w_max = 1.55 * nozzle_d;
+    let mut out = Vec::with_capacity(streamlines.len());
+    for (sid, pts) in streamlines {
+        let mut widths: Vec<f64> = pts
+            .iter()
+            .map(|&p| {
+                let d_nbr = nearest_other_dist(&occ_hash, p, Some(sid));
+                if d_nbr.is_finite() && d_nbr < 2.2 * w0 {
+                    d_nbr.clamp(w_min, w_max)
+                } else {
+                    w0.clamp(w_min, w_max)
+                }
+            })
+            .collect();
+        // Rate-limit width gradient along the streamline so adaptive width never causes
+        // abrupt volumetric flow-slew spikes on short curved segments.
+        let max_dw_per_mm = 0.08;
+        for i in 1..widths.len() {
+            let max_dw = max_dw_per_mm * dist2(pts[i - 1], pts[i]);
+            widths[i] = widths[i].clamp(widths[i - 1] - max_dw, widths[i - 1] + max_dw);
+        }
+        for i in (0..widths.len().saturating_sub(1)).rev() {
+            let max_dw = max_dw_per_mm * dist2(pts[i], pts[i + 1]);
+            widths[i] = widths[i].clamp(widths[i + 1] - max_dw, widths[i + 1] + max_dw);
+        }
+        if widths.len() >= 3 {
+            let orig = widths.clone();
+            for i in 1..(widths.len() - 1) {
+                widths[i] = 0.25 * orig[i - 1] + 0.5 * orig[i] + 0.25 * orig[i + 1];
+            }
+        }
+        out.push((pts, widths));
+    }
+    out
+}
+
+/// Rotate a closed CCW ring so it starts near `target_pt` and return an open arc with a gap of
+/// `gap_len` centered at the seam.
+fn open_ring_with_gap(ring: &[Vec2], target_pt: Vec2, gap_len: f64) -> Option<Vec<Vec2>> {
+    let n = ring.len();
+    if n < 4 {
+        return None;
+    }
+    // Ensure CCW winding
+    let mut pts = ring.to_vec();
+    if polygon_signed_area(&pts) < 0.0 {
+        pts.reverse();
+    }
+    let seam_idx = (0..n)
+        .min_by(|&a, &b| dist2(pts[a], target_pt).total_cmp(&dist2(pts[b], target_pt)))
+        .unwrap_or(0);
+    pts.rotate_left(seam_idx);
+
+    let perim: f64 = (0..n).map(|i| dist2(pts[i], pts[(i + 1) % n])).sum();
+    if perim <= gap_len + 1.5 {
+        return None;
+    }
+
+    let half_gap = 0.5 * gap_len;
+    let mut cum = vec![0.0_f64; n + 1];
+    for i in 0..n {
+        cum[i + 1] = cum[i] + dist2(pts[i], pts[(i + 1) % n]);
+    }
+    let sample_at = |s: f64| -> Vec2 {
+        let s_clamped = s.clamp(0.0, perim);
+        for i in 0..n {
+            if s_clamped <= cum[i + 1] + 1e-9 {
+                let seg_l = (cum[i + 1] - cum[i]).max(1e-9);
+                let t = ((s_clamped - cum[i]) / seg_l).clamp(0.0, 1.0);
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+            }
+        }
+        pts[0]
+    };
+
+    let s_start = half_gap;
+    let s_end = perim - half_gap;
+    let mut arc = Vec::with_capacity(n + 2);
+    arc.push(sample_at(s_start));
+    for i in 1..n {
+        if cum[i] > s_start + 1e-4 && cum[i] < s_end - 1e-4 {
+            arc.push(pts[i]);
+        }
+    }
+    arc.push(sample_at(s_end));
+    if arc.len() >= 2 { Some(arc) } else { None }
+}
+
+/// Generate continuous inward-then-outward Fermat spiral polylines from nested geodesic rings.
+fn generate_fermat_spiral_paths(
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    interior_mask: &[bool],
+    d_geo: &[f64],
+    w0: f64,
+    max_seg_len: f64,
+) -> Vec<Vec<Vec2>> {
+    let d_max = d_geo.iter().copied().fold(0.0_f64, f64::max);
+    let boundary_off = 0.5 * grid.step;
+    let mut levels: Vec<Vec<Vec<Vec2>>> = Vec::new();
+    let mut k = 0usize;
+    loop {
+        let iso = boundary_off + (k as f64 + 0.5) * w0;
+        if iso >= d_max - 0.20 * w0 {
+            break;
+        }
+        let raw_loops = extract_marching_squares_loops(grid, d_geo, iso, 2.5 * w0);
+        let cleaned: Vec<Vec<Vec2>> = raw_loops
+            .into_iter()
+            .map(|r| smooth_and_resample_loop(&r, grid, z_printable, max_seg_len))
+            .filter(|r| r.len() >= 4)
+            .collect();
+        if cleaned.is_empty() {
+            break;
+        }
+        levels.push(cleaned);
+        k += 1;
+        if k > 256 {
+            break;
+        }
+    }
+    if levels.is_empty() {
+        return Vec::new();
+    }
+
+    let jump_is_valid = |a: Vec2, b: Vec2| -> bool {
+        let len = dist2(a, b);
+        if len > 3.5 * w0 {
+            return false;
+        }
+        let steps = ((len / (0.5 * grid.step)).ceil() as usize).max(1);
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            let inside = grid
+                .xy_to_cell(x, y)
+                .is_some_and(|(ix, iy)| interior_mask[iy * grid.nx + ix]);
+            if !inside {
+                return false;
+            }
+        }
+        true
+    };
+
+    let min_ring_dist = |a: &[Vec2], b: &[Vec2]| -> f64 {
+        let mut best = f64::INFINITY;
+        for &pa in a {
+            for &pb in b {
+                let d = dist2(pa, pb);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+        best
+    };
+
+    // Build parent -> children links across consecutive geodesic levels.
+    // Only chain outer contours (negative signed area / CW in our Marching Squares convention)
+    // with matching winding and bounded inter-ring distance so bolt-hole contours are never
+    // chained onto outer contours.
+    let mut used: Vec<Vec<bool>> = levels.iter().map(|lv| vec![false; lv.len()]).collect();
+    let mut spirals: Vec<Vec<Vec2>> = Vec::new();
+
+    for l0 in 0..levels.len() {
+        for r0 in 0..levels[l0].len() {
+            if used[l0][r0] {
+                continue;
+            }
+            used[l0][r0] = true;
+            let mut chain: Vec<&[Vec2]> = vec![&levels[l0][r0]];
+            let mut cur_l = l0;
+            let mut cur_ring = &levels[l0][r0];
+            let is_outer_contour = polygon_signed_area(cur_ring) < 0.0;
+
+            if is_outer_contour {
+                while cur_l + 1 < levels.len() {
+                    let next_r = (0..levels[cur_l + 1].len()).find(|&idx| {
+                        if used[cur_l + 1][idx] {
+                            return false;
+                        }
+                        let cand = &levels[cur_l + 1][idx];
+                        polygon_signed_area(cand) < 0.0
+                            && point_in_polygon(cand[0], cur_ring)
+                            && min_ring_dist(cur_ring, cand) <= 2.5 * w0
+                    });
+                    let Some(nr) = next_r else {
+                        break;
+                    };
+                    used[cur_l + 1][nr] = true;
+                    cur_l += 1;
+                    cur_ring = &levels[cur_l][nr];
+                    chain.push(cur_ring);
+                }
+            }
+
+            if chain.len() == 1 {
+                let mut closed = chain[0].to_vec();
+                closed.push(closed[0]);
+                spirals.push(closed);
+                continue;
+            }
+
+            // Pick a consistent seam ray from the innermost ring's centroid toward +X
+            let inner = chain.last().unwrap();
+            let cx = inner.iter().map(|p| p[0]).sum::<f64>() / inner.len() as f64;
+            let cy = inner.iter().map(|p| p[1]).sum::<f64>() / inner.len() as f64;
+            let seam_target = [cx + 100.0, cy];
+
+            let mut even_arcs: Vec<Vec<Vec2>> = Vec::new();
+            let mut odd_arcs: Vec<Vec<Vec2>> = Vec::new();
+            for (ci, ring) in chain.iter().enumerate() {
+                let gap = if ci % 2 == 0 { 1.0 * w0 } else { 2.2 * w0 };
+                if let Some(arc) = open_ring_with_gap(ring, seam_target, gap) {
+                    if ci % 2 == 0 {
+                        even_arcs.push(arc);
+                    } else {
+                        odd_arcs.push(arc);
+                    }
+                } else {
+                    // Tiny innermost ring: emit as closed loop
+                    let mut closed = ring.to_vec();
+                    closed.push(closed[0]);
+                    spirals.push(closed);
+                }
+            }
+
+            // Stitch inward along even arcs (CCW) then outward along odd arcs (CW),
+            // verifying every jump segment stays inside `interior_mask` and <= 3.5 * w0.
+            let mut ordered_arcs: Vec<Vec<Vec2>> = Vec::with_capacity(even_arcs.len() + odd_arcs.len());
+            ordered_arcs.extend(even_arcs);
+            for mut arc in odd_arcs.into_iter().rev() {
+                arc.reverse();
+                ordered_arcs.push(arc);
+            }
+
+            let mut poly: Vec<Vec2> = Vec::new();
+            for arc in ordered_arcs {
+                if arc.is_empty() {
+                    continue;
+                }
+                if let Some(&prev_end) = poly.last() {
+                    if !jump_is_valid(prev_end, arc[0]) {
+                        if poly.len() >= 2 {
+                            spirals.push(std::mem::take(&mut poly));
+                        } else {
+                            poly.clear();
+                        }
+                    }
+                }
+                poly.extend(arc);
+            }
+            if poly.len() >= 2 {
+                spirals.push(poly);
+            }
+        }
+    }
+
+    spirals
+}
+
+/// Build one or more verification-safe conformal `ExtrudePath`s from an arbitrary 2D polyline
+/// (open or closed), preserving closed loops when Z variation fits in one Z-band and splitting
+/// at Z-band boundaries of width `band_h` otherwise.
 #[allow(clippy::too_many_arguments)]
-fn build_conformal_paths_banded<F>(
-    seg_xy: [Vec2; 2],
+fn build_conformal_polyline_banded<F>(
+    poly_xy: &[Vec2],
+    closed: bool,
+    width_overrides: Option<&[f64]>,
     grid: &HeightfieldGrid,
     z_printable: &[f64],
     z_and_lh_at: F,
@@ -1545,118 +2568,201 @@ fn build_conformal_paths_banded<F>(
 where
     F: Fn(f64, f64, f64) -> (f64, f64),
 {
-    let seg_len_xy = dist2(seg_xy[0], seg_xy[1]);
-    if seg_len_xy < 0.2 {
+    if poly_xy.len() < 2 {
         return Vec::new();
     }
-    let n_sub = ((seg_len_xy / options.max_seg_len_mm.max(0.15)).ceil() as usize).max(1);
-    let mut raw_pts = Vec::with_capacity(n_sub + 1);
-    let mut raw_grads = Vec::with_capacity(n_sub + 1);
-    let mut raw_lhs = Vec::with_capacity(n_sub + 1);
 
-    for i in 0..=n_sub {
-        let t = i as f64 / n_sub as f64;
-        let x = seg_xy[0][0] + t * (seg_xy[1][0] - seg_xy[0][0]);
-        let y = seg_xy[0][1] + t * (seg_xy[1][1] - seg_xy[0][1]);
-        let Some((z_top, gx, gy)) = sample_surface_and_grad(grid, z_printable, x, y) else {
-            return Vec::new();
-        };
-        let (z_cur, lh_cur) = z_and_lh_at(x, y, z_top);
-        if !z_cur.is_finite() || z_cur <= 0.05 {
-            return Vec::new();
+    // Subdivide edges to `<= max_seg_len_mm` and project onto `z_printable`.
+    let max_seg = options.max_seg_len_mm.max(0.15);
+    let mut raw_pts: Vec<Vec3> = Vec::new();
+    let mut raw_grads: Vec<(f64, f64)> = Vec::new();
+    let mut raw_lhs: Vec<f64> = Vec::new();
+    let mut raw_w_ovr: Option<Vec<f64>> = width_overrides.map(|_| Vec::new());
+
+    let n_edges = if closed { poly_xy.len() } else { poly_xy.len() - 1 };
+    for e in 0..n_edges {
+        let a = poly_xy[e];
+        let b = poly_xy[(e + 1) % poly_xy.len()];
+        let seg_l = dist2(a, b);
+        if seg_l < 1e-6 {
+            continue;
         }
-        raw_pts.push([x, y, z_cur]);
-        raw_grads.push((gx, gy));
-        raw_lhs.push(lh_cur.clamp(h_min, h_max));
+        let n_sub = ((seg_l / max_seg).ceil() as usize).max(1);
+        let wa = width_overrides.map(|w| w[e.min(w.len() - 1)]);
+        let wb = width_overrides.map(|w| w[((e + 1) % poly_xy.len()).min(w.len() - 1)]);
+        let start_k = if raw_pts.is_empty() { 0 } else { 1 };
+        for k in start_k..=n_sub {
+            let t = k as f64 / n_sub as f64;
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            let Some((z_top, gx, gy)) = sample_surface_and_grad(grid, z_printable, x, y) else {
+                return Vec::new();
+            };
+            let (z_cur, lh_cur) = z_and_lh_at(x, y, z_top);
+            if !z_cur.is_finite() || z_cur <= 0.05 {
+                return Vec::new();
+            }
+            raw_pts.push([x, y, z_cur]);
+            raw_grads.push((gx, gy));
+            raw_lhs.push(lh_cur.clamp(h_min, h_max));
+            if let (Some(wv), Some(w0_e), Some(w1_e)) = (raw_w_ovr.as_mut(), wa, wb) {
+                wv.push(w0_e + t * (w1_e - w0_e));
+            }
+        }
     }
 
-    // Split raw polyline into Z-band runs with exact interpolated boundary crossings.
+    if raw_pts.len() < 2 {
+        return Vec::new();
+    }
+
+    let z_lo = raw_pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+    let z_hi = raw_pts.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
     let band_of = |z: f64| -> i64 { ((z - z_band_origin) / band_h).floor() as i64 };
-    let mut runs: Vec<(i64, Vec<Vec3>, Vec<(f64, f64)>, Vec<f64>)> = Vec::new();
-    let mut cur_band = band_of(raw_pts[0][2]);
-    let mut cur_pts = vec![raw_pts[0]];
-    let mut cur_grads = vec![raw_grads[0]];
-    let mut cur_lhs = vec![raw_lhs[0]];
 
-    for i in 0..n_sub {
-        let p0 = raw_pts[i];
-        let p1 = raw_pts[i + 1];
-        let g0 = raw_grads[i];
-        let g1 = raw_grads[i + 1];
-        let l0 = raw_lhs[i];
-        let l1 = raw_lhs[i + 1];
-        let b1 = band_of(p1[2]);
+    // Each run: `(band_id, is_closed, pts, grads, lhs, optional_w_ovr)`.
+    let mut runs: Vec<(i64, bool, Vec<Vec3>, Vec<(f64, f64)>, Vec<f64>, Option<Vec<f64>>)> =
+        Vec::new();
 
-        if b1 == cur_band {
-            cur_pts.push(p1);
-            cur_grads.push(g1);
-            cur_lhs.push(l1);
-        } else {
-            // Walk across each intermediate band boundary linearly.
-            let step_dir: i64 = if b1 > cur_band { 1 } else { -1 };
-            let dz = p1[2] - p0[2];
-            while cur_band != b1 {
-                let boundary_band = if step_dir > 0 { cur_band + 1 } else { cur_band };
-                let z_cross = z_band_origin + boundary_band as f64 * band_h;
-                let t = if dz.abs() > 1e-9 {
-                    ((z_cross - p0[2]) / dz).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let pc = [
-                    p0[0] + t * (p1[0] - p0[0]),
-                    p0[1] + t * (p1[1] - p0[1]),
-                    z_cross,
-                ];
-                let gc = (g0.0 + t * (g1.0 - g0.0), g0.1 + t * (g1.1 - g0.1));
-                let lc = l0 + t * (l1 - l0);
+    if closed && (z_hi - z_lo) <= band_h {
+        let b = band_of(0.5 * (z_lo + z_hi));
+        runs.push((b, true, raw_pts, raw_grads, raw_lhs, raw_w_ovr));
+    } else {
+        let mut cur_band = band_of(raw_pts[0][2]);
+        let mut cur_pts = vec![raw_pts[0]];
+        let mut cur_grads = vec![raw_grads[0]];
+        let mut cur_lhs = vec![raw_lhs[0]];
+        let mut cur_w = raw_w_ovr.as_ref().map(|w| vec![w[0]]);
 
-                if cur_pts.last().map_or(true, |&prev| dist3(prev, pc) > 1e-5) {
-                    cur_pts.push(pc);
-                    cur_grads.push(gc);
-                    cur_lhs.push(lc);
-                }
-                if cur_pts.len() >= 2 {
-                    runs.push((
-                        cur_band,
-                        std::mem::take(&mut cur_pts),
-                        std::mem::take(&mut cur_grads),
-                        std::mem::take(&mut cur_lhs),
-                    ));
-                } else {
-                    cur_pts.clear();
-                    cur_grads.clear();
-                    cur_lhs.clear();
-                }
-                cur_band += step_dir;
-                cur_pts.push(pc);
-                cur_grads.push(gc);
-                cur_lhs.push(lc);
-            }
-            if cur_pts.last().map_or(true, |&prev| dist3(prev, p1) > 1e-5) {
+        for i in 0..(raw_pts.len() - 1) {
+            let p0 = raw_pts[i];
+            let p1 = raw_pts[i + 1];
+            let g0 = raw_grads[i];
+            let g1 = raw_grads[i + 1];
+            let l0 = raw_lhs[i];
+            let l1 = raw_lhs[i + 1];
+            let w0_v = raw_w_ovr.as_ref().map(|w| w[i]);
+            let w1_v = raw_w_ovr.as_ref().map(|w| w[i + 1]);
+            let b1 = band_of(p1[2]);
+
+            if b1 == cur_band {
                 cur_pts.push(p1);
                 cur_grads.push(g1);
                 cur_lhs.push(l1);
+                if let (Some(cw), Some(wv)) = (cur_w.as_mut(), w1_v) {
+                    cw.push(wv);
+                }
+            } else {
+                let step_dir: i64 = if b1 > cur_band { 1 } else { -1 };
+                let dz = p1[2] - p0[2];
+                while cur_band != b1 {
+                    let boundary_band = if step_dir > 0 { cur_band + 1 } else { cur_band };
+                    let z_cross = z_band_origin + boundary_band as f64 * band_h;
+                    let t = if dz.abs() > 1e-9 {
+                        ((z_cross - p0[2]) / dz).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let pc = [
+                        p0[0] + t * (p1[0] - p0[0]),
+                        p0[1] + t * (p1[1] - p0[1]),
+                        z_cross,
+                    ];
+                    let gc = (g0.0 + t * (g1.0 - g0.0), g0.1 + t * (g1.1 - g0.1));
+                    let lc = l0 + t * (l1 - l0);
+                    let wc = w0_v.zip(w1_v).map(|(a, b)| a + t * (b - a));
+
+                    if cur_pts.last().map_or(true, |&prev| dist3(prev, pc) > 0.03) {
+                        cur_pts.push(pc);
+                        cur_grads.push(gc);
+                        cur_lhs.push(lc);
+                        if let (Some(cw), Some(wcv)) = (cur_w.as_mut(), wc) {
+                            cw.push(wcv);
+                        }
+                    }
+                    if cur_pts.len() >= 2 {
+                        let taken_w = cur_w.as_mut().map(std::mem::take);
+                        runs.push((
+                            cur_band,
+                            false,
+                            std::mem::take(&mut cur_pts),
+                            std::mem::take(&mut cur_grads),
+                            std::mem::take(&mut cur_lhs),
+                            taken_w,
+                        ));
+                    } else {
+                        cur_pts.clear();
+                        cur_grads.clear();
+                        cur_lhs.clear();
+                        if let Some(cw) = cur_w.as_mut() {
+                            cw.clear();
+                        }
+                    }
+                    cur_band += step_dir;
+                    cur_pts.push(pc);
+                    cur_grads.push(gc);
+                    cur_lhs.push(lc);
+                    if let (Some(cw), Some(wcv)) = (cur_w.as_mut(), wc) {
+                        cw.push(wcv);
+                    }
+                }
+                if cur_pts.last().map_or(true, |&prev| dist3(prev, p1) > 0.03) {
+                    cur_pts.push(p1);
+                    cur_grads.push(g1);
+                    cur_lhs.push(l1);
+                    if let (Some(cw), Some(wv)) = (cur_w.as_mut(), w1_v) {
+                        cw.push(wv);
+                    }
+                }
             }
         }
-    }
-    if cur_pts.len() >= 2 {
-        runs.push((cur_band, cur_pts, cur_grads, cur_lhs));
+        if cur_pts.len() >= 2 {
+            runs.push((cur_band, false, cur_pts, cur_grads, cur_lhs, cur_w));
+        }
     }
 
     let d = machine.nozzle_diameter;
     let ext = &machine.extruder;
     let lw_lo = (0.85 * d).max(ext.min_line_width_ratio * d);
     let lw_hi = (1.55 * d).min(ext.max_line_width_ratio * d);
-    let w0 = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
+    let w0_default = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
     let flow_ratio = base_recipe.flow_ratio.clamp(0.5, 1.5);
     let max_q = 0.85 * machine.max_volumetric_flow;
     let min_v = machine.min_print_speed.max(5.0);
-    let max_slew = 0.45 * ext.max_flow_slew_rate.max(10.0);
+    let max_slew = 0.35 * ext.max_flow_slew_rate.max(10.0);
 
     let mut out = Vec::with_capacity(runs.len());
-    for (band_id, pts, grads, lhs_v) in runs {
-        let m_sub = pts.len() - 1;
+    for (band_id, is_closed, pts, grads, lhs_v, w_ovr) in runs {
+        // Also eliminate any micro-segments (< 0.05 mm) inside `pts` before computing flow.
+        let mut clean_pts = vec![pts[0]];
+        let mut clean_grads = vec![grads[0]];
+        let mut clean_lhs = vec![lhs_v[0]];
+        let mut clean_w = w_ovr.as_ref().map(|w| vec![w[0]]);
+        for i in 1..pts.len() {
+            let is_last = i + 1 == pts.len();
+            if is_last || dist3(*clean_pts.last().unwrap(), pts[i]) >= 0.05 {
+                if is_last && clean_pts.len() >= 2 && dist3(*clean_pts.last().unwrap(), pts[i]) < 0.05 {
+                    *clean_pts.last_mut().unwrap() = pts[i];
+                    *clean_grads.last_mut().unwrap() = grads[i];
+                    *clean_lhs.last_mut().unwrap() = lhs_v[i];
+                    if let (Some(cw), Some(wo)) = (clean_w.as_mut(), w_ovr.as_ref()) {
+                        *cw.last_mut().unwrap() = wo[i];
+                    }
+                } else {
+                    clean_pts.push(pts[i]);
+                    clean_grads.push(grads[i]);
+                    clean_lhs.push(lhs_v[i]);
+                    if let (Some(cw), Some(wo)) = (clean_w.as_mut(), w_ovr.as_ref()) {
+                        cw.push(wo[i]);
+                    }
+                }
+            }
+        }
+        let pts = clean_pts;
+        let grads = clean_grads;
+        let lhs_v = clean_lhs;
+        let w_ovr = clean_w;
+
+        let m_sub = pts.len().saturating_sub(1);
         let run_len: f64 = pts.windows(2).map(|w| dist3(w[0], w[1])).sum();
         if m_sub == 0 || run_len < 0.08 {
             continue;
@@ -1676,13 +2782,7 @@ where
             let dz_seg = p1[2] - p0[2];
             let ds_xy = dx.hypot(dy).max(1e-6);
             let ds = (ds_xy * ds_xy + dz_seg * dz_seg).sqrt().max(1e-6);
-            let abs_dz = dz_seg.abs();
 
-            // Volume-conserving slope compensation:
-            // - Cross-track slope widens bead `lw = w0 / cos(theta_cross)` to close inter-bead gaps.
-            // - Effective normal thickness `lh` is scaled by `(ds_xy / ds) * (w0 / lw)` so
-            //   `ds * stadium_area_mm2(lw, lh) ≈ ds_xy * stadium_area_mm2(w0, dz_nom)` without
-            //   over-extruding on slopes (`compiler.rs` integrates extrusion along 3D length `ds`).
             let gx = 0.5 * (grads[k].0 + grads[k + 1].0);
             let gy = 0.5 * (grads[k].1 + grads[k + 1].1);
             let nx_t = -dy / ds_xy;
@@ -1690,13 +2790,39 @@ where
             let g_cross = gx * nx_t + gy * ny_t;
             let cos_cross = (1.0 / (1.0 + g_cross * g_cross).sqrt()).clamp(0.5, 1.0);
 
+            let w_base = w_ovr
+                .as_ref()
+                .map(|w| 0.5 * (w[k] + w[k + 1]))
+                .unwrap_or(w0_default);
             let dz_nom = (0.5 * (lhs_v[k] + lhs_v[k + 1])).clamp(h_min, h_max);
-            let lw_raw = (w0 / cos_cross).clamp(lw_lo, lw_hi);
-            let lh = (dz_nom * (ds_xy / ds) * (w0 / lw_raw)).clamp(h_min, h_max);
+            let lw_raw = (w_base / cos_cross).clamp(lw_lo, lw_hi);
+            let lh = (dz_nom * (ds_xy / ds) * (w_base / lw_raw)).clamp(h_min, h_max);
             let min_aspect_lw = lh * ext.min_width_to_height_ratio * 1.05;
             let lw = lw_raw.max(min_aspect_lw).clamp(lw_lo, lw_hi);
 
-            let area = stadium_area_mm2(lw, lh) * flow_ratio;
+            per_lw.push(lw);
+            per_lh.push(lh);
+            seg_lens.push(ds);
+        }
+
+        // Smooth per-segment width/height transitions across short segments to prevent flow-slew spikes.
+        if m_sub >= 3 {
+            let lw_orig = per_lw.clone();
+            let lh_orig = per_lh.clone();
+            for k in 1..(m_sub - 1) {
+                per_lh[k] = (0.25 * lh_orig[k - 1] + 0.5 * lh_orig[k] + 0.25 * lh_orig[k + 1])
+                    .clamp(h_min, h_max);
+                let min_aspect_lw = per_lh[k] * ext.min_width_to_height_ratio * 1.05;
+                per_lw[k] = (0.25 * lw_orig[k - 1] + 0.5 * lw_orig[k] + 0.25 * lw_orig[k + 1])
+                    .max(min_aspect_lw)
+                    .clamp(lw_lo, lw_hi);
+            }
+        }
+
+        for k in 0..m_sub {
+            let ds = seg_lens[k];
+            let abs_dz = (pts[k + 1][2] - pts[k][2]).abs();
+            let area = stadium_area_mm2(per_lw[k], per_lh[k]) * flow_ratio;
             let v_flow = if area > 1e-6 {
                 max_q / area
             } else {
@@ -1712,20 +2838,17 @@ where
                 .min(v_z)
                 .min(machine.max_velocity)
                 .max(min_v);
-
-            per_lw.push(lw);
-            per_lh.push(lh);
             per_spd.push(spd);
-            seg_lens.push(ds);
             seg_areas.push(area);
         }
 
-        // Forward-backward flow-slew limiter so |dQ/dt| stays well below machine.extruder.max_flow_slew_rate.
-        for _ in 0..2 {
+        for _ in 0..4 {
             for k in 1..m_sub {
                 let q_prev = seg_areas[k - 1] * per_spd[k - 1];
                 let q_cur = seg_areas[k] * per_spd[k];
-                let dt = (seg_lens[k] / per_spd[k].max(min_v)).max(1e-4);
+                let dt_prev = seg_lens[k - 1] / per_spd[k - 1].max(min_v);
+                let dt_cur = seg_lens[k] / per_spd[k].max(min_v);
+                let dt = (0.5 * (dt_prev + dt_cur)).max(1e-4);
                 if q_cur - q_prev > max_slew * dt && seg_areas[k] > 1e-6 {
                     let q_cap = q_prev + max_slew * dt;
                     per_spd[k] = (q_cap / seg_areas[k]).clamp(min_v, per_spd[k]);
@@ -1734,7 +2857,9 @@ where
             for k in (0..(m_sub - 1)).rev() {
                 let q_next = seg_areas[k + 1] * per_spd[k + 1];
                 let q_cur = seg_areas[k] * per_spd[k];
-                let dt = (seg_lens[k] / per_spd[k].max(min_v)).max(1e-4);
+                let dt_next = seg_lens[k + 1] / per_spd[k + 1].max(min_v);
+                let dt_cur = seg_lens[k] / per_spd[k].max(min_v);
+                let dt = (0.5 * (dt_next + dt_cur)).max(1e-4);
                 if q_cur - q_next > max_slew * dt && seg_areas[k] > 1e-6 {
                     let q_cap = q_next + max_slew * dt;
                     per_spd[k] = (q_cap / seg_areas[k]).clamp(min_v, per_spd[k]);
@@ -1760,12 +2885,60 @@ where
                 role,
                 recipe,
                 Provenance::new(feature_id, Some(layer_index)).with_tag("conformal"),
-                false,
+                is_closed,
             ),
         ));
     }
 
     out
+}
+
+/// Build one or more verification-safe conformal `ExtrudePath`s from a 2D scanline segment,
+/// splitting at Z-band boundaries of width `band_h` so every point in band `b` prints before
+/// any point in band `b + 1` (preventing uphill-to-downhill nozzle-tip collisions on slopes).
+#[allow(clippy::too_many_arguments)]
+fn build_conformal_paths_banded<F>(
+    seg_xy: [Vec2; 2],
+    grid: &HeightfieldGrid,
+    z_printable: &[f64],
+    z_and_lh_at: F,
+    z_band_origin: f64,
+    band_h: f64,
+    base_recipe: &ProcessRecipe,
+    machine: &MachineProfile,
+    options: &ConformalOptions,
+    role: Role,
+    feature_id: &str,
+    layer_index: usize,
+    target_speed: f64,
+    h_min: f64,
+    h_max: f64,
+) -> Vec<(i64, ExtrudePath)>
+where
+    F: Fn(f64, f64, f64) -> (f64, f64),
+{
+    if dist2(seg_xy[0], seg_xy[1]) < 0.2 {
+        return Vec::new();
+    }
+    build_conformal_polyline_banded(
+        &seg_xy,
+        false,
+        None,
+        grid,
+        z_printable,
+        z_and_lh_at,
+        z_band_origin,
+        band_h,
+        base_recipe,
+        machine,
+        options,
+        role,
+        feature_id,
+        layer_index,
+        target_speed,
+        h_min,
+        h_max,
+    )
 }
 
 /// Build a lifted collision-free travel move between `from` and `to` clearing `safe_z`.
@@ -2216,10 +3389,129 @@ pub fn apply_conformal_top_skin(
             }
         }
 
-        // Helper to build one conformal layer's ExtrudePaths split into Z-monotone bands
-        // and splice EACH band into `retained` at its exact Z-monotone position (interleaving
-        // cleanly with tall rims and kept vertical exterior/hole walls, and ALWAYS strictly
-        // before any trailing End G-code macros).
+        // Helper to splice Z-banded ExtrudePaths into `retained` at each band's exact Z-monotone
+        // position (interleaving cleanly with tall rims and kept vertical exterior/hole walls,
+        // and ALWAYS strictly before any trailing End G-code macros).
+        let splice_banded_paths =
+            |retained: &mut Vec<IRNode>,
+             by_band: BTreeMap<i64, Vec<ExtrudePath>>,
+             layer_idx: usize|
+             -> usize {
+                if by_band.is_empty() {
+                    return 0;
+                }
+                let mut total_added = 0usize;
+                for (_band_id, band_paths) in by_band {
+                    let band_z_peak = band_paths
+                        .iter()
+                        .flat_map(|ep| ep.points.iter().map(|p| p[2]))
+                        .fold(0.0_f64, f64::max);
+
+                    let mut ins_idx = match retained.iter().position(|node| match node {
+                        IRNode::Extrude(path) if !path.points.is_empty() => {
+                            let pz_min = path
+                                .points
+                                .iter()
+                                .map(|p| p[2])
+                                .fold(f64::INFINITY, f64::min);
+                            pz_min > band_z_peak - 0.02
+                        }
+                        _ => false,
+                    }) {
+                        Some(pos) => pos,
+                        None => retained
+                            .iter()
+                            .rposition(|n| matches!(n, IRNode::Extrude(_)))
+                            .map(|i| i + 1)
+                            .unwrap_or(0),
+                    };
+                    let mut trim_start = ins_idx;
+                    while trim_start > 0 && matches!(retained[trim_start - 1], IRNode::Travel(_)) {
+                        trim_start -= 1;
+                    }
+                    if trim_start < ins_idx {
+                        retained.drain(trim_start..ins_idx);
+                        ins_idx = trim_start;
+                    }
+
+                    let mut last_pos: Option<Vec3> =
+                        retained[..ins_idx].iter().rev().find_map(|n| match n {
+                            IRNode::Extrude(p) if !p.points.is_empty() => Some(p.end()),
+                            IRNode::Travel(t) if !t.points.is_empty() => t.points.last().copied(),
+                            _ => None,
+                        });
+                    let max_z_prefix = retained[..ins_idx]
+                        .iter()
+                        .filter_map(|n| match n {
+                            IRNode::Extrude(p) => p.points.iter().map(|pt| pt[2]).fold(
+                                None,
+                                |acc: Option<f64>, z| Some(acc.map_or(z, |a| a.max(z))),
+                            ),
+                            _ => None,
+                        })
+                        .fold(0.0_f64, f64::max);
+                    let mut last_extrude: Option<ExtrudePath> = None;
+
+                    let safe_z = band_z_peak.max(max_z_prefix) + 0.45;
+                    let mut band_nodes: Vec<IRNode> = Vec::with_capacity(band_paths.len() * 2 + 2);
+                    total_added += band_paths.len();
+
+                    for ep in band_paths {
+                        if let Some(prev) = last_pos {
+                            if dist3(prev, ep.start()) > 1e-4 {
+                                let travel = build_safe_travel(
+                                    prev,
+                                    ep.start(),
+                                    safe_z,
+                                    last_extrude.as_ref(),
+                                    &base_recipe,
+                                    &machine,
+                                    layer_idx,
+                                );
+                                band_nodes.push(IRNode::Travel(travel));
+                            }
+                        }
+                        last_pos = Some(ep.end());
+                        last_extrude = Some(ep.clone());
+                        band_nodes.push(IRNode::Extrude(ep));
+                    }
+
+                    if let Some(prev) = last_pos {
+                        let next_target = retained[ins_idx..].iter().find_map(|n| match n {
+                            IRNode::Extrude(p) if !p.points.is_empty() => Some(p.start()),
+                            IRNode::Travel(t) if !t.points.is_empty() => t.points.first().copied(),
+                            IRNode::Macro(_) | IRNode::RawPassthrough { .. } => None,
+                            _ => None,
+                        });
+                        let has_later_extrude = retained[ins_idx..]
+                            .iter()
+                            .any(|n| matches!(n, IRNode::Extrude(_)));
+                        if has_later_extrude {
+                            if let Some(next_start) = next_target {
+                                if dist3(prev, next_start) > 1e-4 {
+                                    let travel = build_safe_travel(
+                                        prev,
+                                        next_start,
+                                        safe_z.max(next_start[2] + 0.45),
+                                        last_extrude.as_ref(),
+                                        &base_recipe,
+                                        &machine,
+                                        layer_idx,
+                                    );
+                                    band_nodes.push(IRNode::Travel(travel));
+                                }
+                            }
+                        }
+                    }
+
+                    let tail = retained.split_off(ins_idx);
+                    retained.extend(band_nodes);
+                    retained.extend(tail);
+                }
+
+                total_added
+            };
+
         let splice_conformal_layer = |retained: &mut Vec<IRNode>,
                                       segs: &[[Vec2; 2]],
                                       z_and_lh: &dyn Fn(f64, f64, f64) -> (f64, f64),
@@ -2231,7 +3523,6 @@ pub fn apply_conformal_top_skin(
          -> usize {
             let band_h = (0.45 * min_lh_layer).clamp(0.045, 0.085);
             let mut by_band: BTreeMap<i64, Vec<ExtrudePath>> = BTreeMap::new();
-
             for &seg in segs {
                 let banded = build_conformal_paths_banded(
                     seg,
@@ -2254,133 +3545,11 @@ pub fn apply_conformal_top_skin(
                     by_band.entry(band_id).or_default().push(ep);
                 }
             }
-            if by_band.is_empty() {
-                return 0;
-            }
-
-            let mut total_added = 0usize;
-            for (_band_id, band_paths) in by_band {
-                let band_z_peak = band_paths
-                    .iter()
-                    .flat_map(|ep| ep.points.iter().map(|p| p[2]))
-                    .fold(0.0_f64, f64::max);
-
-                // Bug 1: Insert before the first retained Extrude strictly above `band_z_peak - 0.02`
-                // (backing up past its immediately preceding Travel), or right after the LAST
-                // Extrude node so we NEVER append after End G-code macros/homing!
-                let mut ins_idx = match retained.iter().position(|node| match node {
-                    IRNode::Extrude(path) if !path.points.is_empty() => {
-                        let pz_min = path
-                            .points
-                            .iter()
-                            .map(|p| p[2])
-                            .fold(f64::INFINITY, f64::min);
-                        pz_min > band_z_peak - 0.02
-                    }
-                    _ => false,
-                }) {
-                    Some(pos) => pos,
-                    None => retained
-                        .iter()
-                        .rposition(|n| matches!(n, IRNode::Extrude(_)))
-                        .map(|i| i + 1)
-                        .unwrap_or(0),
-                };
-                // Remove any stale Travel(s) immediately preceding `ins_idx` that were
-                // bridging the old pre-band Extrude to the post-band Extrude; our entry
-                // and exit travels will bridge cleanly around the spliced band.
-                let mut trim_start = ins_idx;
-                while trim_start > 0 && matches!(retained[trim_start - 1], IRNode::Travel(_)) {
-                    trim_start -= 1;
-                }
-                if trim_start < ins_idx {
-                    retained.drain(trim_start..ins_idx);
-                    ins_idx = trim_start;
-                }
-
-                let mut last_pos: Option<Vec3> =
-                    retained[..ins_idx].iter().rev().find_map(|n| match n {
-                        IRNode::Extrude(p) if !p.points.is_empty() => Some(p.end()),
-                        IRNode::Travel(t) if !t.points.is_empty() => t.points.last().copied(),
-                        _ => None,
-                    });
-                let max_z_prefix = retained[..ins_idx]
-                    .iter()
-                    .filter_map(|n| match n {
-                        IRNode::Extrude(p) => p
-                            .points
-                            .iter()
-                            .map(|pt| pt[2])
-                            .fold(None, |acc: Option<f64>, z| Some(acc.map_or(z, |a| a.max(z)))),
-                        _ => None,
-                    })
-                    .fold(0.0_f64, f64::max);
-                let mut last_extrude: Option<ExtrudePath> = None;
-
-                let safe_z = band_z_peak.max(max_z_prefix) + 0.45;
-                let mut band_nodes: Vec<IRNode> = Vec::with_capacity(band_paths.len() * 2 + 2);
-                total_added += band_paths.len();
-
-                for ep in band_paths {
-                    if let Some(prev) = last_pos {
-                        if dist3(prev, ep.start()) > 1e-4 {
-                            let travel = build_safe_travel(
-                                prev,
-                                ep.start(),
-                                safe_z,
-                                last_extrude.as_ref(),
-                                &base_recipe,
-                                &machine,
-                                layer_idx,
-                            );
-                            band_nodes.push(IRNode::Travel(travel));
-                        }
-                    }
-                    last_pos = Some(ep.end());
-                    last_extrude = Some(ep.clone());
-                    band_nodes.push(IRNode::Extrude(ep));
-                }
-
-                // Reconcile transition into the next retained Extrude/Travel (if any before trailing macros).
-                if let Some(prev) = last_pos {
-                    let next_target = retained[ins_idx..].iter().find_map(|n| match n {
-                        IRNode::Extrude(p) if !p.points.is_empty() => Some(p.start()),
-                        IRNode::Travel(t) if !t.points.is_empty() => t.points.first().copied(),
-                        IRNode::Macro(_) | IRNode::RawPassthrough { .. } => None,
-                        _ => None,
-                    });
-                    let has_later_extrude = retained[ins_idx..]
-                        .iter()
-                        .any(|n| matches!(n, IRNode::Extrude(_)));
-                    if has_later_extrude {
-                        if let Some(next_start) = next_target {
-                            if dist3(prev, next_start) > 1e-4 {
-                                let travel = build_safe_travel(
-                                    prev,
-                                    next_start,
-                                    safe_z.max(next_start[2] + 0.45),
-                                    last_extrude.as_ref(),
-                                    &base_recipe,
-                                    &machine,
-                                    layer_idx,
-                                );
-                                band_nodes.push(IRNode::Travel(travel));
-                            }
-                        }
-                    }
-                }
-
-                let tail = retained.split_off(ins_idx);
-                retained.extend(band_nodes);
-                retained.extend(tail);
-            }
-
-            total_added
+            splice_banded_paths(retained, by_band, layer_idx)
         };
 
         // 1. Progressive morphing layers `k = 1..=morph_layers`.
-        // Ensure the final morph layer (`k == morph_layers`) runs along `cross_rad` (dominant + 90°)
-        // so the top skin layers along `dom_rad` bridge solidly across it.
+        // Morph layers always use orthogonal rectilinear cross-bridging for solid mechanical support.
         let min_morph_lh = ((region.z_min - eff_skin_thickness - z_start) / morph_layers as f64)
             .clamp(h_min, h_max);
         for k in 1..=morph_layers {
@@ -2407,38 +3576,273 @@ pub fn apply_conformal_top_skin(
             report.conformal_paths_added += added;
         }
 
-        // 2. Conformal top skin layers `s = 1..=eff_skin_layers`.
-        // Top-most skin layer (`s == eff_skin_layers`) always aligns with `dominant_angle_deg`.
+        // 2. Select optimal conformal top-skin pattern and precompute perimeters + fill geometry.
+        let selected_pattern =
+            select_conformal_pattern(&grid, &region.z_printable, anisotropy, options.pattern);
+        if r_idx == primary_idx || report.pattern_selected.is_empty() {
+            report.pattern_selected = selected_pattern.as_str().to_string();
+        }
+
+        let w0 = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
+        let perim_count = options.conformal_perimeters.min(3);
+        let valid_mask: Vec<bool> = region.z_printable.iter().map(|z| z.is_finite()).collect();
+        let sdf_2d = compute_distance_field(&grid, &valid_mask, None);
+
+        // Extract conformal boundary & hole perimeter loops at `d = (0.5 + p) * w0` inward from
+        // the true boundary (which sits at `sdf_2d == 0.5 * grid.step` between invalid and valid cell centers).
+        let boundary_off = 0.5 * grid.step;
+        let mut perim_rings: Vec<(usize, Vec<Vec2>)> = Vec::new();
+        for p in 0..perim_count {
+            let iso = boundary_off + (0.5 + p as f64) * w0;
+            let raw_loops = extract_marching_squares_loops(&grid, &sdf_2d, iso, 2.5 * w0);
+            for ring in raw_loops {
+                let clean = smooth_and_resample_loop(
+                    &ring,
+                    &grid,
+                    &region.z_printable,
+                    options.max_seg_len_mm,
+                );
+                if clean.len() >= 3 {
+                    perim_rings.push((p, clean));
+                }
+            }
+        }
+
+        let fill_inset = if perim_count > 0 && !perim_rings.is_empty() {
+            (perim_count as f64) * w0
+        } else {
+            inset_mm
+        };
+        let interior_mask: Vec<bool> = (0..valid_mask.len())
+            .map(|i| valid_mask[i] && sdf_2d[i] >= boundary_off + fill_inset)
+            .collect();
+
+        // Precompute top-skin interior fill geometry for the selected pattern.
+        let top_aligned_segs: Vec<[Vec2; 2]> = if selected_pattern == ConformalPattern::Aligned {
+            generate_clipped_scanlines(
+                &grid,
+                &region.z_printable,
+                dom_rad,
+                line_spacing,
+                fill_inset + 0.35 * w0,
+                min_run_len,
+            )
+        } else {
+            Vec::new()
+        };
+        let sub_skin_segs: Vec<[Vec2; 2]> = if eff_skin_layers > 1 {
+            generate_clipped_scanlines(
+                &grid,
+                &region.z_printable,
+                cross_rad,
+                line_spacing,
+                fill_inset + 0.35 * w0,
+                min_run_len,
+            )
+        } else {
+            Vec::new()
+        };
+        let top_contour_loops: Vec<Vec<Vec2>> = if selected_pattern == ConformalPattern::Contour {
+            let d_geo = compute_distance_field(&grid, &interior_mask, Some(&region.z_printable));
+            generate_contour_loops(&grid, &region.z_printable, &d_geo, w0, options.max_seg_len_mm)
+        } else {
+            Vec::new()
+        };
+        let top_streamlines: Vec<(Vec<Vec2>, Vec<f64>)> =
+            if selected_pattern == ConformalPattern::Streamline {
+                generate_streamline_paths(&grid, &region.z_printable, &interior_mask, w0, dom_rad, d)
+            } else {
+                Vec::new()
+            };
+        let top_fermat_spirals: Vec<Vec<Vec2>> = if selected_pattern == ConformalPattern::Fermat {
+            let d_geo = compute_distance_field(&grid, &interior_mask, Some(&region.z_printable));
+            generate_fermat_spiral_paths(
+                &grid,
+                &region.z_printable,
+                &interior_mask,
+                &d_geo,
+                w0,
+                options.max_seg_len_mm,
+            )
+        } else {
+            Vec::new()
+        };
+
+        // 3. Conformal top skin layers `s = 1..=eff_skin_layers`.
+        let skin_band_h = (0.45 * h_skin).clamp(0.045, 0.085);
         for s in 1..=eff_skin_layers {
             max_layer_index += 1;
             let is_topmost = s == eff_skin_layers;
-            let segs = if is_topmost || (eff_skin_layers - s) % 2 == 0 {
-                &segs_dom
-            } else {
-                &segs_cross
-            };
             let z_off = (eff_skin_layers - s) as f64 * h_skin;
-            let z_fn = |_x: f64, _y: f64, z_top: f64| -> (f64, f64) {
-                (z_top - z_off, h_skin)
-            };
-            let added = splice_conformal_layer(
-                &mut retained,
-                segs,
-                &z_fn,
-                h_skin,
-                if is_topmost {
-                    Role::Texture
+            let z_fn = |_x: f64, _y: f64, z_top: f64| -> (f64, f64) { (z_top - z_off, h_skin) };
+            let skin_speed = if is_topmost { 42.0 } else { 52.0 };
+
+            let mut by_band: BTreeMap<i64, Vec<ExtrudePath>> = BTreeMap::new();
+
+            // Emit conformal boundary & hole perimeters on this skin layer.
+            for (p_idx, ring) in &perim_rings {
+                let role = if *p_idx == 0 {
+                    Role::OuterWall
                 } else {
-                    Role::Infill
-                },
-                if is_topmost {
-                    "conformal_top_skin"
-                } else {
-                    "conformal_sub_skin"
-                },
-                max_layer_index,
-                if is_topmost { 42.0 } else { 52.0 },
-            );
+                    Role::InnerWall
+                };
+                let banded = build_conformal_polyline_banded(
+                    ring,
+                    true,
+                    None,
+                    &grid,
+                    &region.z_printable,
+                    &z_fn,
+                    z_start,
+                    skin_band_h,
+                    &base_recipe,
+                    &machine,
+                    options,
+                    role,
+                    "conformal_perimeter",
+                    max_layer_index,
+                    skin_speed,
+                    h_min,
+                    h_max,
+                );
+                report.conformal_perimeters_added += banded.len();
+                for (band_id, ep) in banded {
+                    by_band.entry(band_id).or_default().push(ep);
+                }
+            }
+
+            // Emit interior skin fill.
+            if !is_topmost {
+                for &seg in &sub_skin_segs {
+                    let banded = build_conformal_paths_banded(
+                        seg,
+                        &grid,
+                        &region.z_printable,
+                        &z_fn,
+                        z_start,
+                        skin_band_h,
+                        &base_recipe,
+                        &machine,
+                        options,
+                        Role::Infill,
+                        "conformal_sub_skin",
+                        max_layer_index,
+                        skin_speed,
+                        h_min,
+                        h_max,
+                    );
+                    for (band_id, ep) in banded {
+                        by_band.entry(band_id).or_default().push(ep);
+                    }
+                }
+            } else {
+                match selected_pattern {
+                    ConformalPattern::Aligned | ConformalPattern::Auto => {
+                        for &seg in &top_aligned_segs {
+                            let banded = build_conformal_paths_banded(
+                                seg,
+                                &grid,
+                                &region.z_printable,
+                                &z_fn,
+                                z_start,
+                                skin_band_h,
+                                &base_recipe,
+                                &machine,
+                                options,
+                                Role::Texture,
+                                "conformal_top_skin",
+                                max_layer_index,
+                                skin_speed,
+                                h_min,
+                                h_max,
+                            );
+                            for (band_id, ep) in banded {
+                                by_band.entry(band_id).or_default().push(ep);
+                            }
+                        }
+                    }
+                    ConformalPattern::Contour => {
+                        for ring in &top_contour_loops {
+                            let banded = build_conformal_polyline_banded(
+                                ring,
+                                true,
+                                None,
+                                &grid,
+                                &region.z_printable,
+                                &z_fn,
+                                z_start,
+                                skin_band_h,
+                                &base_recipe,
+                                &machine,
+                                options,
+                                Role::Texture,
+                                "conformal_top_skin",
+                                max_layer_index,
+                                skin_speed,
+                                h_min,
+                                h_max,
+                            );
+                            for (band_id, ep) in banded {
+                                by_band.entry(band_id).or_default().push(ep);
+                            }
+                        }
+                    }
+                    ConformalPattern::Streamline => {
+                        for (poly, widths) in &top_streamlines {
+                            let banded = build_conformal_polyline_banded(
+                                poly,
+                                false,
+                                Some(widths.as_slice()),
+                                &grid,
+                                &region.z_printable,
+                                &z_fn,
+                                z_start,
+                                skin_band_h,
+                                &base_recipe,
+                                &machine,
+                                options,
+                                Role::Texture,
+                                "conformal_top_skin",
+                                max_layer_index,
+                                skin_speed,
+                                h_min,
+                                h_max,
+                            );
+                            for (band_id, ep) in banded {
+                                by_band.entry(band_id).or_default().push(ep);
+                            }
+                        }
+                    }
+                    ConformalPattern::Fermat => {
+                        for poly in &top_fermat_spirals {
+                            let banded = build_conformal_polyline_banded(
+                                poly,
+                                false,
+                                None,
+                                &grid,
+                                &region.z_printable,
+                                &z_fn,
+                                z_start,
+                                skin_band_h,
+                                &base_recipe,
+                                &machine,
+                                options,
+                                Role::Texture,
+                                "conformal_top_skin",
+                                max_layer_index,
+                                skin_speed,
+                                h_min,
+                                h_max,
+                            );
+                            for (band_id, ep) in banded {
+                                by_band.entry(band_id).or_default().push(ep);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let added = splice_banded_paths(&mut retained, by_band, max_layer_index);
             report.conformal_paths_added += added;
         }
 

@@ -1635,6 +1635,8 @@ class Program:
         max_slope_deg: float = 35.0,
         max_relief_mm: float = 4.0,
         skin_layers: int = 2,
+        pattern: str = "auto",
+        conformal_perimeters: int = 1,
     ) -> tuple[Program, dict[str, Any]]:
         """Replace planar-terraced top layers over curved/displaced surfaces with conformal toolpaths.
 
@@ -1642,6 +1644,11 @@ class Program:
         ``3D/3dmodel.model`` and any ``3D/Objects/*.model`` entries via stdlib ``zipfile``)
         or a binary/ASCII ``.stl`` file, then applies Verge's non-planar conformal top-skin
         engine.
+
+        ``pattern`` selects the top-skin fill strategy: ``"auto"``, ``"aligned"``,
+        ``"contour"``, ``"streamline"``, or ``"fermat"``.
+        ``conformal_perimeters`` sets the number of conformal boundary/hole perimeter loops
+        on top skin layers (clamped ``0..=3``).
 
         Returns ``(new_program, report_dict)`` without mutating ``self``.
         """
@@ -1654,6 +1661,8 @@ class Program:
                 "max_slope_deg": float(max_slope_deg),
                 "max_relief_mm": float(max_relief_mm),
                 "skin_layers": int(skin_layers),
+                "pattern": str(pattern).strip().lower(),
+                "conformal_perimeters": int(conformal_perimeters),
             }
         )
         suffix = p.suffix.lower()

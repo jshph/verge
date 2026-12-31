@@ -144,6 +144,7 @@ OPTIONS (postprocess):
     --reverse-overhangs     Reverse overhang paths on odd layers to cancel curling torque
     --spiral-zhop           Use helical spiral Z-hop lifts (clamped to bed & keep-outs)
     --conformal-top         Replace stepped top-surface terraces with a collision-verified non-planar conformal skin
+    --conformal-pattern <p> Conformal top-skin fill pattern: auto|aligned|contour|streamline|fermat (default: auto)
     --mesh <path>           Optional .3mf, .gcode.3mf, or .stl mesh for --conformal-top (auto-extracted from .gcode.3mf if omitted)
     --max-slope <deg>       Maximum non-planar slope angle in degrees for --conformal-top (default: 35.0)
     --pause-at-z <mm>       Insert a verified mid-print pause at layer Z >= <mm> (repeatable)
@@ -503,6 +504,19 @@ fn parse_box3d(s: &str) -> Result<(Vec3, Vec3), String> {
     let min = parse_vec3_csv(min_s, "--box")?;
     let max = parse_vec3_csv(max_s, "--box")?;
     Ok((min, max))
+}
+
+fn parse_conformal_pattern(s: &str) -> Result<verge::conformal::ConformalPattern, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(verge::conformal::ConformalPattern::Auto),
+        "aligned" => Ok(verge::conformal::ConformalPattern::Aligned),
+        "contour" => Ok(verge::conformal::ConformalPattern::Contour),
+        "streamline" => Ok(verge::conformal::ConformalPattern::Streamline),
+        "fermat" => Ok(verge::conformal::ConformalPattern::Fermat),
+        other => Err(format!(
+            "Unknown --conformal-pattern '{other}'. Expected one of: auto, aligned, contour, streamline, fermat"
+        )),
+    }
 }
 
 fn parse_f64_flag(s: &str, flag: &str) -> Result<f64, String> {
@@ -1155,6 +1169,8 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
     let mut opt_reverse_overhangs = false;
     let mut opt_spiral_zhop = false;
     let mut opt_conformal_top = false;
+    let mut opt_conformal_pattern: Option<verge::conformal::ConformalPattern> = None;
+    let mut opt_conformal_perimeters: Option<usize> = None;
     let mut opt_mesh: Option<String> = None;
     let mut opt_max_slope: Option<f64> = None;
     let mut pause_at_zs: Vec<f64> = Vec::new();
@@ -1233,6 +1249,31 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
             "--reverse-overhangs" => opt_reverse_overhangs = true,
             "--spiral-zhop" => opt_spiral_zhop = true,
             "--conformal-top" => opt_conformal_top = true,
+            "--conformal-pattern" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!(
+                        "Error: --conformal-pattern requires a value (auto|aligned|contour|streamline|fermat)"
+                    );
+                    return ExitCode::from(2);
+                }
+                match parse_conformal_pattern(&args[i]) {
+                    Ok(pat) => opt_conformal_pattern = Some(pat),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            arg if arg.starts_with("--conformal-pattern=") => {
+                match parse_conformal_pattern(arg.trim_start_matches("--conformal-pattern=")) {
+                    Ok(pat) => opt_conformal_pattern = Some(pat),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--mesh" => {
                 i += 1;
                 if i >= args.len() {
@@ -1419,6 +1460,12 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
         opt_travel |= sp.mods.travel_opt;
         opt_apply_painted |= sp.mods.apply_painted;
         opt_conformal_top |= sp.mods.conformal_top;
+        if opt_conformal_pattern.is_none() {
+            opt_conformal_pattern = sp.mods.conformal_pattern;
+        }
+        if opt_conformal_perimeters.is_none() {
+            opt_conformal_perimeters = sp.mods.conformal_perimeters;
+        }
         if opt_max_slope.is_none() {
             if let Some(deg) = sp.mods.conformal_max_slope_deg {
                 if !deg.is_finite() || deg <= 0.0 || deg >= 90.0 {
@@ -1487,6 +1534,9 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
 
     let conformal_opts = verge::conformal::ConformalOptions {
         max_slope_deg: opt_max_slope.unwrap_or(35.0),
+        pattern: opt_conformal_pattern.unwrap_or_default(),
+        conformal_perimeters: opt_conformal_perimeters
+            .unwrap_or_else(|| verge::conformal::ConformalOptions::default().conformal_perimeters),
         ..verge::conformal::ConformalOptions::default()
     };
 
@@ -1630,7 +1680,9 @@ fn cmd_postprocess(args: &[String]) -> ExitCode {
                 Ok(rep) => {
                     if !as_json {
                         eprintln!(
-                            "[verge] {plate_name}: conformal top skin — {} path(s) added, {} terrace(s) replaced, relief {:.2} mm, angle {:.1}° (anisotropy {:.2})",
+                            "[verge] {plate_name}: conformal top skin — pattern={}, perimeters={}, {} path(s) added, {} terrace(s) replaced, relief {:.2} mm, angle {:.1}° (anisotropy {:.2})",
+                            rep.pattern_selected,
+                            rep.conformal_perimeters_added,
                             rep.conformal_paths_added,
                             rep.terrace_paths_replaced,
                             rep.relief_depth_mm,

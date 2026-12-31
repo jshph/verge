@@ -52,9 +52,9 @@ base = vg.Program.load("bracket.gcode.3mf")       # or Program.from_gcode(gcode_
 painted, paint_rep = vg.Program.apply_painted("bracket.gcode.3mf")  # apply OrcaSlicer painted textures/fixes & strip virtual T<n>
 prog, spec_report = base.apply_spec(spec_dict)    # apply composable JSON spec -> (Program, spec_report dict)
 prog, count = base.apply_texture("knurl", surface="walls", z_band=(1.4, 3.6))
-# Conformal non-planar top skin from .gcode.3mf/.stl mesh:
-# Program.conformal_top(mesh_path, *, max_slope_deg=35.0, max_relief_mm=4.0, skin_layers=2) -> tuple[Program, dict]
-prog, conf_rep = base.conformal_top("bracket.gcode.3mf", max_slope_deg=35.0, max_relief_mm=4.0, skin_layers=2)
+# Conformal non-planar top skin from .gcode.3mf/.stl mesh (pattern: "auto"|"aligned"|"contour"|"streamline"|"fermat"):
+# Program.conformal_top(mesh_path, *, max_slope_deg=35.0, max_relief_mm=4.0, skin_layers=2, pattern="auto", conformal_perimeters=1) -> tuple[Program, dict]
+prog, conf_rep = base.conformal_top("bracket.gcode.3mf", max_slope_deg=35.0, max_relief_mm=4.0, skin_layers=2, pattern="auto", conformal_perimeters=1)
 cx, cy = base.center_xy
 z0, z1 = base.z_range                             # also base.bounds -> ((min_x,min_y,min_z),(max_x,max_y,max_z))
 
@@ -103,7 +103,7 @@ audit = vg.check_gcode(compiled.gcode, machine=m)
 `overhang` | `stringing` | `seam` | `bridge` | `ringing` | `weak-layer` | `under-extrusion` | `over-extrusion` (hyphens or underscores accepted).
 
 ### Composable JSON Spec (`verge postprocess --spec <file.json|-> --json` & `base.apply_spec(spec_dict)`)
-- **`mods`**: `{ bricklayers, reverse_overhangs, spiral_z_hop, auto_fan, scarf, cooling, fan_lookahead, travel_opt, apply_painted, conformal_top, conformal_max_slope_deg }`
+- **`mods`**: `{ bricklayers, reverse_overhangs, spiral_z_hop, auto_fan, scarf, cooling, fan_lookahead, travel_opt, apply_painted, conformal_top, conformal_max_slope_deg, conformal_pattern, conformal_perimeters }`
 - **`operations`**: list of `{ texture | fix | airtight, where, keep_smooth, allow_empty }`
   - **`where`**: `{ surface ("all"|"walls"|"top"), z_band ([min, max] in mm or "%"), facing (["front"|"back"|"left"|"right"|"+x"|"-x"|"+y"|"-y"]), angle_deg ([min, max]), box ([[x0,y0,z0],[x1,y1,z1]]), at ([x,y,z]), radius_mm, object, feature }`
   - **`keep_smooth`**: `{ holes (bool), overhangs_deg (float), exclude_box ([[x0,y0,z0],[x1,y1,z1]]) }`

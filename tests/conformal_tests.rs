@@ -3,8 +3,8 @@ use std::f64::consts::PI;
 
 use verge::compiler::{CompileOptions, compile_program};
 use verge::conformal::{
-    ConformalOptions, TriangleMesh, apply_conformal_top_skin, load_mesh_from_3mf_xml,
-    load_mesh_from_stl_bytes,
+    ConformalOptions, ConformalPattern, TriangleMesh, apply_conformal_top_skin,
+    load_mesh_from_3mf_xml, load_mesh_from_stl_bytes,
 };
 use verge::geometry::{circle_xy, fill_polygon, rect_xy};
 use verge::ir::{
@@ -910,6 +910,327 @@ fn test_shroud_radius_obstacle_clears_without_collision() {
     assert!(
         ver.ok && ver.errors.is_empty(),
         "Shroud-radius obstacle part failed verification:\n{}",
+        ver.summary()
+    );
+}
+
+#[test]
+fn test_auto_selects_contour_for_radial_dome_with_perimeters() {
+    let machine = MachineProfile::bambu_p1s();
+    let z_dome = |x: f64, y: f64| -> f64 {
+        let r = (x.hypot(y) / 14.2).min(1.0);
+        4.0 + 1.2 * (0.5 * (1.0 + (PI * r).cos()))
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 48, 48, 0.0, z_dome);
+    let mut program = build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 5.2, 0.20, 0.0);
+
+    let report = apply_conformal_top_skin(&mut program, &mesh, &ConformalOptions::default())
+        .expect("Radial dome conformal top should succeed");
+
+    assert_eq!(
+        report.pattern_selected, "contour",
+        "Expected Auto to select 'contour' for radial dome, got '{}'",
+        report.pattern_selected
+    );
+    assert!(
+        report.conformal_perimeters_added > 0,
+        "Expected conformal_perimeters_added > 0"
+    );
+    assert!(report.conformal_paths_added > 0);
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Radial dome Contour conformal top failed verification:\n{}",
+        ver.summary()
+    );
+}
+
+#[test]
+fn test_auto_selects_streamline_for_curved_swave() {
+    let machine = MachineProfile::bambu_p1s();
+    // Curved S-wave relief: locally coherent parallel ridges whose angle swings +/-55 deg across X.
+    let z_swave = |x: f64, y: f64| -> f64 {
+        let phase = y + 5.5 * (PI * x / 12.0).sin();
+        4.0 + 0.22 * (1.0 + (2.0 * PI * phase / 6.0).sin())
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 56, 56, 0.0, z_swave);
+    let mut prog_auto =
+        build_planar_block_program(machine.clone(), -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, 0.0);
+
+    let rep_auto = apply_conformal_top_skin(&mut prog_auto, &mesh, &ConformalOptions::default())
+        .expect("S-wave Auto conformal top should succeed");
+    assert_eq!(
+        rep_auto.pattern_selected, "streamline",
+        "Expected Auto to select 'streamline' for curved S-wave, got '{}'",
+        rep_auto.pattern_selected
+    );
+    assert!(rep_auto.conformal_paths_added > 0);
+
+    // Verify top-skin streamline paths actually curve (non-zero total XY turning angle).
+    let mut max_turn_rad = 0.0_f64;
+    for node in &prog_auto.nodes {
+        if let IRNode::Extrude(ep) = node {
+            if ep.provenance.feature_id == "conformal_top_skin" && ep.points.len() >= 4 {
+                let mut turn = 0.0_f64;
+                for w in ep.points.windows(3) {
+                    let v1 = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+                    let v2 = [w[2][0] - w[1][0], w[2][1] - w[1][1]];
+                    let l1 = v1[0].hypot(v1[1]);
+                    let l2 = v2[0].hypot(v2[1]);
+                    if l1 > 1e-4 && l2 > 1e-4 {
+                        let cos_a = ((v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)).clamp(-1.0, 1.0);
+                        turn += cos_a.acos();
+                    }
+                }
+                max_turn_rad = max_turn_rad.max(turn);
+            }
+        }
+    }
+    assert!(
+        max_turn_rad > 0.25,
+        "Expected curved non-straight streamline paths (turn > 0.25 rad), got {:.3} rad",
+        max_turn_rad
+    );
+
+    let compiled_auto = compile_program(&prog_auto, &CompileOptions::default());
+    let ver_auto = verify_program(&prog_auto, Some(&compiled_auto), None);
+    assert!(
+        ver_auto.ok && ver_auto.errors.is_empty(),
+        "S-wave Auto Streamline failed verification:\n{}",
+        ver_auto.summary()
+    );
+
+    // Also verify explicit ConformalPattern::Streamline
+    let mut prog_exp =
+        build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, 0.0);
+    let mut opts = ConformalOptions::default();
+    opts.pattern = ConformalPattern::Streamline;
+    let rep_exp =
+        apply_conformal_top_skin(&mut prog_exp, &mesh, &opts).expect("Explicit Streamline");
+    assert_eq!(rep_exp.pattern_selected, "streamline");
+    let compiled_exp = compile_program(&prog_exp, &CompileOptions::default());
+    let ver_exp = verify_program(&prog_exp, Some(&compiled_exp), None);
+    assert!(
+        ver_exp.ok && ver_exp.errors.is_empty(),
+        "Explicit Streamline failed verification:\n{}",
+        ver_exp.summary()
+    );
+}
+
+#[test]
+fn test_auto_selects_fermat_for_isotropic_bumpy_noise() {
+    let machine = MachineProfile::bambu_p1s();
+    // High-frequency isotropic checkerboard egg-crate bumps (wavelength 3.0 mm):
+    // low global anisotropy, low 5x5 local coherence, low radial score -> Fermat!
+    let z_bumps = |x: f64, y: f64| -> f64 {
+        4.0 + 0.16 * (1.0 + (2.0 * PI * x / 3.0).sin() * (2.0 * PI * y / 3.0).sin())
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 64, 64, 0.0, z_bumps);
+    let mut prog_auto =
+        build_planar_block_program(machine.clone(), -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, 0.0);
+
+    let rep_auto = apply_conformal_top_skin(&mut prog_auto, &mesh, &ConformalOptions::default())
+        .expect("Isotropic bumps Auto conformal top should succeed");
+    assert_eq!(
+        rep_auto.pattern_selected, "fermat",
+        "Expected Auto to select 'fermat' for isotropic bumpy noise, got '{}'",
+        rep_auto.pattern_selected
+    );
+    assert!(rep_auto.conformal_paths_added > 0);
+
+    let compiled_auto = compile_program(&prog_auto, &CompileOptions::default());
+    let ver_auto = verify_program(&prog_auto, Some(&compiled_auto), None);
+    assert!(
+        ver_auto.ok && ver_auto.errors.is_empty(),
+        "Isotropic bumps Auto Fermat failed verification:\n{}",
+        ver_auto.summary()
+    );
+
+    // Also verify explicit ConformalPattern::Fermat
+    let mut prog_exp =
+        build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, 0.0);
+    let mut opts = ConformalOptions::default();
+    opts.pattern = ConformalPattern::Fermat;
+    let rep_exp = apply_conformal_top_skin(&mut prog_exp, &mesh, &opts).expect("Explicit Fermat");
+    assert_eq!(rep_exp.pattern_selected, "fermat");
+    let compiled_exp = compile_program(&prog_exp, &CompileOptions::default());
+    let ver_exp = verify_program(&prog_exp, Some(&compiled_exp), None);
+    assert!(
+        ver_exp.ok && ver_exp.errors.is_empty(),
+        "Explicit Fermat failed verification:\n{}",
+        ver_exp.summary()
+    );
+}
+
+#[test]
+fn test_auto_selects_aligned_for_linear_waves() {
+    let machine = MachineProfile::bambu_p1s();
+    let z_linear = |_x: f64, y: f64| -> f64 { 4.0 + 0.175 * (1.0 + (2.0 * PI * y / 6.0).sin()) };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 48, 48, 0.0, z_linear);
+    let mut program = build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, 0.0);
+
+    let report = apply_conformal_top_skin(&mut program, &mesh, &ConformalOptions::default())
+        .expect("Linear waves Auto conformal top should succeed");
+    assert_eq!(
+        report.pattern_selected, "aligned",
+        "Expected Auto to select 'aligned' for linear waves, got '{}'",
+        report.pattern_selected
+    );
+    assert!(report.conformal_perimeters_added > 0);
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Linear waves Auto Aligned failed verification:\n{}",
+        ver.summary()
+    );
+}
+
+#[test]
+fn test_contour_deep_relief_preserves_bolt_hole() {
+    let machine = MachineProfile::bambu_p1s();
+    let hole_r = 3.0;
+    let z_fn = |x: f64, y: f64| -> f64 {
+        let r_norm = (x.hypot(y) / 21.3).min(1.0);
+        4.0 + 1.8 * (0.5 * (1.0 + (PI * r_norm).cos()))
+    };
+    let mesh = build_heightfield_block_mesh(-15.0, 15.0, -15.0, 15.0, 60, 60, hole_r, z_fn);
+    let mut program =
+        build_planar_block_program(machine, -15.0, 15.0, -15.0, 15.0, 5.8, 0.20, hole_r);
+
+    let mut opts = ConformalOptions::default();
+    opts.pattern = ConformalPattern::Contour;
+    opts.conformal_perimeters = 2;
+
+    let report = apply_conformal_top_skin(&mut program, &mesh, &opts)
+        .expect("Contour deep relief with bolt hole should succeed");
+    assert_eq!(report.pattern_selected, "contour");
+    assert!(report.conformal_perimeters_added > 0);
+    assert!(report.morph_layers >= 6);
+
+    for node in &program.nodes {
+        if let IRNode::Extrude(ep) = node {
+            if ep.provenance.source_tag == "conformal" {
+                for &p in &ep.points {
+                    let r = p[0].hypot(p[1]);
+                    assert!(
+                        r >= hole_r - 0.15,
+                        "Contour conformal point ({:.2}, {:.2}, {:.2}) intruded into 6 mm bolt hole (r={:.2})",
+                        p[0],
+                        p[1],
+                        p[2],
+                        r
+                    );
+                }
+            }
+        }
+    }
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Contour deep relief with bolt hole failed verification:\n{}",
+        ver.summary()
+    );
+}
+
+#[test]
+fn test_fermat_bumped_surface_with_bolt_hole_never_crosses_hole() {
+    let machine = MachineProfile::bambu_p1s();
+    let hole_r = 3.0;
+    let z_bumps = |x: f64, y: f64| -> f64 {
+        4.0 + 0.16 * (1.0 + (2.0 * PI * x / 3.5).sin() * (2.0 * PI * y / 3.5).sin())
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 60, 60, hole_r, z_bumps);
+    let mut program =
+        build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 4.4, 0.20, hole_r);
+
+    let mut opts = ConformalOptions::default();
+    opts.pattern = ConformalPattern::Fermat;
+    let report = apply_conformal_top_skin(&mut program, &mesh, &opts)
+        .expect("Fermat with central bolt hole should succeed");
+    assert_eq!(report.pattern_selected, "fermat");
+    assert!(report.conformal_paths_added > 0);
+
+    // Check EVERY conformal extrusion segment (sampled along segment, not just endpoints)
+    // never crosses inside the bolt hole interior!
+    for node in &program.nodes {
+        if let IRNode::Extrude(ep) = node {
+            if ep.provenance.source_tag == "conformal" {
+                for w in ep.points.windows(2) {
+                    let seg_l = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                    let steps = ((seg_l / 0.15).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let t = s as f64 / steps as f64;
+                        let x = w[0][0] + t * (w[1][0] - w[0][0]);
+                        let y = w[0][1] + t * (w[1][1] - w[0][1]);
+                        let r = x.hypot(y);
+                        assert!(
+                            r >= hole_r - 0.15,
+                            "Fermat conformal segment crossed bolt hole interior at ({:.2}, {:.2}), r={:.2}",
+                            x,
+                            y,
+                            r
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Fermat bumped surface with bolt hole failed verification:\n{}",
+        ver.summary()
+    );
+}
+
+#[test]
+fn test_streamline_on_closed_dome_no_double_printing() {
+    let machine = MachineProfile::bambu_p1s();
+    let z_dome = |x: f64, y: f64| -> f64 {
+        let r = (x.hypot(y) / 14.2).min(1.0);
+        4.0 + 1.0 * (0.5 * (1.0 + (PI * r).cos()))
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 48, 48, 0.0, z_dome);
+    let mut program = build_planar_block_program(machine, -12.0, 12.0, -12.0, 12.0, 5.0, 0.20, 0.0);
+
+    let mut opts = ConformalOptions::default();
+    opts.pattern = ConformalPattern::Streamline;
+    let report = apply_conformal_top_skin(&mut program, &mesh, &opts)
+        .expect("Streamline on closed dome should succeed");
+    assert_eq!(report.pattern_selected, "streamline");
+    assert!(report.conformal_paths_added > 0);
+
+    // Verify top-skin streamline total extruded length does not indicate 2x double-printing
+    // (top area ~24x24 = 576 mm^2, minus perimeter ~470 mm^2; at w0=0.42 mm single coverage is ~1120 mm).
+    let top_skin_len: f64 = program
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            IRNode::Extrude(ep) if ep.provenance.feature_id == "conformal_top_skin" => {
+                Some(ep.length())
+            }
+            _ => None,
+        })
+        .sum();
+    assert!(
+        top_skin_len > 200.0 && top_skin_len < 1500.0,
+        "Expected single-pass streamline coverage on 24x24 dome (200..1500 mm), got {:.1} mm (double-printing check)",
+        top_skin_len
+    );
+
+    let compiled = compile_program(&program, &CompileOptions::default());
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Streamline on closed dome failed verification:\n{}",
         ver.summary()
     );
 }
