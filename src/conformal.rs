@@ -964,7 +964,7 @@ fn extract_surface_regions(
         .map(|hits| vec![false; hits.len()])
         .collect();
 
-    let z_link_tol = (grid.step * options.max_slope_deg.to_radians().tan() * 2.0).max(0.35);
+    let z_link_tol = (grid.step * 2.8).max(0.85);
     let mut regions = Vec::new();
     let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
 
@@ -1038,7 +1038,8 @@ fn extract_surface_regions(
                 // strictly above `z_max + 0.35` are excluded.
                 let local_obs_z = build_local_obstacle_grid(grid, mesh, z_min, z_max);
 
-                // Apply morphological nozzle-envelope upper filter.
+                // Apply morphological nozzle-envelope upper filter (also caps internal micro-cliff
+                // slopes to `max_slope_deg` via smooth morphological dilation instead of punching holes).
                 let (z_printable, nozzle_clipped_cells) = apply_nozzle_envelope_filter(
                     grid,
                     &z_raw,
@@ -1046,6 +1047,7 @@ fn extract_surface_regions(
                     z_max,
                     &machine.printhead,
                     machine.nozzle_diameter,
+                    options.max_slope_deg,
                 );
 
                 let mut p_min = f64::INFINITY;
@@ -1170,9 +1172,11 @@ fn apply_nozzle_envelope_filter(
     z_region_max: f64,
     ph: &PrintheadEnvelope,
     nozzle_d: f64,
+    max_slope_deg: f64,
 ) -> (Vec<f64>, usize) {
     let tip_r = ph.tip_radius.max(nozzle_d * 1.1);
-    let tan_cone = ph.cone_angle_deg.to_radians().tan().max(0.15);
+    let tan_max_slope = max_slope_deg.clamp(5.0, 75.0).to_radians().tan();
+    let tan_cone = ph.cone_angle_deg.to_radians().tan().min(tan_max_slope).max(0.15);
     // Cap the external-obstacle clearance ramp slope so even across consecutive morph layers
     // (layer k-1 at uphill edge vs layer k at downhill edge within tip_radius), the flat
     // nozzle tip never scrapes the previous layer's ramp.
@@ -3129,11 +3133,15 @@ pub fn apply_conformal_top_skin(
 
     let (am_min, am_max) = aligned_mesh.bounds().unwrap();
     let step = options.grid_step_mm.clamp(0.10, 1.0);
-    let cos_max_slope = options.max_slope_deg.clamp(5.0, 75.0).to_radians().cos();
+    // Rasterize all upward-facing triangles (up to ~81 deg, unit_nz >= 0.15) so displaced
+    // textures with 40-75 deg micro-facets do not get Swiss-cheesed into holes; the
+    // morphological nozzle-envelope filter then smoothly dilates steep micro-cliffs to
+    // <= max_slope_deg and printhead cone clearance.
+    let min_upward_nz = 0.15;
 
     // Primitive 2: Multi-hit spatial heightfield + morphological nozzle-envelope filter.
     let mut grid = HeightfieldGrid::new(am_min, am_max, step);
-    grid.rasterize_mesh(&aligned_mesh, cos_max_slope);
+    grid.rasterize_mesh(&aligned_mesh, min_upward_nz);
 
     let regions = extract_surface_regions(&grid, &aligned_mesh, &program.machine, options);
     if regions.is_empty() {
