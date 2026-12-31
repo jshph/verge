@@ -662,3 +662,128 @@ M104 S215
         );
     }
 }
+
+#[test]
+fn test_conformal_nonplanar_layer_change_z_is_strictly_monotonic() {
+    let machine = MachineProfile::bambu_p1s();
+
+    let mut recipe = ProcessRecipe::default();
+    recipe.layer_height = SegmentValue::Scalar(0.20);
+    recipe.line_width = SegmentValue::Scalar(0.42);
+    recipe.print_speed = SegmentValue::Scalar(60.0);
+    recipe.fan_speed = 100.0;
+    recipe.nozzle_temp = 215.0;
+    recipe.bed_temp = 60.0;
+
+    let make_path = |pts: Vec<Vec3>, feat: &str, layer_idx: Option<usize>, role: Role| {
+        IRNode::Extrude(ExtrudePath::new(
+            pts,
+            role,
+            recipe.clone(),
+            Provenance::new(feat, layer_idx),
+            false,
+        ))
+    };
+
+    // Planar base layers interleaved with non-planar conformal paths whose Z oscillates:
+    // 0.20 -> 2.00 -> 2.17 -> 2.13 (dip) -> 2.20 (non-planar peak) -> 2.18 (dip) -> 2.40 (top)
+    let nodes = vec![
+        make_path(
+            vec![[-10.0, 0.0, 0.20], [10.0, 0.0, 0.20]],
+            "outer_wall",
+            Some(0),
+            Role::OuterWall,
+        ),
+        make_path(
+            vec![[-10.0, 0.0, 2.00], [10.0, 0.0, 2.00]],
+            "outer_wall",
+            Some(1),
+            Role::OuterWall,
+        ),
+        make_path(
+            vec![[-10.0, 1.0, 2.17], [0.0, 1.0, 2.16], [10.0, 1.0, 2.17]],
+            "top_surface",
+            Some(2),
+            Role::Optical,
+        ),
+        // Oscillates slightly downward (2.13 < 2.17): must NOT emit a backwards ;LAYER_CHANGE
+        make_path(
+            vec![[-10.0, 2.0, 2.13], [10.0, 2.0, 2.14]],
+            "top_surface",
+            Some(3),
+            Role::Optical,
+        ),
+        // Non-planar conformal pass rising from 2.16 up to 2.20 (z_max - z_min = 0.04 > 0.02 -> rep_z = 2.20)
+        make_path(
+            vec![[-10.0, 3.0, 2.16], [0.0, 3.0, 2.20], [10.0, 3.0, 2.17]],
+            "top_surface",
+            Some(4),
+            Role::Optical,
+        ),
+        // Oscillates downward again (2.18 < 2.20), even with layer_index = None: must NOT emit ;LAYER_CHANGE
+        make_path(
+            vec![[-10.0, 4.0, 2.18], [10.0, 4.0, 2.19]],
+            "top_surface",
+            None,
+            Role::Optical,
+        ),
+        // Top non-planar conformal pass reaching Z = 2.40
+        make_path(
+            vec![[-10.0, 5.0, 2.30], [0.0, 5.0, 2.40], [10.0, 5.0, 2.32]],
+            "top_surface",
+            Some(5),
+            Role::Optical,
+        ),
+    ];
+
+    let prog = Program::new(nodes, machine);
+    let mut opts = CompileOptions::default();
+    opts.enable_cooling_pass = false;
+    opts.enable_scarf_seam = false;
+    opts.enable_island_ordering = false;
+    let compiled = compile_program(&prog, &opts);
+
+    let mut layer_z_values: Vec<f64> = Vec::new();
+    let mut expect_z = false;
+    for line in &compiled.lines {
+        let trimmed = line.trim();
+        if trimmed == ";LAYER_CHANGE" {
+            assert!(
+                !expect_z,
+                "Consecutive ;LAYER_CHANGE without intervening ;Z: marker"
+            );
+            expect_z = true;
+        } else if expect_z {
+            let z_str = trimmed
+                .strip_prefix(";Z:")
+                .unwrap_or_else(|| panic!("Expected ;Z: right after ;LAYER_CHANGE, got `{trimmed}`"));
+            let z_val: f64 = z_str
+                .parse()
+                .unwrap_or_else(|e| panic!("Invalid ;Z: value `{z_str}`: {e}"));
+            layer_z_values.push(z_val);
+            expect_z = false;
+        }
+    }
+    assert!(!expect_z, "Dangling ;LAYER_CHANGE without ;Z:");
+
+    assert!(
+        layer_z_values.len() >= 5,
+        "Expected at least 5 monotonic ;LAYER_CHANGE markers (0.20, 2.00, 2.17, 2.20, 2.40), got {:?}",
+        layer_z_values
+    );
+
+    for pair in layer_z_values.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            ";LAYER_CHANGE ;Z: must be strictly monotonically increasing, got {:?}",
+            layer_z_values
+        );
+    }
+
+    let top_z = *layer_z_values.last().unwrap();
+    assert!(
+        (top_z - 2.40).abs() < 1e-3,
+        "Expected top ;Z: to reach 2.400 so OrcaSlicer slider reaches top layer, got {top_z:.3} in {:?}",
+        layer_z_values
+    );
+}

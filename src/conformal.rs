@@ -3238,6 +3238,13 @@ pub fn apply_conformal_top_skin(
         }
         report.nozzle_clipped_cells += region.nozzle_clipped_cells;
 
+        // Precompute 2D signed distance field (mm inward from region boundary / holes) so
+        // terrace removal can distinguish true exterior/hole boundary walls from interior
+        // terraced wall islands sitting on top of a raised bump.
+        let w0 = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
+        let valid_mask: Vec<bool> = region.z_printable.iter().map(|z| z.is_finite()).collect();
+        let sdf_2d = compute_distance_field(&grid, &valid_mask, None);
+
         // Primitive 3: Surgical terrace-cap replacement inside this region's XY footprint
         // and Z band `(z_start, region.z_max + 0.6 * default_lh]`.
         let z_replace_lo = z_start + 0.05;
@@ -3273,10 +3280,17 @@ pub fn apply_conformal_top_skin(
             let mut in_region = 0usize;
             let mut above_local_core = 0usize;
             let mut near_tall_rim = 0usize;
+            let mut near_boundary = 0usize;
+            let mut interior_terrace = 0usize;
             let mut total_pts = 0usize;
             for &p in &path.points {
                 total_pts += 1;
                 if let Some((ix, iy)) = grid.xy_to_cell(p[0], p[1]) {
+                    let c_self = iy * grid.nx + ix;
+                    let cell_sdf = sdf_2d[c_self];
+                    if !valid_mask[c_self] || cell_sdf <= 1.5 * w0 {
+                        near_boundary += 1;
+                    }
                     let mut adj_region = false;
                     let mut adj_tall_rim = false;
                     let mut local_z_min = f64::INFINITY;
@@ -3310,15 +3324,29 @@ pub fn apply_conformal_top_skin(
                         if local_z_min.is_finite() && p[2] > local_z_min - eff_skin_thickness + 0.05 {
                             above_local_core += 1;
                         }
+                        if valid_mask[c_self]
+                            && cell_sdf > 1.5 * w0
+                            && p[2] > region.z_min + 0.05
+                        {
+                            interior_terrace += 1;
+                        }
                     }
+                } else {
+                    near_boundary += 1;
                 }
             }
-            // Preserve vertical OuterWall/InnerWall shells that lie strictly below the local
-            // core surface `z_printable - eff_skin_thickness` (keeping exterior walls and
-            // bolt-hole bores intact); only replace horizontal infill or stepped terrace walls
-            // protruding above the local core.
+            // Preserve true exterior/hole boundary walls (`sdf_2d <= 1.5 * w0` or
+            // `z <= region.z_min + 0.05`) that lie strictly below the local core surface
+            // `z_printable - eff_skin_thickness`; replace horizontal infill, stepped walls
+            // protruding above the local core, and interior terraced wall islands sitting
+            // strictly inside the displaced region (`sdf_2d > 1.5 * w0`, `z > region.z_min + 0.05`).
+            let is_interior_terrace_wall =
+                near_boundary == 0 && interior_terrace * 2 >= total_pts;
             let should_replace = if is_wall {
-                total_pts > 0 && near_tall_rim == 0 && in_region * 2 >= total_pts && above_local_core > 0
+                total_pts > 0
+                    && near_tall_rim == 0
+                    && in_region * 2 >= total_pts
+                    && (above_local_core > 0 || is_interior_terrace_wall)
             } else {
                 total_pts > 0 && near_tall_rim == 0 && in_region * 2 >= total_pts
             };
@@ -3327,6 +3355,21 @@ pub fn apply_conformal_top_skin(
                 replaced_count += 1;
             }
         }
+
+        let is_wipe_passthrough = |node: &IRNode| -> bool {
+            matches!(
+                node,
+                IRNode::RawPassthrough { label, .. }
+                    if label.to_ascii_lowercase().contains("wipe")
+            )
+        };
+        let is_unretract_passthrough = |node: &IRNode| -> bool {
+            matches!(
+                node,
+                IRNode::RawPassthrough { label, .. }
+                    if label.to_ascii_lowercase().contains("unretract")
+            )
+        };
 
         // Also remove travel moves immediately preceding a removed extrude node.
         for n_idx in 0..program.nodes.len() {
@@ -3345,6 +3388,73 @@ pub fn apply_conformal_top_skin(
             }
         }
 
+        // Remove orphaned `RawPassthrough` ("wipe" / "unretract") nodes whose adjacent
+        // extrude or travel was removed, preventing double retracts/unretracts.
+        for n_idx in 0..program.nodes.len() {
+            if is_wipe_passthrough(&program.nodes[n_idx]) {
+                let prev_ext_kept = program.nodes[..n_idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, n)| match n {
+                        IRNode::Extrude(_) => Some(!removed_mask[i]),
+                        IRNode::Travel(_) => Some(false),
+                        _ if is_wipe_passthrough(n) => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let next_travel_or_ext_removed = program.nodes[(n_idx + 1)..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(off, n)| match n {
+                        IRNode::Travel(_) | IRNode::Extrude(_) => {
+                            Some(removed_mask[n_idx + 1 + off])
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                if !prev_ext_kept || next_travel_or_ext_removed {
+                    removed_mask[n_idx] = true;
+                }
+            }
+        }
+        for n_idx in 0..program.nodes.len() {
+            if is_unretract_passthrough(&program.nodes[n_idx]) {
+                let next_ext_kept = program.nodes[(n_idx + 1)..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(off, n)| match n {
+                        IRNode::Extrude(_) => Some(!removed_mask[n_idx + 1 + off]),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let prev_travel_or_wipe_removed = program.nodes[..n_idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, n)| match n {
+                        IRNode::Travel(_) => Some(removed_mask[i]),
+                        _ if is_wipe_passthrough(n) => Some(removed_mask[i]),
+                        IRNode::Extrude(_) => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let prev_wipe_removed = program.nodes[..n_idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, n)| match n {
+                        _ if is_wipe_passthrough(n) => Some(removed_mask[i]),
+                        IRNode::Extrude(_) => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                if !next_ext_kept || prev_travel_or_wipe_removed || prev_wipe_removed {
+                    removed_mask[n_idx] = true;
+                }
+            }
+        }
+
         report.terrace_paths_replaced += replaced_count;
 
         let mut retained: Vec<IRNode> = Vec::with_capacity(program.nodes.len());
@@ -3355,10 +3465,14 @@ pub fn apply_conformal_top_skin(
         }
 
         // Bug 6: Repair any kept TravelMove whose origin was orphaned by a removed node.
+        // Whenever a travel is rebuilt via `build_safe_travel` (which handles its own
+        // retract/unretract), also drop any immediately adjacent `RawPassthrough("wipe")`
+        // before it or `RawPassthrough("unretract")` after it.
         {
             let mut prev_end: Option<Vec3> = None;
             let mut max_z_so_far = 0.0_f64;
-            for node in &mut retained {
+            let mut rebuilt_indices: Vec<usize> = Vec::new();
+            for (idx, node) in retained.iter_mut().enumerate() {
                 match node {
                     IRNode::Extrude(p) if !p.points.is_empty() => {
                         for &pt in &p.points {
@@ -3380,11 +3494,43 @@ pub fn apply_conformal_top_skin(
                                     &machine,
                                     t.provenance.layer_index.unwrap_or(0),
                                 );
+                                rebuilt_indices.push(idx);
                             }
                         }
                         prev_end = Some(dest);
                     }
                     _ => {}
+                }
+            }
+            if !rebuilt_indices.is_empty() {
+                let mut drop_mask = vec![false; retained.len()];
+                for &idx in &rebuilt_indices {
+                    let mut j = idx;
+                    while j > 0 {
+                        j -= 1;
+                        if matches!(retained[j], IRNode::Extrude(_) | IRNode::Travel(_)) {
+                            break;
+                        }
+                        if is_wipe_passthrough(&retained[j]) {
+                            drop_mask[j] = true;
+                        }
+                    }
+                    for j in (idx + 1)..retained.len() {
+                        if matches!(retained[j], IRNode::Extrude(_) | IRNode::Travel(_)) {
+                            break;
+                        }
+                        if is_unretract_passthrough(&retained[j]) {
+                            drop_mask[j] = true;
+                        }
+                    }
+                }
+                if drop_mask.iter().any(|&d| d) {
+                    let mut idx = 0usize;
+                    retained.retain(|_| {
+                        let keep = !drop_mask[idx];
+                        idx += 1;
+                        keep
+                    });
                 }
             }
         }
@@ -3426,7 +3572,11 @@ pub fn apply_conformal_top_skin(
                             .unwrap_or(0),
                     };
                     let mut trim_start = ins_idx;
-                    while trim_start > 0 && matches!(retained[trim_start - 1], IRNode::Travel(_)) {
+                    while trim_start > 0
+                        && (matches!(retained[trim_start - 1], IRNode::Travel(_))
+                            || is_wipe_passthrough(&retained[trim_start - 1])
+                            || is_unretract_passthrough(&retained[trim_start - 1]))
+                    {
                         trim_start -= 1;
                     }
                     if trim_start < ins_idx {
@@ -3476,6 +3626,9 @@ pub fn apply_conformal_top_skin(
                         band_nodes.push(IRNode::Extrude(ep));
                     }
 
+                    let has_later_extrude = retained[ins_idx..]
+                        .iter()
+                        .any(|n| matches!(n, IRNode::Extrude(_)));
                     if let Some(prev) = last_pos {
                         let next_target = retained[ins_idx..].iter().find_map(|n| match n {
                             IRNode::Extrude(p) if !p.points.is_empty() => Some(p.start()),
@@ -3483,9 +3636,6 @@ pub fn apply_conformal_top_skin(
                             IRNode::Macro(_) | IRNode::RawPassthrough { .. } => None,
                             _ => None,
                         });
-                        let has_later_extrude = retained[ins_idx..]
-                            .iter()
-                            .any(|n| matches!(n, IRNode::Extrude(_)));
                         if has_later_extrude {
                             if let Some(next_start) = next_target {
                                 if dist3(prev, next_start) > 1e-4 {
@@ -3504,7 +3654,17 @@ pub fn apply_conformal_top_skin(
                         }
                     }
 
-                    let tail = retained.split_off(ins_idx);
+                    let mut tail = retained.split_off(ins_idx);
+                    let mut tail_skip = 0usize;
+                    while tail_skip < tail.len()
+                        && (is_unretract_passthrough(&tail[tail_skip])
+                            || (!has_later_extrude && is_wipe_passthrough(&tail[tail_skip])))
+                    {
+                        tail_skip += 1;
+                    }
+                    if tail_skip > 0 {
+                        tail.drain(0..tail_skip);
+                    }
                     retained.extend(band_nodes);
                     retained.extend(tail);
                 }
@@ -3583,10 +3743,7 @@ pub fn apply_conformal_top_skin(
             report.pattern_selected = selected_pattern.as_str().to_string();
         }
 
-        let w0 = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
         let perim_count = options.conformal_perimeters.min(3);
-        let valid_mask: Vec<bool> = region.z_printable.iter().map(|z| z.is_finite()).collect();
-        let sdf_2d = compute_distance_field(&grid, &valid_mask, None);
 
         // Extract conformal boundary & hole perimeter loops at `d = (0.5 + p) * w0` inward from
         // the true boundary (which sits at `sdf_2d == 0.5 * grid.step` between invalid and valid cell centers).
@@ -3736,6 +3893,8 @@ pub fn apply_conformal_top_skin(
                     }
                 }
             } else {
+                // `Role::Optical` maps to `;TYPE:Top surface` in OrcaSlicer Preview while
+                // preserving `is_visible_surface() == true` and `feature_id == "conformal_top_skin"`.
                 match selected_pattern {
                     ConformalPattern::Aligned | ConformalPattern::Auto => {
                         for &seg in &top_aligned_segs {
@@ -3749,7 +3908,7 @@ pub fn apply_conformal_top_skin(
                                 &base_recipe,
                                 &machine,
                                 options,
-                                Role::Texture,
+                                Role::Optical,
                                 "conformal_top_skin",
                                 max_layer_index,
                                 skin_speed,
@@ -3775,7 +3934,7 @@ pub fn apply_conformal_top_skin(
                                 &base_recipe,
                                 &machine,
                                 options,
-                                Role::Texture,
+                                Role::Optical,
                                 "conformal_top_skin",
                                 max_layer_index,
                                 skin_speed,
@@ -3801,7 +3960,7 @@ pub fn apply_conformal_top_skin(
                                 &base_recipe,
                                 &machine,
                                 options,
-                                Role::Texture,
+                                Role::Optical,
                                 "conformal_top_skin",
                                 max_layer_index,
                                 skin_speed,
@@ -3827,7 +3986,7 @@ pub fn apply_conformal_top_skin(
                                 &base_recipe,
                                 &machine,
                                 options,
-                                Role::Texture,
+                                Role::Optical,
                                 "conformal_top_skin",
                                 max_layer_index,
                                 skin_speed,

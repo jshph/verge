@@ -1234,3 +1234,262 @@ fn test_streamline_on_closed_dome_no_double_printing() {
         ver.summary()
     );
 }
+
+#[test]
+fn test_orca_passthrough_wipe_unretract_and_interior_wall_terrace_cleanup() {
+    use verge::ir::TravelMove;
+
+    let machine = MachineProfile::bambu_p1s();
+    // Raised smooth bump on a flat 2.20 mm tile (2.20..3.00 mm), mimicking OrcaSlicer 2.5.4
+    // Texture Displacement where Orca slices interior bump slices as OuterWall terrace islands.
+    let z_bump = |x: f64, y: f64| -> f64 {
+        let r = x.hypot(y);
+        if r < 6.0 {
+            2.20 + 0.80 * (0.5 * (1.0 + (PI * r / 6.0).cos()))
+        } else {
+            2.20
+        }
+    };
+    let mesh = build_heightfield_block_mesh(-12.0, 12.0, -12.0, 12.0, 48, 48, 0.0, z_bump);
+
+    let lh = 0.20;
+    let mut program =
+        build_planar_block_program(machine.clone(), -12.0, 12.0, -12.0, 12.0, 2.20, lh, 0.0);
+
+    let make_no_retract_travel = |from: Vec3, to: Vec3, feat: &str, layer_idx: usize| TravelMove {
+        points: vec![from, to],
+        role: Role::Travel,
+        speed: 200.0,
+        retract: false,
+        retract_distance: 0.0,
+        retract_speed: 30.0,
+        unretract_speed: 30.0,
+        unretract_extra: 0.0,
+        wipe_points: None,
+        wipe_while_retracting: false,
+        provenance: Provenance::new(feat, Some(layer_idx)),
+    };
+
+    // Insert a valid low-Z wipe -> travel -> unretract pair between two kept base-layer extrudes
+    // to verify untouched layers keep their passthrough pairs intact.
+    if let Some(insert_pos) = program.nodes.iter().position(|n| {
+        matches!(
+            n,
+            IRNode::Extrude(ep) if ep.provenance.layer_index == Some(2)
+        )
+    }) {
+        let prev_end = program.nodes[..insert_pos]
+            .iter()
+            .rev()
+            .find_map(|n| match n {
+                IRNode::Extrude(ep) => Some(ep.end()),
+                _ => None,
+            })
+            .unwrap();
+        let next_start = match &program.nodes[insert_pos] {
+            IRNode::Extrude(ep) => ep.start(),
+            _ => unreachable!(),
+        };
+        let tr = make_no_retract_travel(prev_end, next_start, "kept_base_travel", 2);
+        let injected = vec![
+            IRNode::RawPassthrough {
+                lines: vec![format!(
+                    "G1 X{:.3} Y{:.3} E-0.8000 F1800",
+                    prev_end[0] + 0.5,
+                    prev_end[1]
+                )],
+                label: "wipe".to_string(),
+            },
+            IRNode::Travel(tr),
+            IRNode::RawPassthrough {
+                lines: vec!["G1 E0.8000 F1800".to_string()],
+                label: "unretract".to_string(),
+            },
+        ];
+        let tail = program.nodes.split_off(insert_pos);
+        program.nodes.extend(injected);
+        program.nodes.extend(tail);
+    }
+
+    // Append OrcaSlicer-style interior planar OuterWall & Infill terrace islands at Z = 2.40, 2.60, 2.80
+    // wrapped in RawPassthrough("wipe") + Travel + RawPassthrough("unretract") nodes.
+    let mut recipe = ProcessRecipe::for_material(&machine.material);
+    recipe.line_width = verge::ir::SegmentValue::Scalar(0.42);
+    recipe.layer_height = verge::ir::SegmentValue::Scalar(lh);
+    recipe.print_speed = verge::ir::SegmentValue::Scalar(60.0);
+    recipe.wipe_distance = 1.0;
+
+    let mut prev_pos = program
+        .nodes
+        .iter()
+        .rev()
+        .find_map(|n| match n {
+            IRNode::Extrude(ep) => Some(ep.end()),
+            _ => None,
+        })
+        .unwrap();
+
+    for (idx, &(z_terrace, radius)) in [(2.40_f64, 4.2_f64), (2.60, 3.0), (2.80, 1.8)]
+        .iter()
+        .enumerate()
+    {
+        let layer_idx = 11 + idx;
+        let ring_xy = circle_xy(0.0, 0.0, radius, 24);
+        let ring_pts: Vec<Vec3> = ring_xy.iter().map(|&p| [p[0], p[1], z_terrace]).collect();
+        let wall_path = ExtrudePath::new(
+            ring_pts,
+            Role::OuterWall,
+            recipe.clone(),
+            Provenance::new("terrace_island_wall", Some(layer_idx)),
+            true,
+        );
+        let wall_start = wall_path.start();
+        let wall_end = wall_path.end();
+
+        // Wipe after previous path -> Travel -> Unretract -> Interior OuterWall terrace island
+        program.nodes.push(IRNode::RawPassthrough {
+            lines: vec![format!(
+                "G1 X{:.3} Y{:.3} E-0.8000 F1800",
+                prev_pos[0], prev_pos[1]
+            )],
+            label: "wipe".to_string(),
+        });
+        let tr_wall = make_no_retract_travel(prev_pos, wall_start, "terrace_travel", layer_idx);
+        program.nodes.push(IRNode::Travel(tr_wall));
+        program.nodes.push(IRNode::RawPassthrough {
+            lines: vec!["G1 E0.8000 F1800".to_string()],
+            label: "unretract".to_string(),
+        });
+        program.nodes.push(IRNode::Extrude(wall_path));
+        prev_pos = wall_end;
+
+        // Interior infill line inside the terrace island
+        let infill_path = ExtrudePath::new(
+            vec![
+                [-0.5 * radius, 0.0, z_terrace],
+                [0.5 * radius, 0.0, z_terrace],
+            ],
+            Role::Infill,
+            recipe.clone(),
+            Provenance::new("terrace_island_infill", Some(layer_idx)),
+            false,
+        );
+        let inf_start = infill_path.start();
+        let inf_end = infill_path.end();
+        program.nodes.push(IRNode::RawPassthrough {
+            lines: vec![format!(
+                "G1 X{:.3} Y{:.3} E-0.8000 F1800",
+                prev_pos[0], prev_pos[1]
+            )],
+            label: "wipe".to_string(),
+        });
+        let tr_inf = make_no_retract_travel(prev_pos, inf_start, "terrace_travel", layer_idx);
+        program.nodes.push(IRNode::Travel(tr_inf));
+        program.nodes.push(IRNode::RawPassthrough {
+            lines: vec!["G1 E0.8000 F1800".to_string()],
+            label: "unretract".to_string(),
+        });
+        program.nodes.push(IRNode::Extrude(infill_path));
+        prev_pos = inf_end;
+    }
+
+    let report = apply_conformal_top_skin(&mut program, &mesh, &ConformalOptions::default())
+        .expect("conformal top skin with passthrough wipe/unretract and interior wall islands should succeed");
+    assert!(report.conformal_paths_added > 0);
+
+    // 1. All interior planar OuterWall terrace islands must be replaced!
+    let remaining_terrace_walls = program
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n,
+                IRNode::Extrude(ep) if ep.provenance.feature_id == "terrace_island_wall"
+            )
+        })
+        .count();
+    assert_eq!(
+        remaining_terrace_walls, 0,
+        "Expected all interior planar OuterWall terrace islands on the bump to be replaced"
+    );
+
+    // 2. Exterior vertical boundary walls below the skin must remain intact.
+    let kept_exterior_walls = program
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n,
+                IRNode::Extrude(ep)
+                    if ep.provenance.feature_id == "outer_wall"
+                        && ep.points.iter().all(|p| p[2] <= 1.85)
+            )
+        })
+        .count();
+    assert!(
+        kept_exterior_walls >= 5,
+        "Expected exterior vertical OuterWall layers to remain intact, found {}",
+        kept_exterior_walls
+    );
+
+    // 3. Zero orphaned passthrough wipe/unretract nodes remain!
+    // Only the single untouched low-Z wipe/unretract pair should survive, and every surviving
+    // wipe must be paired with a following Travel + unretract (never orphaned).
+    let mut wipe_count = 0usize;
+    let mut unretract_count = 0usize;
+    for (idx, node) in program.nodes.iter().enumerate() {
+        if let IRNode::RawPassthrough { label, .. } = node {
+            let lower = label.to_ascii_lowercase();
+            if lower.contains("wipe") {
+                wipe_count += 1;
+                assert!(
+                    idx > 0 && matches!(program.nodes[idx - 1], IRNode::Extrude(_)),
+                    "Orphaned wipe passthrough at node {}: not preceded by Extrude",
+                    idx
+                );
+                assert!(
+                    matches!(program.nodes.get(idx + 1), Some(IRNode::Travel(_))),
+                    "Orphaned wipe passthrough at node {}: not followed by Travel",
+                    idx
+                );
+            } else if lower.contains("unretract") {
+                unretract_count += 1;
+                assert!(
+                    idx > 0 && matches!(program.nodes[idx - 1], IRNode::Travel(_)),
+                    "Orphaned unretract passthrough at node {}: not preceded by Travel",
+                    idx
+                );
+                assert!(
+                    matches!(program.nodes.get(idx + 1), Some(IRNode::Extrude(_))),
+                    "Orphaned unretract passthrough at node {}: not followed by Extrude",
+                    idx
+                );
+            }
+        }
+    }
+    assert_eq!(
+        wipe_count, 1,
+        "Expected only the 1 untouched base-layer wipe passthrough to remain, got {}",
+        wipe_count
+    );
+    assert_eq!(
+        unretract_count, 1,
+        "Expected only the 1 untouched base-layer unretract passthrough to remain, got {}",
+        unretract_count
+    );
+
+    // 4. Conformal top-skin fill must emit `;TYPE:Top surface` in compiled G-code for OrcaSlicer Preview.
+    let compiled = compile_program(&program, &CompileOptions::default());
+    assert!(
+        compiled.gcode.contains(";TYPE:Top surface"),
+        "Expected conformal top skin fill to emit ;TYPE:Top surface for OrcaSlicer Preview"
+    );
+
+    // 5. Physical verifier must pass with 0 errors.
+    let ver = verify_program(&program, Some(&compiled), None);
+    assert!(
+        ver.ok && ver.errors.is_empty(),
+        "Conformal program with passthrough wipe/unretract + interior wall islands failed verification:\n{}",
+        ver.summary()
+    );
+}

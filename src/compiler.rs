@@ -2313,8 +2313,8 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
     let mut cur_pa: Option<f64> = None;
     let mut cur_feedrate: Option<f64> = None;
     let mut cur_pos: Option<Vec3> = None;
-    let mut cur_layer_z: Option<f64> = None;
-    let mut cur_layer_idx: Option<usize> = None;
+    let mut last_emitted_layer_z: Option<f64> = None;
+    let mut last_layer_idx: Option<usize> = None;
     let mut cur_orca_type: Option<&'static str> = None;
     let mut cur_orca_height: Option<f64> = None;
     let mut cur_orca_width: Option<f64> = None;
@@ -2334,17 +2334,31 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                 }
 
                 // OrcaSlicer / PrusaSlicer previewer compatibility comments.
-                let z_rep = path.points[path.points.len() / 2][2];
-                let is_new_layer = match path.provenance.layer_index {
-                    Some(li) => cur_layer_idx != Some(li),
-                    None => cur_layer_z.map_or(true, |pz| (z_rep - pz).abs() > 0.02),
+                // OrcaSlicer's Preview layer slider expects `;LAYER_CHANGE` + `;Z:` to be
+                // monotonically increasing; non-planar conformal passes can oscillate in Z
+                // across adjacent paths, so only emit a new layer block when `rep_z` is
+                // strictly higher than `last_emitted_layer_z + 0.02`.
+                let (z_min, z_max) = path.points.iter().fold(
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    |(lo, hi), p| (lo.min(p[2]), hi.max(p[2])),
+                );
+                let rep_z = if z_max > z_min + 0.02 {
+                    z_max
+                } else {
+                    path.points[0][2]
                 };
+                let layer_idx_changed = match path.provenance.layer_index {
+                    Some(li) => last_layer_idx != Some(li),
+                    None => true,
+                };
+                let is_new_layer = layer_idx_changed
+                    && last_emitted_layer_z.map_or(true, |prev_z| rep_z > prev_z + 0.02);
                 if is_new_layer {
                     emit(&mut lines, &mut provenance_map, ";LAYER_CHANGE".into(), prov);
                     emit(
                         &mut lines,
                         &mut provenance_map,
-                        format!(";Z:{:.3}", z_rep),
+                        format!(";Z:{:.3}", rep_z),
                         prov,
                     );
                     let layer_h = path.recipe.layer_height.mean();
@@ -2354,8 +2368,8 @@ pub fn compile_program(program: &Program, opts: &CompileOptions) -> CompiledProg
                         format!(";HEIGHT:{:.3}", layer_h),
                         prov,
                     );
-                    cur_layer_z = Some(z_rep);
-                    cur_layer_idx = path.provenance.layer_index;
+                    last_emitted_layer_z = Some(rep_z);
+                    last_layer_idx = path.provenance.layer_index;
                     cur_orca_height = Some(layer_h);
                 }
                 let orc_type = path_to_orca_type(path);
