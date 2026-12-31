@@ -51,7 +51,7 @@ jobs:
           key: cli-${{ matrix.target }}
 
       - name: Build verge CLI
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin verge
+        run: cargo build --release --target ${{ matrix.target }} --bin verge
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'

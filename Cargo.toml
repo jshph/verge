@@ -6,7 +6,6 @@ description = "Fast G-code safety linter, OrcaSlicer/PrusaSlicer post-processor,
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jshph/verge"
-homepage = "https://github.com/jshph/verge"
 keywords = ["3d-printing", "gcode", "additive-manufacturing", "toolpath", "robotics"]
 categories = ["command-line-utilities", "science::robotics", "simulation"]
 exclude = ["crates/", "docs/", "examples/"]
