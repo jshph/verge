@@ -2823,6 +2823,9 @@ struct DepGrid {
     ny: usize,
     z_dep: Vec<f64>,
     tip_offsets: Vec<(isize, isize)>,
+    shroud_offsets: Vec<(isize, isize, f64)>,
+    min_shroud_clear: f64,
+    outside_max_z: f64,
 }
 
 impl DepGrid {
@@ -2850,7 +2853,49 @@ impl DepGrid {
             ny,
             z_dep: vec![f64::NEG_INFINITY; nx * ny],
             tip_offsets,
+            shroud_offsets: Vec::new(),
+            min_shroud_clear: f64::INFINITY,
+            outside_max_z: f64::NEG_INFINITY,
         }
+    }
+
+    fn with_shroud(grid: &HeightfieldGrid, tip_r_eff: f64, machine: &MachineProfile) -> Self {
+        let travel_tip_r = (tip_r_eff - 0.15).max(machine.printhead.tip_radius + 0.45);
+        let mut dep = Self::new(grid, travel_tip_r);
+        let cell = dep.cell;
+        let ph = &machine.printhead;
+        let tan_cone = ph.cone_angle_deg.to_radians().tan().max(1e-3);
+        let cone_outer_r = ph.tip_radius + ph.shroud_clearance_z / tan_cone;
+        let near_r = ph.shroud_radius.min((cone_outer_r + 1.5).max(6.0));
+
+        let mut push_ring = |r_max: f64, r_min: f64, stride: isize| {
+            let r_cells = (r_max / cell).ceil() as isize;
+            let mut dy = -r_cells;
+            while dy <= r_cells {
+                let mut dx = -r_cells;
+                while dx <= r_cells {
+                    let r = ((dx * dx + dy * dy) as f64).sqrt() * cell;
+                    if r > r_min && r <= r_max + 1e-6 {
+                        // Conservative clearance vs verifier's `ph.clearance_z(r) + 0.25`.
+                        let cz = ph.clearance_z((r - cell).max(0.0)) + 0.15;
+                        dep.shroud_offsets.push((dx, dy, cz));
+                    }
+                    dx += stride;
+                }
+                dy += stride;
+            }
+        };
+        push_ring(near_r, ph.tip_radius, 1);
+        if ph.shroud_radius > near_r + cell {
+            let stride_far = (1.0 / cell).round().max(2.0) as isize;
+            push_ring(ph.shroud_radius, near_r, stride_far);
+        }
+        dep.min_shroud_clear = dep
+            .shroud_offsets
+            .iter()
+            .map(|&(_, _, cz)| cz)
+            .fold(f64::INFINITY, f64::min);
+        dep
     }
 
     #[inline]
@@ -2882,6 +2927,8 @@ impl DepGrid {
                 if z > self.z_dep[idx] {
                     self.z_dep[idx] = z;
                 }
+            } else if z > self.outside_max_z {
+                self.outside_max_z = z;
             }
         }
     }
@@ -2897,6 +2944,8 @@ impl DepGrid {
                 if p[2] > self.z_dep[idx] {
                     self.z_dep[idx] = p[2];
                 }
+            } else if p[2] > self.outside_max_z {
+                self.outside_max_z = p[2];
             }
             return;
         }
@@ -2929,6 +2978,103 @@ impl DepGrid {
             }
         }
         z_max
+    }
+
+    #[inline]
+    fn min_shroud_safe_z(&self, x: f64, y: f64) -> f64 {
+        if self.shroud_offsets.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        let Some((ix, iy)) = self.xy_to_cell(x, y) else {
+            return f64::INFINITY;
+        };
+        let mut req_z = f64::NEG_INFINITY;
+        for &(dx, dy, cz) in &self.shroud_offsets {
+            let nx_i = ix as isize + dx;
+            let ny_i = iy as isize + dy;
+            if nx_i >= 0
+                && (nx_i as usize) < self.nx
+                && ny_i >= 0
+                && (ny_i as usize) < self.ny
+            {
+                let zv = self.z_dep[ny_i as usize * self.nx + nx_i as usize];
+                if zv.is_finite() {
+                    let needed = zv - cz;
+                    if needed > req_z {
+                        req_z = needed;
+                    }
+                }
+            }
+        }
+        req_z
+    }
+
+    /// Check if a direct 3D travel segment `[a, b]` clears both nozzle tip and shroud/cone.
+    fn is_direct_segment_clear(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        default_lh: f64,
+        running_max_z: f64,
+    ) -> bool {
+        let min_z = a[2].min(b[2]);
+        if self.outside_max_z.is_finite() && self.outside_max_z > min_z + self.min_shroud_clear {
+            return false;
+        }
+        let xy_len = dist2([a[0], a[1]], [b[0], b[1]]);
+        let steps = ((xy_len / 0.25).ceil() as usize).max(1);
+        let tip_margin = 0.5 * default_lh - 0.018;
+        let check_shroud = running_max_z > min_z + self.min_shroud_clear;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            let z = a[2] + t * (b[2] - a[2]);
+            if self.xy_to_cell(x, y).is_none() {
+                return false;
+            }
+            if self.max_z_in_tip(x, y) > z + tip_margin {
+                return false;
+            }
+            if check_shroud && running_max_z > z + self.min_shroud_clear {
+                if self.min_shroud_safe_z(x, y) > z - 0.04 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Query `(max_tip_obs_z, max_shroud_req_z)` along the 2D line from `a` to `b`.
+    fn query_segment_clearance(&self, a: Vec3, b: Vec3, running_max_z: f64) -> (f64, f64) {
+        let min_z = a[2].min(b[2]);
+        if self.outside_max_z.is_finite() && self.outside_max_z > min_z + self.min_shroud_clear {
+            return (running_max_z, running_max_z);
+        }
+        let xy_len = dist2([a[0], a[1]], [b[0], b[1]]);
+        let steps = ((xy_len / 0.25).ceil() as usize).max(1);
+        let check_shroud = running_max_z > min_z + self.min_shroud_clear;
+        let mut max_tip = f64::NEG_INFINITY;
+        let mut max_shroud = f64::NEG_INFINITY;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            if self.xy_to_cell(x, y).is_none() {
+                return (running_max_z, running_max_z);
+            }
+            let zt = self.max_z_in_tip(x, y);
+            if zt > max_tip {
+                max_tip = zt;
+            }
+            if check_shroud {
+                let zs = self.min_shroud_safe_z(x, y);
+                if zs > max_shroud {
+                    max_shroud = zs;
+                }
+            }
+        }
+        (max_tip, max_shroud)
     }
 }
 
@@ -3071,6 +3217,13 @@ fn compute_stroke_self_traps(
     (self_traps_fwd, self_traps_rev)
 }
 
+/// Safe Z-clearance margin above a conformal sample `(lh, default_lh)` matching both
+/// extrusion (`+0.5*lh + 0.02`) and travel (`+0.5*default_lh`) verifier tolerances.
+#[inline]
+fn tip_ceil_margin(lh: f64, default_lh: f64) -> f64 {
+    (0.5 * lh - 0.002).min(0.5 * default_lh - 0.022).max(0.018)
+}
+
 fn make_sched_stroke(
     id: u32,
     ep: ExtrudePath,
@@ -3086,19 +3239,19 @@ fn make_sched_stroke(
 
     if !ep.points.is_empty() {
         let lh0 = ep.recipe.layer_height.at(0);
-        let eff_lh0 = lh0.min(default_lh);
+        let m0 = tip_ceil_margin(lh0, default_lh);
         let p0 = ep.points[0];
         z_min = z_min.min(p0[2]);
         z_max = z_max.max(p0[2]);
-        lh_min = lh_min.min(eff_lh0);
-        samples.push((p0[0], p0[1], p0[2], p0[2] + 0.5 * eff_lh0 - 0.018, 0.0));
+        lh_min = lh_min.min(m0);
+        samples.push((p0[0], p0[1], p0[2], p0[2] + m0, 0.0));
 
         for e in 0..ep.points.len().saturating_sub(1) {
             let a = ep.points[e];
             let b = ep.points[e + 1];
             let lh = ep.recipe.layer_height.at(e);
-            let eff_lh = lh.min(default_lh);
-            lh_min = lh_min.min(eff_lh);
+            let m_e = tip_ceil_margin(lh, default_lh);
+            lh_min = lh_min.min(m_e);
             let seg_l = dist3(a, b);
             let n_sub = ((seg_l / 0.30).ceil() as usize).max(1);
             for k in 1..=n_sub {
@@ -3109,7 +3262,7 @@ fn make_sched_stroke(
                 let s = arc_s + t * seg_l;
                 z_min = z_min.min(z);
                 z_max = z_max.max(z);
-                samples.push((x, y, z, z + 0.5 * eff_lh - 0.018, s));
+                samples.push((x, y, z, z + m_e, s));
             }
             arc_s += seg_l;
         }
@@ -3127,9 +3280,15 @@ fn make_sched_stroke(
     cells.sort_unstable();
     cells.dedup();
 
-    let lh_min_clean = if lh_min.is_finite() { lh_min } else { 0.15 };
-    let (self_traps_fwd, self_traps_rev) =
-        compute_stroke_self_traps(&samples, z_min, z_max, lh_min_clean, tip_r_eff, ep.closed);
+    let margin_min_clean = if lh_min.is_finite() { lh_min } else { 0.05 };
+    let (self_traps_fwd, self_traps_rev) = compute_stroke_self_traps(
+        &samples,
+        z_min,
+        z_max,
+        2.0 * margin_min_clean,
+        tip_r_eff,
+        ep.closed,
+    );
 
     SchedStroke {
         id,
@@ -3137,7 +3296,7 @@ fn make_sched_stroke(
         samples,
         z_min,
         z_max,
-        lh_min: lh_min_clean,
+        lh_min: margin_min_clean,
         cells,
         self_traps_fwd,
         self_traps_rev,
@@ -3181,44 +3340,52 @@ fn try_stitch_serpentine(
     let a = prev.end();
     let b = next.start();
     let d_xy = dist2([a[0], a[1]], [b[0], b[1]]);
-    if d_xy > 2.2 * w0 || (b[2] - a[2]).abs() > 0.5 * h_max {
+    let max_stitch_xy = if !prev.role.is_visible_surface() {
+        2.8 * w0
+    } else {
+        2.2 * w0
+    };
+    if d_xy > max_stitch_xy || (b[2] - a[2]).abs() > 0.5 * h_max {
         return false;
     }
 
-    // Verify bridge segment stays inside valid surface (`fill_inset` so turnarounds never
-    // cross conformal perimeter rings) and collision-free against dep & rem_grid.
-    let steps = ((d_xy / (0.5 * grid.step)).ceil() as usize).max(2);
+    let ds = dist3(a, b);
     let prev_n_seg = prev.points.len().saturating_sub(1);
     let lh_bridge = (0.5
         * (prev.recipe.layer_height.at(prev_n_seg.saturating_sub(1))
             + next.recipe.layer_height.at(0)))
     .clamp(h_min, h_max);
-    let eff_lh_bridge = lh_bridge.min(default_lh);
-    for s in 1..steps {
-        let t = s as f64 / steps as f64;
-        let x = a[0] + t * (b[0] - a[0]);
-        let y = a[1] + t * (b[1] - a[1]);
-        let z = a[2] + t * (b[2] - a[2]);
-        let inside = is_inside_inset_mask(grid, z_printable, x, y, fill_inset);
-        if !inside {
-            return false;
-        }
-        if dep.max_z_in_tip(x, y) > z + 0.5 * eff_lh_bridge - 0.018 {
-            return false;
-        }
-        if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
-            for &(dx, dy) in &dep.tip_offsets {
-                let nx_i = ix as isize + dx;
-                let ny_i = iy as isize + dy;
-                if nx_i >= 0
-                    && (nx_i as usize) < dep.nx
-                    && ny_i >= 0
-                    && (ny_i as usize) < dep.ny
-                {
-                    let cidx = ny_i as usize * dep.nx + nx_i as usize;
-                    for &(_, q_ceil) in &rem_grid[cidx] {
-                        if z > q_ceil {
-                            return false;
+    // Verify bridge segment stays inside valid surface (`fill_inset` so turnarounds never
+    // cross conformal perimeter rings) and collision-free against dep & rem_grid.
+    if ds >= 0.05 {
+        let steps = ((d_xy / (0.5 * grid.step)).ceil() as usize).max(2);
+        let bridge_margin = tip_ceil_margin(lh_bridge, default_lh);
+        for s in 1..steps {
+            let t = s as f64 / steps as f64;
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            let z = a[2] + t * (b[2] - a[2]);
+            let inside = is_inside_inset_mask(grid, z_printable, x, y, fill_inset);
+            if !inside {
+                return false;
+            }
+            if dep.max_z_in_tip(x, y) > z + bridge_margin {
+                return false;
+            }
+            if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
+                for &(dx, dy) in &dep.tip_offsets {
+                    let nx_i = ix as isize + dx;
+                    let ny_i = iy as isize + dy;
+                    if nx_i >= 0
+                        && (nx_i as usize) < dep.nx
+                        && ny_i >= 0
+                        && (ny_i as usize) < dep.ny
+                    {
+                        let cidx = ny_i as usize * dep.nx + nx_i as usize;
+                        for &(_, q_ceil) in &rem_grid[cidx] {
+                            if z > q_ceil {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -3259,7 +3426,6 @@ fn try_stitch_serpentine(
     let q_next = stadium_area_mm2(next_lw_first, next_lh_first) * flow_ratio_next * next_spd_first;
 
     let max_slew = 1.8 * machine.extruder.max_flow_slew_rate;
-    let ds = dist3(a, b);
 
     if ds < 0.05 {
         let dt = machine.flow_slew_time_constant_s().max(1e-3);
@@ -3383,7 +3549,7 @@ fn schedule_conformal_layer(
         // Global lower bound on remaining tip_ceil to fast-path strokes that cannot trap anything.
         let mut global_min_ceil = f64::INFINITY;
         for st in active.iter().flatten() {
-            global_min_ceil = global_min_ceil.min(st.z_min + 0.5 * st.lh_min - 0.018);
+            global_min_ceil = global_min_ceil.min(st.z_min + st.lh_min);
         }
 
         // Find the best unblocked stroke (nearest neighbor to `cur_pos`, or lowest `z_min` initially).
@@ -3409,14 +3575,16 @@ fn schedule_conformal_layer(
             let feat_penalty = if last_feat == Some(st.ep.provenance.feature_id.as_str()) {
                 0.0
             } else {
-                2.0
+                4.0
             };
             let (cand_score, cand_rev) = if let Some(cp) = cur_pos {
                 let mut s_best = f64::INFINITY;
                 let mut r_best = false;
                 if fwd_ok {
                     let s_pt = st.ep.start();
-                    let d_xy = dist2([cp[0], cp[1]], [s_pt[0], s_pt[1]]) + feat_penalty;
+                    let d_xy = dist2([cp[0], cp[1]], [s_pt[0], s_pt[1]])
+                        + 2.5 * (s_pt[2] - cp[2]).abs()
+                        + feat_penalty;
                     if d_xy < s_best {
                         s_best = d_xy;
                         r_best = false;
@@ -3424,7 +3592,9 @@ fn schedule_conformal_layer(
                 }
                 if rev_ok {
                     let e_pt = st.ep.end();
-                    let d_xy = dist2([cp[0], cp[1]], [e_pt[0], e_pt[1]]) + feat_penalty;
+                    let d_xy = dist2([cp[0], cp[1]], [e_pt[0], e_pt[1]])
+                        + 2.5 * (e_pt[2] - cp[2]).abs()
+                        + feat_penalty;
                     if d_xy < s_best {
                         s_best = d_xy;
                         r_best = true;
@@ -3560,19 +3730,26 @@ fn schedule_conformal_layer(
         // Cycle-breaking path: all remaining strokes are mutually blocked.
         // Split ONLY strokes crossing the adaptive Z-cut above `z_floor`.
         let mut z_floor = f64::INFINITY;
-        let mut lh_floor = h_max;
         for st in active.iter().flatten() {
             if st.z_min < z_floor {
                 z_floor = st.z_min;
             }
         }
+        let mut margin_floor = f64::INFINITY;
         for st in active.iter().flatten() {
-            if st.z_min <= z_floor + 0.08 {
-                lh_floor = lh_floor.min(st.lh_min);
+            if st.z_min <= z_floor + 0.10 {
+                for &(_, _, z, ceil, _) in &st.samples {
+                    if z <= z_floor + 0.10 {
+                        margin_floor = margin_floor.min(ceil - z);
+                    }
+                }
             }
         }
-        let adaptive_band =
-            (0.5 * lh_floor.min(default_lh).clamp(h_min, h_max) - 0.022).clamp(0.020, 0.080);
+        let adaptive_band = if margin_floor.is_finite() {
+            (margin_floor - 0.004).clamp(0.018, 0.080)
+        } else {
+            0.050
+        };
         let z_cut = z_floor + adaptive_band;
 
         let mut did_split = false;
@@ -3880,6 +4057,206 @@ fn build_safe_travel(
     }
 }
 
+/// Build a collision-free conformal travel move using local `DepGrid` obstacle heights.
+///
+/// - For short hops (`<= 2.5 mm` hidden, `<= 1.2 mm` visible) whose direct 3D line clears both
+///   nozzle tip and shroud/cone in `travel_dep`, emits a direct zero-Z-hop, zero-retract move.
+/// - Otherwise computes the exact local obstacle-clearing Z along `[start_pt, to]` instead of
+///   lifting to the global print `running_max_z`, eliminating meters of redundant Z-axis travel.
+#[allow(clippy::too_many_arguments)]
+fn build_local_safe_travel(
+    from: Vec3,
+    to: Vec3,
+    running_max_z: f64,
+    prev_path: Option<&ExtrudePath>,
+    next_path: &ExtrudePath,
+    travel_dep: &DepGrid,
+    recipe: &ProcessRecipe,
+    machine: &MachineProfile,
+    layer_index: usize,
+    tip_r_eff: f64,
+    default_lh: f64,
+) -> TravelMove {
+    let prev_vis = prev_path.is_some_and(|p| p.role.is_visible_surface());
+    let next_vis = next_path.role.is_visible_surface();
+    let is_hidden = !prev_vis && !next_vis;
+    let xy_dist = (to[0] - from[0]).hypot(to[1] - from[1]);
+
+    // Direct zero-Z-hop, zero-retract short hop when completely collision-free.
+    let short_hop_max_xy = if is_hidden { 2.5 } else { 1.2 };
+    if xy_dist <= short_hop_max_xy
+        && travel_dep.is_direct_segment_clear(from, to, default_lh, running_max_z)
+    {
+        return TravelMove {
+            points: vec![from, to],
+            role: Role::Travel,
+            speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
+            retract: false,
+            retract_distance: 0.0,
+            retract_speed: recipe
+                .retract_speed
+                .clamp(10.0, machine.max_retract_speed),
+            unretract_speed: recipe
+                .unretract_speed
+                .clamp(10.0, machine.max_retract_speed),
+            unretract_extra: 0.0,
+            wipe_points: None,
+            wipe_while_retracting: false,
+            provenance: Provenance::new("conformal_travel", Some(layer_index))
+                .with_tag("conformal"),
+        };
+    }
+
+    // For longer moves or moves crossing an obstacle, compute retract + wipe first,
+    // then lift only to the local obstacle-clearing Z along `[start_pt, to]`.
+    let retract_thresh = if is_hidden {
+        recipe.min_travel_for_retract.max(2.5)
+    } else {
+        recipe.min_travel_for_retract
+    };
+    let retract = xy_dist >= retract_thresh && recipe.retract_distance > 0.0;
+    let wipe_points = if retract && xy_dist > 2.0 {
+        let wipe_d = if recipe.wipe_distance > 0.0 {
+            recipe.wipe_distance
+        } else {
+            1.2
+        };
+        let r2 = tip_r_eff * tip_r_eff;
+        let z_tol = 0.5 * default_lh - 0.02;
+        prev_path
+            .filter(|p| p.length() >= wipe_d.max(1.2))
+            .and_then(|p| {
+                let w = compute_wipe_points(p, wipe_d)?;
+                let safe = w.iter().all(|pt| {
+                    if pt[2] < from[2] - 0.005 {
+                        return false;
+                    }
+                    let ceil = pt[2] + z_tol;
+                    p.points.iter().all(|ep_pt| {
+                        let dx = ep_pt[0] - pt[0];
+                        let dy = ep_pt[1] - pt[1];
+                        dx * dx + dy * dy > r2 || ep_pt[2] <= ceil
+                    })
+                });
+                if safe { Some(w) } else { None }
+            })
+    } else {
+        None
+    };
+    let start_pt = wipe_points
+        .as_ref()
+        .and_then(|w| w.last().copied())
+        .unwrap_or(from);
+
+    // On hidden layers, if the direct 3D segment `[start_pt, to]` is already completely clear
+    // of both nozzle tip and shroud/cone, skip the Z-hop (keeping retract/wipe for stringing).
+    if is_hidden
+        && travel_dep.is_direct_segment_clear(start_pt, to, default_lh, running_max_z)
+    {
+        return TravelMove {
+            points: vec![start_pt, to],
+            role: Role::Travel,
+            speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
+            retract,
+            retract_distance: recipe
+                .retract_distance
+                .clamp(0.0, machine.extruder.max_retract_distance),
+            retract_speed: recipe
+                .retract_speed
+                .clamp(10.0, machine.max_retract_speed),
+            unretract_speed: recipe
+                .unretract_speed
+                .clamp(10.0, machine.max_retract_speed),
+            unretract_extra: recipe.unretract_extra,
+            wipe_points,
+            wipe_while_retracting: recipe.wipe_while_retracting,
+            provenance: Provenance::new("conformal_travel", Some(layer_index))
+                .with_tag("conformal"),
+        };
+    }
+
+    let (max_tip_z, max_shroud_req_z) =
+        travel_dep.query_segment_clearance(start_pt, to, running_max_z);
+    let z_base = start_pt[2].max(to[2]);
+    let tip_clear = if is_hidden { 0.18 } else { 0.35 };
+    let min_hop = if is_hidden { 0.18 } else { 0.30 };
+    let z_obs = (max_tip_z + tip_clear).max(max_shroud_req_z + 0.06);
+    let global_cap = running_max_z.max(z_base) + 0.45;
+    let lift_z = z_obs
+        .max(z_base + min_hop)
+        .min(global_cap)
+        .min(machine.printable_height);
+
+    let mut pts = Vec::with_capacity(4);
+    let seg_xy = (to[0] - start_pt[0]).hypot(to[1] - start_pt[1]);
+    // Try a ramped 3D trapezoid/arch travel that climbs and descends while moving in XY,
+    // avoiding slow pure-vertical Z stop-starts whenever both ramp legs clear `travel_dep`.
+    let mut used_ramp = false;
+    if seg_xy >= 0.6 && lift_z > start_pt[2].min(to[2]) + 1e-4 {
+        let ramp_d = (seg_xy * 0.45).min(2.0);
+        let frac = (ramp_d / seg_xy).clamp(0.0, 0.5);
+        let p_up = [
+            start_pt[0] + frac * (to[0] - start_pt[0]),
+            start_pt[1] + frac * (to[1] - start_pt[1]),
+            lift_z,
+        ];
+        let p_dn = [
+            to[0] - frac * (to[0] - start_pt[0]),
+            to[1] - frac * (to[1] - start_pt[1]),
+            lift_z,
+        ];
+        if travel_dep.is_direct_segment_clear(start_pt, p_up, default_lh, running_max_z)
+            && travel_dep.is_direct_segment_clear(p_dn, to, default_lh, running_max_z)
+        {
+            pts.push(start_pt);
+            if dist3(start_pt, p_up) > 1e-4 {
+                pts.push(p_up);
+            }
+            if dist3(*pts.last().unwrap(), p_dn) > 1e-4 {
+                pts.push(p_dn);
+            }
+            if dist3(*pts.last().unwrap(), to) > 1e-4 {
+                pts.push(to);
+            }
+            used_ramp = true;
+        }
+    }
+    if !used_ramp {
+        pts.push(start_pt);
+        let p_up = [start_pt[0], start_pt[1], lift_z];
+        if dist3(start_pt, p_up) > 1e-4 {
+            pts.push(p_up);
+        }
+        let p_over = [to[0], to[1], lift_z];
+        if dist3(*pts.last().unwrap(), p_over) > 1e-4 {
+            pts.push(p_over);
+        }
+        if dist3(*pts.last().unwrap(), to) > 1e-4 {
+            pts.push(to);
+        }
+    }
+
+    TravelMove {
+        points: pts,
+        role: Role::Travel,
+        speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
+        retract,
+        retract_distance: recipe
+            .retract_distance
+            .clamp(0.0, machine.extruder.max_retract_distance),
+        retract_speed: recipe
+            .retract_speed
+            .clamp(10.0, machine.max_retract_speed),
+        unretract_speed: recipe
+            .unretract_speed
+            .clamp(10.0, machine.max_retract_speed),
+        unretract_extra: recipe.unretract_extra,
+        wipe_points,
+        wipe_while_retracting: recipe.wipe_while_retracting,
+        provenance: Provenance::new("conformal_travel", Some(layer_index)).with_tag("conformal"),
+    }
+}
+
 struct ProgramAnalysis {
     min_xyz: Vec3,
     max_xyz: Vec3,
@@ -4115,9 +4492,9 @@ pub fn apply_conformal_top_skin(
 
     let min_base_z = layer_zs.first().copied().unwrap_or(0.2).max(0.2);
     let min_v = machine.min_print_speed.max(5.0);
-    // Conservative nozzle-tip clearance radius including verifier's 0.45 mm cell quantization,
-    // DepGrid's 0.25 mm cell quantization, and half-bead stamp radius.
-    let tip_r_eff = machine.printhead.tip_radius.max(d * 1.1) + 0.70;
+    // Nozzle-tip clearance radius covering verifier's 0.45 mm cell quantization +
+    // DepGrid's 0.25 mm cell quantization (0.50 + 0.55 = 1.05 mm, includes (4,1) = 1.031 mm).
+    let tip_r_eff = machine.printhead.tip_radius.max(d * 1.1) + 0.55;
 
     // Process each conformal region bottom-up.
     for (r_idx, region) in regions.iter().enumerate() {
@@ -4707,18 +5084,28 @@ pub fn apply_conformal_top_skin(
                 let mut last_extrude: Option<ExtrudePath> = None;
 
                 let mut running_max_z = max_z_prefix;
+                let mut travel_dep = DepGrid::with_shroud(&grid, tip_r_eff, &machine);
+                for node in &retained[..ins_idx] {
+                    if let IRNode::Extrude(p) = node {
+                        if !p.points.is_empty()
+                            && !matches!(p.role, Role::Skirt | Role::Brim | Role::Wipe)
+                        {
+                            travel_dep.stamp_path(p);
+                        }
+                    }
+                }
                 let mut block_nodes: Vec<IRNode> = Vec::with_capacity(group_paths.len() * 2 + 2);
 
                 for ep in group_paths {
                     if let Some(prev) = last_pos {
                         if dist3(prev, ep.start()) > 1e-4 {
-                            let local_safe_z =
-                                running_max_z.max(prev[2]).max(ep.start()[2]) + 0.45;
-                            let travel = build_safe_travel(
+                            let travel = build_local_safe_travel(
                                 prev,
                                 ep.start(),
-                                local_safe_z,
+                                running_max_z,
                                 last_extrude.as_ref(),
+                                &ep,
+                                &travel_dep,
                                 &base_recipe,
                                 &machine,
                                 layer_idx,
@@ -4731,6 +5118,7 @@ pub fn apply_conformal_top_skin(
                     for &pt in &ep.points {
                         running_max_z = running_max_z.max(pt[2]);
                     }
+                    travel_dep.stamp_path(&ep);
                     last_pos = Some(ep.end());
                     last_extrude = Some(ep.clone());
                     block_nodes.push(IRNode::Extrude(ep));
@@ -4956,10 +5344,16 @@ pub fn apply_conformal_top_skin(
                     }
 
                     let sub_pgrid = pgrid.with_mask(&sub_bridge_mask);
+                    let sub_bridge_spacing = 1.45 * w0;
                     let sub_polylines: Vec<(Vec<[f64; 2]>, bool)> = if region.relief > 0.45 {
-                        generate_topo_contours(&sub_pgrid, w0, options.max_seg_len_mm, h_skin)
+                        generate_topo_contours(
+                            &sub_pgrid,
+                            sub_bridge_spacing,
+                            options.max_seg_len_mm,
+                            h_skin,
+                        )
                     } else {
-                        generate_serpentine_ribbons(&sub_pgrid, line_spacing, None, h_skin)
+                        generate_serpentine_ribbons(&sub_pgrid, sub_bridge_spacing, None, h_skin)
                             .into_iter()
                             .map(|r| (r, false))
                             .collect()
@@ -5117,14 +5511,20 @@ pub fn apply_conformal_top_skin(
             } else {
                 pgrid
             };
+            let bridge_spacing = 1.30 * w0;
             let bridge_polylines: Vec<(Vec<[f64; 2]>, bool)> =
                 if selected_pattern != ConformalPattern::Aligned && region.relief > 0.45 {
-                    generate_topo_contours(&bridge_pgrid, w0, options.max_seg_len_mm, h_skin)
+                    generate_topo_contours(
+                        &bridge_pgrid,
+                        bridge_spacing,
+                        options.max_seg_len_mm,
+                        h_skin,
+                    )
                 } else {
                     let bridge_angle = preferred_serpentine_angle(&bridge_pgrid) + 0.5 * PI;
                     generate_serpentine_ribbons(
                         &bridge_pgrid,
-                        line_spacing,
+                        bridge_spacing,
                         Some(bridge_angle),
                         h_skin,
                     )

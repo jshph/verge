@@ -1389,7 +1389,7 @@ pub fn generate_uphill_streamlines(
     let (sm_gx, sm_gy, has_grad) = compute_smoothed_gradients(grid);
     let (gjxx, gjxy, gjyy) = global_structure_tensor(grid, &sm_gx, &sm_gy, &has_grad);
 
-    // Global ridge tangent = minor eigenvector of global structure tensor (perpendicular to dom grad).
+    // Global ridge tangent = minor eigenvector of global structure tensor (along dominant ridge axis).
     let global_grad_rad = if gjxx + gjyy > 1e-8 {
         0.5 * (2.0 * gjxy).atan2(gjxx - gjyy)
     } else {
@@ -1397,9 +1397,16 @@ pub fn generate_uphill_streamlines(
     };
     let global_ridge_t = [-global_grad_rad.sin(), global_grad_rad.cos()];
 
-    // Precompute per-cell local 5x5 structure-tensor ridge tangent for crests/valleys/flat fallback.
-    let mut local_ridge_tx = vec![global_ridge_t[0]; n_cells];
-    let mut local_ridge_ty = vec![global_ridge_t[1]; n_cells];
+    // Precompute per-cell smoothed 7x7 Gaussian-weighted local structure tensor `(t_xx, t_xy, t_yy)`.
+    // On steep flanks (`|∇z| >= 0.28`), tracing perpendicular to `∇z` avoids 35° side-slope
+    // mutual-trapping cycles. On gentle ridge peaks/crests (`|∇z| < 0.28`), `∇z` orbits 360°
+    // around local maxima (causing concentric ovals), whereas the 7x7 structure tensor's minor
+    // eigenvector points smoothly along the ridge spine right across the peak — eliminating peak
+    // concentric ovals while preserving collision-free uphill ordering!
+    let mut t_xx = vec![0.0_f64; n_cells];
+    let mut t_xy = vec![0.0_f64; n_cells];
+    let mut t_yy = vec![0.0_f64; n_cells];
+    const G7: [f64; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
     for iy in 0..grid.ny {
         for ix in 0..grid.nx {
             let idx = iy * grid.nx + ix;
@@ -1409,31 +1416,31 @@ pub fn generate_uphill_streamlines(
             let mut jxx = 0.0_f64;
             let mut jxy = 0.0_f64;
             let mut jyy = 0.0_f64;
-            for dy in -2isize..=2 {
+            for dy in -3isize..=3 {
                 let ny_i = iy as isize + dy;
                 if ny_i < 0 || ny_i >= grid.ny as isize {
                     continue;
                 }
-                for dx in -2isize..=2 {
+                let wy = G7[(dy + 3) as usize];
+                for dx in -3isize..=3 {
                     let nx_i = ix as isize + dx;
                     if nx_i < 0 || nx_i >= grid.nx as isize {
                         continue;
                     }
                     let n_idx = ny_i as usize * grid.nx + nx_i as usize;
                     if has_grad[n_idx] {
+                        let w = wy * G7[(dx + 3) as usize];
                         let gx = sm_gx[n_idx];
                         let gy = sm_gy[n_idx];
-                        jxx += gx * gx;
-                        jxy += gx * gy;
-                        jyy += gy * gy;
+                        jxx += w * gx * gx;
+                        jxy += w * gx * gy;
+                        jyy += w * gy * gy;
                     }
                 }
             }
-            if jxx + jyy > 1e-6 {
-                let theta_g = 0.5 * (2.0 * jxy).atan2(jxx - jyy);
-                local_ridge_tx[idx] = -theta_g.sin();
-                local_ridge_ty[idx] = theta_g.cos();
-            }
+            t_xx[idx] = jxx;
+            t_xy[idx] = jxy;
+            t_yy[idx] = jyy;
         }
     }
 
@@ -1445,10 +1452,48 @@ pub fn generate_uphill_streamlines(
         let gx = sm_gx[idx];
         let gy = sm_gy[idx];
         let mag = gx.hypot(gy);
-        let mut t = if has_grad[idx] && mag > 0.03 {
-            [-gy / mag, gx / mag]
+
+        // Smoothed local ridge-spine tangent from 7x7 structure tensor (no peak singularity).
+        let tr = t_xx[idx] + t_yy[idx];
+        let mut t_spine = if tr > 1e-4 {
+            let theta_g = 0.5 * (2.0 * t_xy[idx]).atan2(t_xx[idx] - t_yy[idx]);
+            [-theta_g.sin(), theta_g.cos()]
         } else {
-            [local_ridge_tx[idx], local_ridge_ty[idx]]
+            prev_dir.unwrap_or(global_ridge_t)
+        };
+        if let Some(pd) = prev_dir {
+            if t_spine[0] * pd[0] + t_spine[1] * pd[1] < 0.0 {
+                t_spine = [-t_spine[0], -t_spine[1]];
+            }
+        }
+
+        // Smooth blend: use `t_spine` on gentle crests/peaks (`mag <= 0.14`, < 8°) to eliminate
+        // concentric peak ovals; blend smoothly to iso-Z flank flow (`[-gy/mag, gx/mag]`) on
+        // steep slopes (`mag >= 0.28`, >= 15.6°) to prevent 35° side-slope mutual trapping.
+        let mut t = if !has_grad[idx] || mag <= 0.14 {
+            t_spine
+        } else {
+            let mut t_iso = [-gy / mag, gx / mag];
+            if let Some(pd) = prev_dir {
+                if t_iso[0] * pd[0] + t_iso[1] * pd[1] < 0.0 {
+                    t_iso = [-t_iso[0], -t_iso[1]];
+                }
+            } else if t_iso[0] * t_spine[0] + t_iso[1] * t_spine[1] < 0.0 {
+                t_iso = [-t_iso[0], -t_iso[1]];
+            }
+            if mag >= 0.28 {
+                t_iso
+            } else {
+                let alpha = (mag - 0.14) / (0.28 - 0.14);
+                let bx = (1.0 - alpha) * t_spine[0] + alpha * t_iso[0];
+                let by = (1.0 - alpha) * t_spine[1] + alpha * t_iso[1];
+                let bl = bx.hypot(by);
+                if bl > 1e-6 {
+                    [bx / bl, by / bl]
+                } else {
+                    t_spine
+                }
+            }
         };
         if let Some(pd) = prev_dir {
             if t[0] * pd[0] + t[1] * pd[1] < 0.0 {
