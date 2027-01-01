@@ -345,6 +345,7 @@ pub(crate) fn dominant_gradient_angle_and_anisotropy(grid: &PatternGrid<'_>) -> 
 /// - 2D domes, hills, and smooth 2D waves (`aniso < 0.75`): scan perpendicular to the dominant
 ///   gradient (`theta + 90°`) so every bead still curves across the 2D relief (`dZ != 0`) while
 ///   row-to-row steps climb uphill along the steeper axis (preventing diagonal tip self-trapping).
+#[allow(dead_code)]
 pub(crate) fn preferred_serpentine_angle(grid: &PatternGrid<'_>) -> f64 {
     let (theta_grad, aniso) = dominant_gradient_angle_and_anisotropy(grid);
     if aniso >= 0.75 {
@@ -1370,12 +1371,15 @@ pub fn generate_topo_contours(
 
 /// Generate uphill-ordered continuous ridge-following RK2 streamlines with adaptive line widths.
 ///
-/// - Computes a smoothed 3D ridge tangent field (perpendicular to `∇z`, with 5x5 local
-///   structure-tensor minor-eigenvector fallback on ridge crests, valleys, and flat cells).
-/// - Traces RK2 streamlines with a `0.85 * w0` spacing guard and computes smooth rate-limited
-///   adaptive widths in `[0.75 * w0, 1.35 * w0]`.
-/// - Orders the resulting streamlines bottom-to-top by elevation so neighboring strokes print
-///   strictly uphill (valley → flank → ridge crest).
+/// - Computes a smoothed 3D ridge tangent field (perpendicular to `∇z` on steep flanks
+///   `|∇z| >= 0.22`, smoothly blended with a 7x7 Gaussian local structure-tensor minor
+///   eigenvector on gentle crests, valleys, and domes `|∇z| < 0.22`).
+/// - Traces RK2 streamlines with a damped Newton elevation-projection step on steep flanks
+///   (`|∇z| >= 0.22`) to eliminate Z-drift along winding ridges while preserving true 3D `dZ`
+///   climb on gentle regions (`|∇z| < 0.22`).
+/// - Applies a `0.85 * w0` spacing guard, filters tiny `< 1.8 * w0` stubs, computes smooth
+///   rate-limited adaptive widths in `[0.75 * w0, 1.35 * w0]`, and orders streamlines
+///   bottom-to-top by elevation (valley → flank → ridge crest).
 pub fn generate_uphill_streamlines(
     grid: &PatternGrid<'_>,
     w0: f64,
@@ -1398,11 +1402,11 @@ pub fn generate_uphill_streamlines(
     let global_ridge_t = [-global_grad_rad.sin(), global_grad_rad.cos()];
 
     // Precompute per-cell smoothed 7x7 Gaussian-weighted local structure tensor `(t_xx, t_xy, t_yy)`.
-    // On steep flanks (`|∇z| >= 0.28`), tracing perpendicular to `∇z` avoids 35° side-slope
-    // mutual-trapping cycles. On gentle ridge peaks/crests (`|∇z| < 0.28`), `∇z` orbits 360°
-    // around local maxima (causing concentric ovals), whereas the 7x7 structure tensor's minor
-    // eigenvector points smoothly along the ridge spine right across the peak — eliminating peak
-    // concentric ovals while preserving collision-free uphill ordering!
+    // On steep flanks (`|∇z| >= 0.22`), tracing perpendicular to `∇z` with elevation projection
+    // eliminates Z-drift and 35° side-slope mutual-trapping cycles. On gentle ridge peaks/crests
+    // (`|∇z| < 0.22`), `∇z` orbits 360° around local maxima (causing concentric ovals), whereas
+    // the 7x7 structure tensor's minor eigenvector points smoothly along the ridge spine right
+    // across the peak — eliminating peak concentric ovals while preserving true 3D `dZ` climb!
     let mut t_xx = vec![0.0_f64; n_cells];
     let mut t_xy = vec![0.0_f64; n_cells];
     let mut t_yy = vec![0.0_f64; n_cells];
@@ -1467,9 +1471,9 @@ pub fn generate_uphill_streamlines(
             }
         }
 
-        // Smooth blend: use `t_spine` on gentle crests/peaks (`mag <= 0.14`, < 8°) to eliminate
-        // concentric peak ovals; blend smoothly to iso-Z flank flow (`[-gy/mag, gx/mag]`) on
-        // steep slopes (`mag >= 0.28`, >= 15.6°) to prevent 35° side-slope mutual trapping.
+        // Smooth blend: use `t_spine` on gentle crests/peaks (`mag <= 0.14`, <= 8°) to eliminate
+        // concentric peak ovals; blend smoothly to iso-Z flank flow (`[-gy/mag, gx/mag]`) by
+        // `mag >= 0.22` (>= 12.4°) so steep flanks align with the Newton elevation projection.
         let mut t = if !has_grad[idx] || mag <= 0.14 {
             t_spine
         } else {
@@ -1481,10 +1485,10 @@ pub fn generate_uphill_streamlines(
             } else if t_iso[0] * t_spine[0] + t_iso[1] * t_spine[1] < 0.0 {
                 t_iso = [-t_iso[0], -t_iso[1]];
             }
-            if mag >= 0.28 {
+            if mag >= 0.22 {
                 t_iso
             } else {
-                let alpha = (mag - 0.14) / (0.28 - 0.14);
+                let alpha = (mag - 0.14) / (0.22 - 0.14);
                 let bx = (1.0 - alpha) * t_spine[0] + alpha * t_iso[0];
                 let by = (1.0 - alpha) * t_spine[1] + alpha * t_iso[1];
                 let bl = bx.hypot(by);
@@ -1558,8 +1562,11 @@ pub fn generate_uphill_streamlines(
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let ds = (0.5 * w0).min(max_seg_len_mm.max(0.15)).clamp(0.10, 0.50);
-    let min_sep = 0.85 * w0;
-    let seed_sep = 0.85 * w0;
+    // Jobard-Lefer hysteresis (`min_sep < seed_sep`): seed only where a genuine gap exists,
+    // and let active streamlines narrow smoothly down to `0.78 * w0` (matching `w_min = 0.75 * w0`)
+    // instead of pinching off into short 2-3 mm stubs along converging ridge flanks.
+    let min_sep = 0.78 * w0;
+    let seed_sep = 1.0 * w0;
     let max_steps = ((200.0 / ds).ceil() as usize).clamp(120, 600);
 
     let mut streamlines: Vec<(u32, f64, Vec<[f64; 2]>)> = Vec::new();
@@ -1571,11 +1578,13 @@ pub fn generate_uphill_streamlines(
         }
         let sid = next_sid;
         let t_init = sample_tangent(seed[0], seed[1], None);
+        let z_seed = grid.sample_z(seed[0], seed[1]).unwrap_or(0.0);
 
         let trace_dir = |start_dir: [f64; 2], other_branch: &[[f64; 2]]| -> Vec<[f64; 2]> {
             let mut pts = Vec::new();
             let mut cur = seed;
             let mut dir = start_dir;
+            let mut z_target = z_seed;
             for _ in 0..max_steps {
                 let t0 = sample_tangent(cur[0], cur[1], Some(dir));
                 let mid = [cur[0] + 0.5 * ds * t0[0], cur[1] + 0.5 * ds * t0[1]];
@@ -1583,9 +1592,35 @@ pub fn generate_uphill_streamlines(
                 if t_mid[0] * dir[0] + t_mid[1] * dir[1] < 0.25 {
                     break;
                 }
-                let nxt = [cur[0] + ds * t_mid[0], cur[1] + ds * t_mid[1]];
+                let mut nxt = [cur[0] + ds * t_mid[0], cur[1] + ds * t_mid[1]];
                 if !grid.in_interior(nxt[0], nxt[1]) {
                     break;
+                }
+                // Elevation-projected steep-flank tracing: lock `z_target` on steep flanks
+                // (`|∇z| >= 0.22`) and apply a damped Newton step back onto `z == z_target`
+                // so winding 30°–35° ridges accumulate zero Z-drift; on gentle crests, valleys,
+                // and domes (`|∇z| < 0.22`), smoothly track `z_cur` to preserve true 3D climb.
+                if let Some((z_cur, gx, gy)) = grid.sample_z_and_grad(nxt[0], nxt[1]) {
+                    let grad_mag = gx.hypot(gy);
+                    if grad_mag >= 0.22 {
+                        let dz_err = z_cur - z_target;
+                        if dz_err.abs() > 0.005 {
+                            let delta = (dz_err / grad_mag).clamp(-0.35 * ds, 0.35 * ds);
+                            let cand = [
+                                nxt[0] - delta * (gx / grad_mag),
+                                nxt[1] - delta * (gy / grad_mag),
+                            ];
+                            if grid.in_interior(cand[0], cand[1])
+                                && grid
+                                    .sample_z(cand[0], cand[1])
+                                    .is_some_and(|z_cand| (z_cand - z_target).abs() < dz_err.abs())
+                            {
+                                nxt = cand;
+                            }
+                        }
+                    } else {
+                        z_target = z_cur;
+                    }
                 }
                 if nearest_other_dist(&occ_hash, nxt, Some(sid)) < min_sep {
                     break;
@@ -2333,6 +2368,128 @@ mod tests {
         assert!(
             gap_max < line_spacing,
             "uncovered gap near v_max: {gap_max:.4} mm >= {line_spacing:.4} mm"
+        );
+    }
+
+    #[test]
+    fn test_uphill_streamlines_steep_bark_z_stability() {
+        // Steep 30°-35° winding Bark ridge heightfield (peak |∇z| ~ 0.65-0.70, ~33°-35°).
+        let nx = 80;
+        let ny = 80;
+        let step = 0.5; // 40 x 40 mm tile
+        let (z, mask) = make_grid(
+            nx,
+            ny,
+            step,
+            |x, y| {
+                // Winding ridge with amplitude 1.1 mm and wavelength ~10.5 mm -> max slope ~0.66 (~33.4°)
+                let phase = 0.60 * x + 1.8 * (0.15 * y).sin();
+                5.0 + 1.1 * phase.sin()
+            },
+            |x, y| x >= 2.0 && x <= 38.0 && y >= 2.0 && y <= 38.0,
+        );
+        let grid = PatternGrid {
+            nx,
+            ny,
+            step,
+            min_x: 0.0,
+            min_y: 0.0,
+            z_printable: &z,
+            interior_mask: &mask,
+        };
+
+        let w0 = 0.45;
+        let streams = generate_uphill_streamlines(&grid, w0, 0.5);
+        assert!(
+            streams.len() >= 15,
+            "expected rich steep bark streamlines, got {}",
+            streams.len()
+        );
+
+        let mut max_steep_z_drift = 0.0_f64;
+        let mut steep_span_count = 0usize;
+        let mut lengths: Vec<f64> = Vec::with_capacity(streams.len());
+
+        for (pts, _) in &streams {
+            let len = polyline_length(pts, false);
+            assert!(
+                len >= 1.8 * w0 - 1e-6,
+                "emitted tiny stub streamline of length {len:.3} mm (< {:.3} mm)",
+                1.8 * w0
+            );
+            lengths.push(len);
+
+            // Inspect maximal contiguous steep-flank spans (|∇z| >= 0.25) along each streamline.
+            let mut span_z_ref: Option<f64> = None;
+            let mut span_len_pts = 0usize;
+            let mut span_max_dev = 0.0_f64;
+            for &p in pts {
+                if let Some((zv, gx, gy)) = grid.sample_z_and_grad(p[0], p[1]) {
+                    if gx.hypot(gy) >= 0.25 {
+                        let z0 = *span_z_ref.get_or_insert(zv);
+                        span_max_dev = span_max_dev.max((zv - z0).abs());
+                        span_len_pts += 1;
+                    } else {
+                        if span_len_pts >= 5 {
+                            steep_span_count += 1;
+                            max_steep_z_drift = max_steep_z_drift.max(span_max_dev);
+                        }
+                        span_z_ref = None;
+                        span_len_pts = 0;
+                        span_max_dev = 0.0;
+                    }
+                }
+            }
+            if span_len_pts >= 5 {
+                steep_span_count += 1;
+                max_steep_z_drift = max_steep_z_drift.max(span_max_dev);
+            }
+        }
+
+        lengths.sort_by(|a, b| a.total_cmp(b));
+        let median_len = lengths[lengths.len() / 2];
+        let max_len = *lengths.last().unwrap();
+
+        assert!(
+            steep_span_count >= 10,
+            "expected >= 10 steep-flank spans on 33° bark ridges, got {steep_span_count}"
+        );
+        assert!(
+            max_steep_z_drift < 0.06,
+            "steep-flank Z drift {max_steep_z_drift:.4} mm exceeded 0.06 mm limit"
+        );
+        assert!(
+            median_len >= 12.0 && max_len >= 30.0,
+            "expected long unbroken steep-bark strokes (median={median_len:.2} mm, max={max_len:.2} mm)"
+        );
+
+        // Verify dense surface coverage (no big uncovered pockets from spacing hysteresis).
+        let mut all_pts: Vec<[f64; 2]> = Vec::new();
+        for (pts, _) in &streams {
+            all_pts.extend_from_slice(pts);
+        }
+        let mut checked = 0usize;
+        let mut covered = 0usize;
+        for iy in (6..ny - 6).step_by(3) {
+            for ix in (6..nx - 6).step_by(3) {
+                let idx = iy * nx + ix;
+                if !mask[idx] {
+                    continue;
+                }
+                let (cx, cy) = grid.cell_center(ix, iy);
+                checked += 1;
+                let nearest = all_pts
+                    .iter()
+                    .map(|&p| dist2(p, [cx, cy]))
+                    .fold(f64::INFINITY, f64::min);
+                if nearest <= 1.35 * w0 {
+                    covered += 1;
+                }
+            }
+        }
+        assert!(
+            covered * 20 >= checked * 19,
+            "expected >= 95% interior coverage within 1.35*w0, got {covered}/{checked}"
         );
     }
 }

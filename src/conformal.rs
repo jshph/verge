@@ -2826,6 +2826,7 @@ struct DepGrid {
     shroud_offsets: Vec<(isize, isize, f64)>,
     min_shroud_clear: f64,
     outside_max_z: f64,
+    max_z: f64,
 }
 
 impl DepGrid {
@@ -2856,13 +2857,13 @@ impl DepGrid {
             shroud_offsets: Vec::new(),
             min_shroud_clear: f64::INFINITY,
             outside_max_z: f64::NEG_INFINITY,
+            max_z: f64::NEG_INFINITY,
         }
     }
 
-    fn with_shroud(grid: &HeightfieldGrid, tip_r_eff: f64, machine: &MachineProfile) -> Self {
-        let travel_tip_r = (tip_r_eff - 0.15).max(machine.printhead.tip_radius + 0.45);
-        let mut dep = Self::new(grid, travel_tip_r);
-        let cell = dep.cell;
+    fn attach_shroud(&mut self, machine: &MachineProfile) {
+        self.shroud_offsets.clear();
+        let cell = self.cell;
         let ph = &machine.printhead;
         let tan_cone = ph.cone_angle_deg.to_radians().tan().max(1e-3);
         let cone_outer_r = ph.tip_radius + ph.shroud_clearance_z / tan_cone;
@@ -2878,7 +2879,7 @@ impl DepGrid {
                     if r > r_min && r <= r_max + 1e-6 {
                         // Conservative clearance vs verifier's `ph.clearance_z(r) + 0.25`.
                         let cz = ph.clearance_z((r - cell).max(0.0)) + 0.15;
-                        dep.shroud_offsets.push((dx, dy, cz));
+                        self.shroud_offsets.push((dx, dy, cz));
                     }
                     dx += stride;
                 }
@@ -2890,11 +2891,17 @@ impl DepGrid {
             let stride_far = (1.0 / cell).round().max(2.0) as isize;
             push_ring(ph.shroud_radius, near_r, stride_far);
         }
-        dep.min_shroud_clear = dep
+        self.min_shroud_clear = self
             .shroud_offsets
             .iter()
             .map(|&(_, _, cz)| cz)
             .fold(f64::INFINITY, f64::min);
+    }
+
+    fn with_shroud(grid: &HeightfieldGrid, tip_r_eff: f64, machine: &MachineProfile) -> Self {
+        let travel_tip_r = (tip_r_eff - 0.15).max(machine.printhead.tip_radius + 0.45);
+        let mut dep = Self::new(grid, travel_tip_r);
+        dep.attach_shroud(machine);
         dep
     }
 
@@ -2922,6 +2929,9 @@ impl DepGrid {
             let x = a[0] + t * (b[0] - a[0]);
             let y = a[1] + t * (b[1] - a[1]);
             let z = a[2] + t * (b[2] - a[2]);
+            if z > self.max_z {
+                self.max_z = z;
+            }
             if let Some((ix, iy)) = self.xy_to_cell(x, y) {
                 let idx = iy * self.nx + ix;
                 if z > self.z_dep[idx] {
@@ -2939,6 +2949,9 @@ impl DepGrid {
         }
         if ep.points.len() == 1 {
             let p = ep.points[0];
+            if p[2] > self.max_z {
+                self.max_z = p[2];
+            }
             if let Some((ix, iy)) = self.xy_to_cell(p[0], p[1]) {
                 let idx = iy * self.nx + ix;
                 if p[2] > self.z_dep[idx] {
@@ -3082,13 +3095,17 @@ impl DepGrid {
 struct SchedStroke {
     id: u32,
     ep: ExtrudePath,
-    /// `(x, y, z, tip_ceil = z + 0.5 * lh, arc_s)` sampled every `<= 0.30 mm`.
+    /// `(x, y, z, tip_ceil = z + tip_ceil_margin, arc_s)` sampled every `<= 0.30 mm`.
     samples: Vec<(f64, f64, f64, f64, f64)>,
     z_min: f64,
     z_max: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
     lh_min: f64,
-    /// Unique cell indices touched in `rem_grid`.
-    cells: Vec<usize>,
+    /// Unique `(cell_idx, max_z_in_cell)` pairs touched in `rem_grid`.
+    cell_max_z: Vec<(usize, f64)>,
     /// Precomputed self-trapping flags (O(M) spatial hash, computed once per stroke).
     self_traps_fwd: bool,
     self_traps_rev: bool,
@@ -3218,10 +3235,11 @@ fn compute_stroke_self_traps(
 }
 
 /// Safe Z-clearance margin above a conformal sample `(lh, default_lh)` matching both
-/// extrusion (`+0.5*lh + 0.02`) and travel (`+0.5*default_lh`) verifier tolerances.
+/// extrusion (`+0.5*lh + 0.02`) and travel (`+0.5*default_lh`) verifier tolerances,
+/// with ~22–25 microns of real-world extrusion-swell and Z-backlash buffer.
 #[inline]
 fn tip_ceil_margin(lh: f64, default_lh: f64) -> f64 {
-    (0.5 * lh - 0.002).min(0.5 * default_lh - 0.022).max(0.018)
+    (0.5 * lh - 0.022).min(0.5 * default_lh - 0.025).max(0.018)
 }
 
 fn make_sched_stroke(
@@ -3234,6 +3252,10 @@ fn make_sched_stroke(
     let mut samples = Vec::with_capacity(ep.points.len() * 2);
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
     let mut lh_min = f64::INFINITY;
     let mut arc_s = 0.0_f64;
 
@@ -3243,6 +3265,10 @@ fn make_sched_stroke(
         let p0 = ep.points[0];
         z_min = z_min.min(p0[2]);
         z_max = z_max.max(p0[2]);
+        min_x = min_x.min(p0[0]);
+        max_x = max_x.max(p0[0]);
+        min_y = min_y.min(p0[1]);
+        max_y = max_y.max(p0[1]);
         lh_min = lh_min.min(m0);
         samples.push((p0[0], p0[1], p0[2], p0[2] + m0, 0.0));
 
@@ -3262,23 +3288,28 @@ fn make_sched_stroke(
                 let s = arc_s + t * seg_l;
                 z_min = z_min.min(z);
                 z_max = z_max.max(z);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
                 samples.push((x, y, z, z + m_e, s));
             }
             arc_s += seg_l;
         }
     }
 
-    let mut cells = Vec::new();
-    for &(x, y, _, _, _) in &samples {
+    let mut cell_z_map: HashMap<usize, f64> = HashMap::new();
+    for &(x, y, z, _, _) in &samples {
         if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
             let cidx = iy * dep.nx + ix;
-            if cells.last().copied() != Some(cidx) {
-                cells.push(cidx);
-            }
+            cell_z_map
+                .entry(cidx)
+                .and_modify(|v| *v = v.max(z))
+                .or_insert(z);
         }
     }
-    cells.sort_unstable();
-    cells.dedup();
+    let mut cell_max_z: Vec<(usize, f64)> = cell_z_map.into_iter().collect();
+    cell_max_z.sort_unstable_by_key(|&(cidx, _)| cidx);
 
     let margin_min_clean = if lh_min.is_finite() { lh_min } else { 0.05 };
     let (self_traps_fwd, self_traps_rev) = compute_stroke_self_traps(
@@ -3296,8 +3327,12 @@ fn make_sched_stroke(
         samples,
         z_min,
         z_max,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
         lh_min: margin_min_clean,
-        cells,
+        cell_max_z,
         self_traps_fwd,
         self_traps_rev,
     }
@@ -3312,7 +3347,7 @@ fn try_stitch_serpentine(
     z_printable: &[f64],
     fill_inset: f64,
     dep: &DepGrid,
-    rem_grid: &[Vec<(u32, f64)>],
+    rem_grid: &[Vec<(u32, f64, f64)>],
     machine: &MachineProfile,
     w0: f64,
     h_min: f64,
@@ -3382,7 +3417,7 @@ fn try_stitch_serpentine(
                         && (ny_i as usize) < dep.ny
                     {
                         let cidx = ny_i as usize * dep.nx + nx_i as usize;
-                        for &(_, q_ceil) in &rem_grid[cidx] {
+                        for &(_, q_ceil, _) in &rem_grid[cidx] {
                             if z > q_ceil {
                                 return false;
                             }
@@ -3505,60 +3540,203 @@ fn schedule_conformal_layer(
         return Vec::new();
     }
 
-    let n_cells = dep.nx * dep.ny;
-    let mut rem_grid: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_cells];
+    let dep_nx = dep.nx;
+    let dep_ny = dep.ny;
+    let n_cells = dep_nx * dep_ny;
+    let mut rem_grid: Vec<Vec<(u32, f64, f64)>> = vec![Vec::new(); n_cells];
     let mut active: Vec<Option<SchedStroke>> = Vec::with_capacity(candidates.len());
     let mut next_id: u32 = 1;
 
-    let insert_rem = |st: &SchedStroke, dep: &DepGrid, rem_grid: &mut [Vec<(u32, f64)>]| {
-        // Compute minimum tip_ceil per cell for this stroke so rem_grid stays compact (1 entry per stroke per cell).
-        let mut cell_min: HashMap<usize, f64> = HashMap::new();
-        for &(x, y, _, ceil, _) in &st.samples {
-            if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
-                let cidx = iy * dep.nx + ix;
-                cell_min
-                    .entry(cidx)
-                    .and_modify(|v| *v = v.min(ceil))
-                    .or_insert(ceil);
+    // Two-tier 0.50 mm coarse grid (2x2 fine cells) for fast O(1) cone & shroud clearance checks.
+    let c_nx = (dep_nx + 1) / 2;
+    let c_ny = (dep_ny + 1) / 2;
+    let c_step = dep.cell * 2.0; // 0.50 mm
+    let mut rem_coarse_min_z: Vec<f64> = vec![f64::INFINITY; c_nx * c_ny];
+    let mut dep_coarse_max_z: Vec<f64> = vec![f64::NEG_INFINITY; c_nx * c_ny];
+    for iy in 0..dep_ny {
+        let cy = iy / 2;
+        for ix in 0..dep_nx {
+            let zv = dep.z_dep[iy * dep_nx + ix];
+            if zv.is_finite() {
+                let cidx = cy * c_nx + (ix / 2);
+                if zv > dep_coarse_max_z[cidx] {
+                    dep_coarse_max_z[cidx] = zv;
+                }
             }
         }
-        for (cidx, min_c) in cell_min {
-            rem_grid[cidx].push((st.id, min_c));
+    }
+
+    let ph = &machine.printhead;
+    let tan_cone = ph.cone_angle_deg.to_radians().tan().max(1e-3);
+    let cone_outer_r = (ph.tip_radius + ph.shroud_clearance_z / tan_cone).min(ph.shroud_radius);
+    let cone_r_min = (tip_r_eff - c_step).max(ph.tip_radius);
+    let cone_r_max = (cone_outer_r + c_step).min(ph.shroud_radius);
+    let mut cone_offsets: Vec<(isize, isize, f64)> = Vec::new();
+    {
+        let r_cells = (cone_r_max / c_step).ceil() as isize;
+        for dy in -r_cells..=r_cells {
+            for dx in -r_cells..=r_cells {
+                let r = ((dx * dx + dy * dy) as f64).sqrt() * c_step;
+                if r > cone_r_min && r <= cone_r_max + 1e-6 {
+                    let cz = ph.clearance_z((r - c_step).max(0.0)) + 0.15;
+                    cone_offsets.push((dx, dy, cz));
+                }
+            }
+        }
+        cone_offsets.sort_by(|a, b| a.2.total_cmp(&b.2));
+    }
+    let min_cone_clear = cone_offsets
+        .first()
+        .map(|&(_, _, cz)| cz)
+        .unwrap_or(f64::INFINITY);
+
+    let mut shroud_flat_offsets: Vec<(isize, isize)> = Vec::new();
+    let shroud_flat_clear = ph.shroud_clearance_z + 0.15;
+    if ph.shroud_radius > cone_r_max + c_step {
+        let stride = (1.5 / c_step).round().max(2.0) as isize;
+        let r_cells = (ph.shroud_radius / c_step).ceil() as isize;
+        let mut dy = -r_cells;
+        while dy <= r_cells {
+            let mut dx = -r_cells;
+            while dx <= r_cells {
+                let r = ((dx * dx + dy * dy) as f64).sqrt() * c_step;
+                if r > cone_r_max && r <= ph.shroud_radius + 1e-6 {
+                    shroud_flat_offsets.push((dx, dy));
+                }
+                dx += stride;
+            }
+            dy += stride;
+        }
+    }
+
+    let refresh_coarse_rem =
+        |c_ix: usize, c_iy: usize, rem_grid: &[Vec<(u32, f64, f64)>], rem_coarse_min_z: &mut [f64]| {
+            let mut mz = f64::INFINITY;
+            let fx0 = c_ix * 2;
+            let fy0 = c_iy * 2;
+            for fy in fy0..(fy0 + 2).min(dep_ny) {
+                for fx in fx0..(fx0 + 2).min(dep_nx) {
+                    for &(_, _, z) in &rem_grid[fy * dep_nx + fx] {
+                        if z < mz {
+                            mz = z;
+                        }
+                    }
+                }
+            }
+            rem_coarse_min_z[c_iy * c_nx + c_ix] = mz;
+        };
+
+    let stamp_coarse_dep = |ep: &ExtrudePath, dep: &DepGrid, dep_coarse_max_z: &mut [f64]| {
+        for &p in &ep.points {
+            if let Some((ix, iy)) = dep.xy_to_cell(p[0], p[1]) {
+                let cc = (iy / 2) * c_nx + (ix / 2);
+                if p[2] > dep_coarse_max_z[cc] {
+                    dep_coarse_max_z[cc] = p[2];
+                }
+            }
+        }
+        for w in ep.points.windows(2) {
+            let len = dist2([w[0][0], w[0][1]], [w[1][0], w[1][1]]);
+            let steps = ((len / c_step).ceil() as usize).max(1);
+            for s in 1..steps {
+                let t = s as f64 / steps as f64;
+                let x = w[0][0] + t * (w[1][0] - w[0][0]);
+                let y = w[0][1] + t * (w[1][1] - w[0][1]);
+                let z = w[0][2] + t * (w[1][2] - w[0][2]);
+                if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
+                    let cc = (iy / 2) * c_nx + (ix / 2);
+                    if z > dep_coarse_max_z[cc] {
+                        dep_coarse_max_z[cc] = z;
+                    }
+                }
+            }
         }
     };
 
-    let remove_rem = |st: &SchedStroke, rem_grid: &mut [Vec<(u32, f64)>]| {
-        for &cidx in &st.cells {
-            rem_grid[cidx].retain(|&(sid, _)| sid != st.id);
+    let insert_rem = |st: &SchedStroke,
+                      dep: &DepGrid,
+                      rem_grid: &mut [Vec<(u32, f64, f64)>],
+                      rem_coarse_min_z: &mut [f64]| {
+        // Compute minimum (tip_ceil, z) per cell for this stroke so rem_grid stays compact.
+        let mut cell_min: HashMap<usize, (f64, f64)> = HashMap::new();
+        for &(x, y, z, ceil, _) in &st.samples {
+            if let Some((ix, iy)) = dep.xy_to_cell(x, y) {
+                let cidx = iy * dep_nx + ix;
+                cell_min
+                    .entry(cidx)
+                    .and_modify(|v| {
+                        v.0 = v.0.min(ceil);
+                        v.1 = v.1.min(z);
+                    })
+                    .or_insert((ceil, z));
+            }
         }
+        for (cidx, (min_c, min_z)) in cell_min {
+            rem_grid[cidx].push((st.id, min_c, min_z));
+            let c_ix = (cidx % dep_nx) / 2;
+            let c_iy = (cidx / dep_nx) / 2;
+            let cc = c_iy * c_nx + c_ix;
+            if min_z < rem_coarse_min_z[cc] {
+                rem_coarse_min_z[cc] = min_z;
+            }
+        }
+    };
+
+    let remove_rem = |st: &SchedStroke,
+                      rem_grid: &mut [Vec<(u32, f64, f64)>],
+                      rem_coarse_min_z: &mut [f64]| {
+        for &(cidx, _) in &st.cell_max_z {
+            rem_grid[cidx].retain(|&(sid, _, _)| sid != st.id);
+        }
+        for &(cidx, _) in &st.cell_max_z {
+            let c_ix = (cidx % dep_nx) / 2;
+            let c_iy = (cidx / dep_nx) / 2;
+            refresh_coarse_rem(c_ix, c_iy, rem_grid, rem_coarse_min_z);
+        }
+    };
+
+    let stroke_within_radius = |st: &SchedStroke, center: [f64; 2], radius: f64| -> bool {
+        let cx = center[0].clamp(st.min_x, st.max_x);
+        let cy = center[1].clamp(st.min_y, st.max_y);
+        let dx = center[0] - cx;
+        let dy = center[1] - cy;
+        dx * dx + dy * dy <= radius * radius
     };
 
     for ep in candidates {
         let st = make_sched_stroke(next_id, ep, dep, default_lh, tip_r_eff);
         next_id += 1;
-        insert_rem(&st, dep, &mut rem_grid);
+        insert_rem(&st, dep, &mut rem_grid, &mut rem_coarse_min_z);
         active.push(Some(st));
     }
 
     let mut remaining_count = active.len();
     let mut ordered: Vec<ExtrudePath> = Vec::with_capacity(remaining_count);
     let mut cur_pos: Option<Vec3> = None;
-    let mut split_guard = 0usize;
+    let mut local_split_guard = 0usize;
+    let mut global_split_guard = 0usize;
+    let mut consec_local_splits = 0usize;
+
+    const LOCAL_CLUSTER_JUMP_MM: f64 = 8.0;
+    const LOCAL_SPLIT_RADIUS_MM: f64 = 9.0;
+    const DEADLOCK_LOCAL_RADIUS_MM: f64 = 12.0;
 
     while remaining_count > 0 {
-        // Global lower bound on remaining tip_ceil to fast-path strokes that cannot trap anything.
+        // Pure fast-path lower bounds on remaining strokes (NOT global Z gating!).
         let mut global_min_ceil = f64::INFINITY;
+        let mut global_min_z = f64::INFINITY;
         for st in active.iter().flatten() {
             global_min_ceil = global_min_ceil.min(st.z_min + st.lh_min);
+            global_min_z = global_min_z.min(st.z_min);
         }
 
-        // Find the best unblocked stroke (nearest neighbor to `cur_pos`, or lowest `z_min` initially).
-        // Prefer continuing the same `feature_id` (bridge vs top skin) to maximize serpentine stitching
-        // and minimize feature transitions.
+        // Find the best unblocked stroke using strong XY locality so the head calmly finishes
+        // each local ridge/valley cluster bottom-to-top before moving to the next cluster.
         let last_feat = ordered.last().map(|ep| ep.provenance.feature_id.as_str());
         let mut best_idx: Option<usize> = None;
         let mut best_rev = false;
         let mut best_score = f64::INFINITY;
+        let mut best_xy_dist = f64::INFINITY;
 
         for (idx, opt_st) in active.iter().enumerate() {
             let Some(st) = opt_st else {
@@ -3575,40 +3753,41 @@ fn schedule_conformal_layer(
             let feat_penalty = if last_feat == Some(st.ep.provenance.feature_id.as_str()) {
                 0.0
             } else {
-                4.0
+                2.0
             };
-            let (cand_score, cand_rev) = if let Some(cp) = cur_pos {
+            let (cand_score, cand_rev, cand_xy) = if let Some(cp) = cur_pos {
                 let mut s_best = f64::INFINITY;
                 let mut r_best = false;
+                let mut xy_best = f64::INFINITY;
                 if fwd_ok {
                     let s_pt = st.ep.start();
-                    let d_xy = dist2([cp[0], cp[1]], [s_pt[0], s_pt[1]])
-                        + 2.5 * (s_pt[2] - cp[2]).abs()
-                        + feat_penalty;
-                    if d_xy < s_best {
-                        s_best = d_xy;
+                    let xy = dist2([cp[0], cp[1]], [s_pt[0], s_pt[1]]);
+                    let score = xy + 0.5 * (s_pt[2] - cp[2]).abs() + feat_penalty;
+                    if score < s_best {
+                        s_best = score;
                         r_best = false;
+                        xy_best = xy;
                     }
                 }
                 if rev_ok {
                     let e_pt = st.ep.end();
-                    let d_xy = dist2([cp[0], cp[1]], [e_pt[0], e_pt[1]])
-                        + 2.5 * (e_pt[2] - cp[2]).abs()
-                        + feat_penalty;
-                    if d_xy < s_best {
-                        s_best = d_xy;
+                    let xy = dist2([cp[0], cp[1]], [e_pt[0], e_pt[1]]);
+                    let score = xy + 0.5 * (e_pt[2] - cp[2]).abs() + feat_penalty;
+                    if score < s_best {
+                        s_best = score;
                         r_best = true;
+                        xy_best = xy;
                     }
                 }
-                (s_best, r_best)
+                (s_best, r_best, xy_best)
             } else {
-                (st.z_min, !fwd_ok && rev_ok)
+                (st.z_min, !fwd_ok && rev_ok, 0.0)
             };
             if cand_score >= best_score {
                 continue;
             }
 
-            // 2. Check collision against already-deposited material (`dep.z_dep`).
+            // 2. Check collision against already-deposited material (`dep.z_dep`: tip + two-tier cone/shroud).
             let mut dep_ok = true;
             for &(x, y, _, ceil, _) in &st.samples {
                 if dep.max_z_in_tip(x, y) > ceil {
@@ -3619,11 +3798,57 @@ fn schedule_conformal_layer(
             if !dep_ok {
                 continue;
             }
+            let check_dep_cone = dep.max_z > st.z_min + min_cone_clear - 0.04;
+            let check_dep_shroud = dep.max_z > st.z_min + shroud_flat_clear - 0.04;
+            if check_dep_cone || check_dep_shroud {
+                'dep_shroud: for &(cidx_s, z_s) in &st.cell_max_z {
+                    let c_ix = ((cidx_s % dep.nx) / 2) as isize;
+                    let c_iy = ((cidx_s / dep.nx) / 2) as isize;
+                    if check_dep_cone && dep.max_z > z_s + min_cone_clear - 0.04 {
+                        for &(dx, dy, cz) in &cone_offsets {
+                            let nx_i = c_ix + dx;
+                            let ny_i = c_iy + dy;
+                            if nx_i >= 0
+                                && (nx_i as usize) < c_nx
+                                && ny_i >= 0
+                                && (ny_i as usize) < c_ny
+                            {
+                                let zv = dep_coarse_max_z[ny_i as usize * c_nx + nx_i as usize];
+                                if zv > z_s + cz - 0.04 {
+                                    dep_ok = false;
+                                    break 'dep_shroud;
+                                }
+                            }
+                        }
+                    }
+                    if check_dep_shroud && dep.max_z > z_s + shroud_flat_clear - 0.04 {
+                        let z_lim = z_s + shroud_flat_clear - 0.04;
+                        for &(dx, dy) in &shroud_flat_offsets {
+                            let nx_i = c_ix + dx;
+                            let ny_i = c_iy + dy;
+                            if nx_i >= 0
+                                && (nx_i as usize) < c_nx
+                                && ny_i >= 0
+                                && (ny_i as usize) < c_ny
+                            {
+                                if dep_coarse_max_z[ny_i as usize * c_nx + nx_i as usize] > z_lim {
+                                    dep_ok = false;
+                                    break 'dep_shroud;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !dep_ok {
+                continue;
+            }
 
-            // 3. Check trapping of any other remaining stroke in `rem_grid`.
+            // 3. Check local trapping of any other remaining stroke in `rem_grid` (tip + two-tier cone/shroud).
+            // Two clusters > `shroud_radius` apart never block each other.
             let mut traps_other = false;
             if st.z_max > global_min_ceil {
-                'sample_loop: for &(x, y, z, _, _) in &st.samples {
+                'tip_loop: for &(x, y, z, _, _) in &st.samples {
                     if z <= global_min_ceil {
                         continue;
                     }
@@ -3637,10 +3862,75 @@ fn schedule_conformal_layer(
                                 && (ny_i as usize) < dep.ny
                             {
                                 let cidx = ny_i as usize * dep.nx + nx_i as usize;
-                                for &(sid, q_ceil) in &rem_grid[cidx] {
+                                for &(sid, q_ceil, _) in &rem_grid[cidx] {
                                     if sid != st.id && z > q_ceil {
                                         traps_other = true;
-                                        break 'sample_loop;
+                                        break 'tip_loop;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !traps_other {
+                let check_rem_cone = st.z_max > global_min_z + min_cone_clear - 0.04;
+                let check_rem_shroud = st.z_max > global_min_z + shroud_flat_clear - 0.04;
+                if check_rem_cone || check_rem_shroud {
+                    'shroud_loop: for &(cidx_s, z_s) in &st.cell_max_z {
+                        let c_ix = ((cidx_s % dep.nx) / 2) as isize;
+                        let c_iy = ((cidx_s / dep.nx) / 2) as isize;
+                        if check_rem_cone && z_s > global_min_z + min_cone_clear - 0.04 {
+                            for &(dx, dy, cz) in &cone_offsets {
+                                let nx_i = c_ix + dx;
+                                let ny_i = c_iy + dy;
+                                if nx_i >= 0
+                                    && (nx_i as usize) < c_nx
+                                    && ny_i >= 0
+                                    && (ny_i as usize) < c_ny
+                                {
+                                    let cc = ny_i as usize * c_nx + nx_i as usize;
+                                    if z_s > rem_coarse_min_z[cc] + cz - 0.04 {
+                                        let fx0 = nx_i as usize * 2;
+                                        let fy0 = ny_i as usize * 2;
+                                        for fy in fy0..(fy0 + 2).min(dep.ny) {
+                                            for fx in fx0..(fx0 + 2).min(dep.nx) {
+                                                for &(sid, _, q_z) in &rem_grid[fy * dep.nx + fx] {
+                                                    if sid != st.id && z_s > q_z + cz - 0.04 {
+                                                        traps_other = true;
+                                                        break 'shroud_loop;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if check_rem_shroud && z_s > global_min_z + shroud_flat_clear - 0.04 {
+                            let req_z = z_s - shroud_flat_clear + 0.04;
+                            for &(dx, dy) in &shroud_flat_offsets {
+                                let nx_i = c_ix + dx;
+                                let ny_i = c_iy + dy;
+                                if nx_i >= 0
+                                    && (nx_i as usize) < c_nx
+                                    && ny_i >= 0
+                                    && (ny_i as usize) < c_ny
+                                {
+                                    let cc = ny_i as usize * c_nx + nx_i as usize;
+                                    if rem_coarse_min_z[cc] < req_z {
+                                        let fx0 = nx_i as usize * 2;
+                                        let fy0 = ny_i as usize * 2;
+                                        for fy in fy0..(fy0 + 2).min(dep.ny) {
+                                            for fx in fx0..(fx0 + 2).min(dep.nx) {
+                                                for &(sid, _, q_z) in &rem_grid[fy * dep.nx + fx] {
+                                                    if sid != st.id && q_z < req_z {
+                                                        traps_other = true;
+                                                        break 'shroud_loop;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3655,12 +3945,99 @@ fn schedule_conformal_layer(
             best_score = cand_score;
             best_idx = Some(idx);
             best_rev = cand_rev;
+            best_xy_dist = cand_xy;
+        }
+
+        // Local-cluster focus: before jumping across the plate (> 8 mm) to another cluster,
+        // check if the current local cluster merely needs a local steep-flank Z-cut to keep
+        // climbing smoothly bottom-to-top.
+        if best_idx.is_some()
+            && consec_local_splits < 2
+            && local_split_guard < 4096
+            && best_xy_dist > LOCAL_CLUSTER_JUMP_MM
+        {
+            if let Some(cp) = cur_pos {
+                let center = [cp[0], cp[1]];
+                let mut local_z_floor = f64::INFINITY;
+                for st in active.iter().flatten() {
+                    if stroke_within_radius(st, center, LOCAL_SPLIT_RADIUS_MM)
+                        && st.z_min < local_z_floor
+                    {
+                        local_z_floor = st.z_min;
+                    }
+                }
+                if local_z_floor.is_finite() {
+                    let mut margin_floor = f64::INFINITY;
+                    for st in active.iter().flatten() {
+                        if stroke_within_radius(st, center, LOCAL_SPLIT_RADIUS_MM)
+                            && st.z_min <= local_z_floor + 0.10
+                        {
+                            for &(_, _, z, ceil, _) in &st.samples {
+                                if z <= local_z_floor + 0.10 {
+                                    margin_floor = margin_floor.min(ceil - z);
+                                }
+                            }
+                        }
+                    }
+                    let adaptive_band = if margin_floor.is_finite() {
+                        (margin_floor - 0.004).clamp(0.018, 0.080)
+                    } else {
+                        0.050
+                    };
+                    let z_cut = local_z_floor + adaptive_band;
+                    let min_split_layer = active
+                        .iter()
+                        .flatten()
+                        .filter(|st| {
+                            stroke_within_radius(st, center, LOCAL_SPLIT_RADIUS_MM)
+                                && st.z_min < z_cut - 1e-4
+                                && st.z_max > z_cut + 1e-4
+                        })
+                        .map(|st| st.ep.provenance.layer_index.unwrap_or(0))
+                        .min();
+                    let mut did_local_split = false;
+                    let mut newly_added: Vec<SchedStroke> = Vec::new();
+                    for slot in &mut active {
+                        let needs_split = slot.as_ref().is_some_and(|st| {
+                            stroke_within_radius(st, center, LOCAL_SPLIT_RADIUS_MM)
+                                && st.z_min < z_cut - 1e-4
+                                && st.z_max > z_cut + 1e-4
+                                && min_split_layer
+                                    .is_none_or(|ml| st.ep.provenance.layer_index.unwrap_or(0) <= ml)
+                        });
+                        if needs_split {
+                            let st = slot.take().unwrap();
+                            remaining_count -= 1;
+                            remove_rem(&st, &mut rem_grid, &mut rem_coarse_min_z);
+                            let (below, above) = split_extrude_path_at_z(&st.ep, z_cut);
+                            did_local_split = true;
+                            for sub in below.into_iter().chain(above.into_iter()) {
+                                let nst =
+                                    make_sched_stroke(next_id, sub, dep, default_lh, tip_r_eff);
+                                next_id += 1;
+                                insert_rem(&nst, dep, &mut rem_grid, &mut rem_coarse_min_z);
+                                newly_added.push(nst);
+                                remaining_count += 1;
+                            }
+                        }
+                    }
+                    for nst in newly_added {
+                        active.push(Some(nst));
+                    }
+                    if did_local_split {
+                        local_split_guard += 1;
+                        consec_local_splits += 1;
+                        continue;
+                    }
+                }
+            }
         }
 
         if let Some(bi) = best_idx {
+            consec_local_splits = 0;
             let mut st = active[bi].take().unwrap();
             remaining_count -= 1;
-            remove_rem(&st, &mut rem_grid);
+            remove_rem(&st, &mut rem_grid, &mut rem_coarse_min_z);
 
             if best_rev && !st.ep.closed {
                 reverse_extrude_path(&mut st.ep);
@@ -3709,6 +4086,7 @@ fn schedule_conformal_layer(
             if stitched {
                 // Stamp the bridge segment + newly appended stroke into `dep`.
                 dep.stamp_path(&st.ep);
+                stamp_coarse_dep(&st.ep, dep, &mut dep_coarse_max_z);
                 if let Some(prev) = ordered.last() {
                     let n = prev.points.len();
                     if n >= 2 {
@@ -3721,6 +4099,7 @@ fn schedule_conformal_layer(
                 }
             } else {
                 dep.stamp_path(&st.ep);
+                stamp_coarse_dep(&st.ep, dep, &mut dep_coarse_max_z);
                 cur_pos = Some(st.ep.end());
                 ordered.push(st.ep);
             }
@@ -3728,7 +4107,97 @@ fn schedule_conformal_layer(
         }
 
         // Cycle-breaking path: all remaining strokes are mutually blocked.
-        // Split ONLY strokes crossing the adaptive Z-cut above `z_floor`.
+        // First try splitting ONLY the local cluster around `cur_pos` (or the lowest-Z seed)
+        // so we don't slice unrelated clusters across the whole plate into thin Z-bands.
+        let mut did_split = false;
+        if consec_local_splits < 2 && local_split_guard < 4096 {
+            let seed_xy = cur_pos.map(|cp| [cp[0], cp[1]]).or_else(|| {
+                active
+                    .iter()
+                    .flatten()
+                    .min_by(|a, b| a.z_min.total_cmp(&b.z_min))
+                    .map(|st| {
+                        let p = st.ep.start();
+                        [p[0], p[1]]
+                    })
+            });
+            if let Some(center) = seed_xy {
+                let mut local_z_floor = f64::INFINITY;
+                for st in active.iter().flatten() {
+                    if stroke_within_radius(st, center, DEADLOCK_LOCAL_RADIUS_MM)
+                        && st.z_min < local_z_floor
+                    {
+                        local_z_floor = st.z_min;
+                    }
+                }
+                if local_z_floor.is_finite() {
+                    let mut margin_floor = f64::INFINITY;
+                    for st in active.iter().flatten() {
+                        if stroke_within_radius(st, center, DEADLOCK_LOCAL_RADIUS_MM)
+                            && st.z_min <= local_z_floor + 0.10
+                        {
+                            for &(_, _, z, ceil, _) in &st.samples {
+                                if z <= local_z_floor + 0.10 {
+                                    margin_floor = margin_floor.min(ceil - z);
+                                }
+                            }
+                        }
+                    }
+                    let adaptive_band = if margin_floor.is_finite() {
+                        (margin_floor - 0.004).clamp(0.018, 0.080)
+                    } else {
+                        0.050
+                    };
+                    let z_cut = local_z_floor + adaptive_band;
+                    let min_split_layer = active
+                        .iter()
+                        .flatten()
+                        .filter(|st| {
+                            stroke_within_radius(st, center, DEADLOCK_LOCAL_RADIUS_MM)
+                                && st.z_min < z_cut - 1e-4
+                                && st.z_max > z_cut + 1e-4
+                        })
+                        .map(|st| st.ep.provenance.layer_index.unwrap_or(0))
+                        .min();
+                    let mut newly_added: Vec<SchedStroke> = Vec::new();
+                    for slot in &mut active {
+                        let needs_split = slot.as_ref().is_some_and(|st| {
+                            stroke_within_radius(st, center, DEADLOCK_LOCAL_RADIUS_MM)
+                                && st.z_min < z_cut - 1e-4
+                                && st.z_max > z_cut + 1e-4
+                                && min_split_layer
+                                    .is_none_or(|ml| st.ep.provenance.layer_index.unwrap_or(0) <= ml)
+                        });
+                        if needs_split {
+                            let st = slot.take().unwrap();
+                            remaining_count -= 1;
+                            remove_rem(&st, &mut rem_grid, &mut rem_coarse_min_z);
+                            let (below, above) = split_extrude_path_at_z(&st.ep, z_cut);
+                            did_split = true;
+                            for sub in below.into_iter().chain(above.into_iter()) {
+                                let nst =
+                                    make_sched_stroke(next_id, sub, dep, default_lh, tip_r_eff);
+                                next_id += 1;
+                                insert_rem(&nst, dep, &mut rem_grid, &mut rem_coarse_min_z);
+                                newly_added.push(nst);
+                                remaining_count += 1;
+                            }
+                        }
+                    }
+                    for nst in newly_added {
+                        active.push(Some(nst));
+                    }
+                    if did_split {
+                        local_split_guard += 1;
+                        consec_local_splits += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Global cycle-breaking fallback if local cluster splitting couldn't unblock anything.
+        consec_local_splits = 0;
         let mut z_floor = f64::INFINITY;
         for st in active.iter().flatten() {
             if st.z_min < z_floor {
@@ -3752,13 +4221,9 @@ fn schedule_conformal_layer(
         };
         let z_cut = z_floor + adaptive_band;
 
-        let mut did_split = false;
         let mut newly_added: Vec<SchedStroke> = Vec::new();
-        if split_guard < 512 {
-            split_guard += 1;
-            // Only split strokes at the lowest layer_index among strokes crossing `z_cut`,
-            // so a cycle in the bridge/sub-bridge layer never prematurely Z-slices intact
-            // 3D top-skin ribbons that are simply waiting for the bridge below them to finish.
+        if global_split_guard < 512 {
+            global_split_guard += 1;
             let min_split_layer = active
                 .iter()
                 .flatten()
@@ -3775,13 +4240,13 @@ fn schedule_conformal_layer(
                 if needs_split {
                     let st = slot.take().unwrap();
                     remaining_count -= 1;
-                    remove_rem(&st, &mut rem_grid);
+                    remove_rem(&st, &mut rem_grid, &mut rem_coarse_min_z);
                     let (below, above) = split_extrude_path_at_z(&st.ep, z_cut);
                     did_split = true;
                     for sub in below.into_iter().chain(above.into_iter()) {
                         let nst = make_sched_stroke(next_id, sub, dep, default_lh, tip_r_eff);
                         next_id += 1;
-                        insert_rem(&nst, dep, &mut rem_grid);
+                        insert_rem(&nst, dep, &mut rem_grid, &mut rem_coarse_min_z);
                         newly_added.push(nst);
                         remaining_count += 1;
                     }
@@ -3805,8 +4270,9 @@ fn schedule_conformal_layer(
             };
             let st = active[fi].take().unwrap();
             remaining_count -= 1;
-            remove_rem(&st, &mut rem_grid);
+            remove_rem(&st, &mut rem_grid, &mut rem_coarse_min_z);
             dep.stamp_path(&st.ep);
+            stamp_coarse_dep(&st.ep, dep, &mut dep_coarse_max_z);
             cur_pos = Some(st.ep.end());
             ordered.push(st.ep);
         }
@@ -4082,29 +4548,71 @@ fn build_local_safe_travel(
     let is_hidden = !prev_vis && !next_vis;
     let xy_dist = (to[0] - from[0]).hypot(to[1] - from[1]);
 
-    // Direct zero-Z-hop, zero-retract short hop when completely collision-free.
+    // Build a fast +0.20 mm ramped 3D micro-arch (3-point for 0.35 < d_xy <= 1.2 mm,
+    // 4-point trapezoid with 0.5 mm ramps for d_xy > 1.2 mm) so the nozzle NEVER drags
+    // horizontally at 0.00 mm across fresh PLA ridges while avoiding pure-vertical Z stalls.
+    let try_micro_arch = |a: Vec3, b: Vec3| -> Option<Vec<Vec3>> {
+        let d_xy = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if d_xy <= 0.35 {
+            return if travel_dep.is_direct_segment_clear(a, b, default_lh, running_max_z) {
+                Some(vec![a, b])
+            } else {
+                None
+            };
+        }
+        let z_hop = (a[2].max(b[2]) + 0.20).min(machine.printable_height);
+        if d_xy <= 1.2 {
+            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), z_hop];
+            if travel_dep.is_direct_segment_clear(a, mid, default_lh, running_max_z)
+                && travel_dep.is_direct_segment_clear(mid, b, default_lh, running_max_z)
+            {
+                return Some(vec![a, mid, b]);
+            }
+        } else {
+            let frac = (0.5 / d_xy).clamp(0.0, 0.45);
+            let p_up = [
+                a[0] + frac * (b[0] - a[0]),
+                a[1] + frac * (b[1] - a[1]),
+                z_hop,
+            ];
+            let p_dn = [
+                b[0] - frac * (b[0] - a[0]),
+                b[1] - frac * (b[1] - a[1]),
+                z_hop,
+            ];
+            if travel_dep.is_direct_segment_clear(a, p_up, default_lh, running_max_z)
+                && travel_dep.is_direct_segment_clear(p_up, p_dn, default_lh, running_max_z)
+                && travel_dep.is_direct_segment_clear(p_dn, b, default_lh, running_max_z)
+            {
+                return Some(vec![a, p_up, p_dn, b]);
+            }
+        }
+        None
+    };
+
+    // Short hop (zero-retract) using a smooth +0.20 mm ramped micro-arch when collision-free.
     let short_hop_max_xy = if is_hidden { 2.5 } else { 1.2 };
-    if xy_dist <= short_hop_max_xy
-        && travel_dep.is_direct_segment_clear(from, to, default_lh, running_max_z)
-    {
-        return TravelMove {
-            points: vec![from, to],
-            role: Role::Travel,
-            speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
-            retract: false,
-            retract_distance: 0.0,
-            retract_speed: recipe
-                .retract_speed
-                .clamp(10.0, machine.max_retract_speed),
-            unretract_speed: recipe
-                .unretract_speed
-                .clamp(10.0, machine.max_retract_speed),
-            unretract_extra: 0.0,
-            wipe_points: None,
-            wipe_while_retracting: false,
-            provenance: Provenance::new("conformal_travel", Some(layer_index))
-                .with_tag("conformal"),
-        };
+    if xy_dist <= short_hop_max_xy {
+        if let Some(arch_pts) = try_micro_arch(from, to) {
+            return TravelMove {
+                points: arch_pts,
+                role: Role::Travel,
+                speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
+                retract: false,
+                retract_distance: 0.0,
+                retract_speed: recipe
+                    .retract_speed
+                    .clamp(10.0, machine.max_retract_speed),
+                unretract_speed: recipe
+                    .unretract_speed
+                    .clamp(10.0, machine.max_retract_speed),
+                unretract_extra: 0.0,
+                wipe_points: None,
+                wipe_while_retracting: false,
+                provenance: Provenance::new("conformal_travel", Some(layer_index))
+                    .with_tag("conformal"),
+            };
+        }
     }
 
     // For longer moves or moves crossing an obstacle, compute retract + wipe first,
@@ -4148,31 +4656,30 @@ fn build_local_safe_travel(
         .and_then(|w| w.last().copied())
         .unwrap_or(from);
 
-    // On hidden layers, if the direct 3D segment `[start_pt, to]` is already completely clear
-    // of both nozzle tip and shroud/cone, skip the Z-hop (keeping retract/wipe for stringing).
-    if is_hidden
-        && travel_dep.is_direct_segment_clear(start_pt, to, default_lh, running_max_z)
-    {
-        return TravelMove {
-            points: vec![start_pt, to],
-            role: Role::Travel,
-            speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
-            retract,
-            retract_distance: recipe
-                .retract_distance
-                .clamp(0.0, machine.extruder.max_retract_distance),
-            retract_speed: recipe
-                .retract_speed
-                .clamp(10.0, machine.max_retract_speed),
-            unretract_speed: recipe
-                .unretract_speed
-                .clamp(10.0, machine.max_retract_speed),
-            unretract_extra: recipe.unretract_extra,
-            wipe_points,
-            wipe_while_retracting: recipe.wipe_while_retracting,
-            provenance: Provenance::new("conformal_travel", Some(layer_index))
-                .with_tag("conformal"),
-        };
+    // On hidden layers, use a fast +0.20 mm ramped micro-arch whenever clear (keeping retract/wipe).
+    if is_hidden {
+        if let Some(arch_pts) = try_micro_arch(start_pt, to) {
+            return TravelMove {
+                points: arch_pts,
+                role: Role::Travel,
+                speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
+                retract,
+                retract_distance: recipe
+                    .retract_distance
+                    .clamp(0.0, machine.extruder.max_retract_distance),
+                retract_speed: recipe
+                    .retract_speed
+                    .clamp(10.0, machine.max_retract_speed),
+                unretract_speed: recipe
+                    .unretract_speed
+                    .clamp(10.0, machine.max_retract_speed),
+                unretract_extra: recipe.unretract_extra,
+                wipe_points,
+                wipe_while_retracting: recipe.wipe_while_retracting,
+                provenance: Provenance::new("conformal_travel", Some(layer_index))
+                    .with_tag("conformal"),
+            };
+        }
     }
 
     let (max_tip_z, max_shroud_req_z) =
