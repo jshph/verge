@@ -1377,9 +1377,9 @@ pub fn generate_topo_contours(
 /// - Traces RK2 streamlines with a damped Newton elevation-projection step on steep flanks
 ///   (`|∇z| >= 0.22`) to eliminate Z-drift along winding ridges while preserving true 3D `dZ`
 ///   climb on gentle regions (`|∇z| < 0.22`).
-/// - Applies a `0.85 * w0` spacing guard, filters tiny `< 1.8 * w0` stubs, computes smooth
-///   rate-limited adaptive widths in `[0.75 * w0, 1.35 * w0]`, and orders streamlines
-///   bottom-to-top by elevation (valley → flank → ridge crest).
+/// - Applies a `0.80 * w0` spacing guard (`seed_sep = 0.92 * w0`), filters tiny `< 2.2 * w0`
+///   stubs, computes smooth rate-limited adaptive widths in `[0.88 * w0, 1.30 * w0]`, and orders
+///   streamlines bottom-to-top by elevation (valley → flank → ridge crest).
 pub fn generate_uphill_streamlines(
     grid: &PatternGrid<'_>,
     w0: f64,
@@ -1562,11 +1562,11 @@ pub fn generate_uphill_streamlines(
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let ds = (0.5 * w0).min(max_seg_len_mm.max(0.15)).clamp(0.10, 0.50);
-    // Jobard-Lefer hysteresis (`min_sep < seed_sep`): seed only where a genuine gap exists,
-    // and let active streamlines narrow smoothly down to `0.78 * w0` (matching `w_min = 0.75 * w0`)
-    // instead of pinching off into short 2-3 mm stubs along converging ridge flanks.
-    let min_sep = 0.78 * w0;
-    let seed_sep = 1.0 * w0;
+    // Jobard-Lefer hysteresis (`min_sep < seed_sep`): seed tightly enough (`0.92 * w0`) to close
+    // diverging valley/flank gaps while letting active streamlines narrow smoothly down to
+    // `0.80 * w0` without overlapping blobs or pinching off into short stubs.
+    let min_sep = 0.80 * w0;
+    let seed_sep = 0.92 * w0;
     let max_steps = ((200.0 / ds).ceil() as usize).clamp(120, 600);
 
     let mut streamlines: Vec<(u32, f64, Vec<[f64; 2]>)> = Vec::new();
@@ -1651,7 +1651,7 @@ pub fn generate_uphill_streamlines(
         back.extend(fwd);
 
         let arc_len: f64 = back.windows(2).map(|w| dist2(w[0], w[1])).sum();
-        if back.len() >= 3 && arc_len >= 1.8 * w0 {
+        if back.len() >= 3 && arc_len >= 2.2 * w0 {
             let mut z_sum = 0.0_f64;
             let mut z_cnt = 0usize;
             for &p in &back {
@@ -1674,9 +1674,9 @@ pub fn generate_uphill_streamlines(
     // Order streamlines strictly bottom-to-top by mean elevation.
     streamlines.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-    // Compute smooth adaptive line width per vertex in `[0.75 * w0, 1.35 * w0]`.
-    let w_min = 0.75 * w0;
-    let w_max = 1.35 * w0;
+    // Compute smooth adaptive line width per vertex in `[0.88 * w0, 1.30 * w0]`.
+    let w_min = 0.88 * w0;
+    let w_max = 1.30 * w0;
     let max_dw_per_mm = 0.08;
     let mut out = Vec::with_capacity(streamlines.len());
 
@@ -2169,10 +2169,10 @@ mod tests {
             assert_eq!(pts.len(), widths.len());
             for &w in widths {
                 assert!(
-                    w >= 0.75 * w0 - 1e-9 && w <= 1.35 * w0 + 1e-9,
+                    w >= 0.88 * w0 - 1e-9 && w <= 1.30 * w0 + 1e-9,
                     "adaptive width {w:.4} out of bounds [{:.4}, {:.4}]",
-                    0.75 * w0,
-                    1.35 * w0
+                    0.88 * w0,
+                    1.30 * w0
                 );
             }
             let mean_z: f64 = pts
@@ -2413,9 +2413,9 @@ mod tests {
         for (pts, _) in &streams {
             let len = polyline_length(pts, false);
             assert!(
-                len >= 1.8 * w0 - 1e-6,
+                len >= 2.2 * w0 - 1e-6,
                 "emitted tiny stub streamline of length {len:.3} mm (< {:.3} mm)",
-                1.8 * w0
+                2.2 * w0
             );
             lengths.push(len);
 

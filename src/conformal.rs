@@ -2282,6 +2282,9 @@ where
     let mut seg_lens = Vec::with_capacity(m_sub);
     let mut seg_areas = Vec::with_capacity(m_sub);
 
+    let is_visible_top_skin =
+        role.is_visible_surface() && feature_id == "conformal_top_skin";
+
     for k in 0..m_sub {
         let p0 = pts[k];
         let p1 = pts[k + 1];
@@ -2297,6 +2300,12 @@ where
         let ny_t = dx / ds_xy;
         let g_cross = gx * nx_t + gy * ny_t;
         let cos_cross = (1.0 / (1.0 + g_cross * g_cross).sqrt()).clamp(0.5, 1.0);
+        let cos_slope = 1.0 / (1.0 + gx * gx + gy * gy).sqrt();
+        let slope_flow_boost = if is_visible_top_skin && cos_slope < 0.978 {
+            1.04
+        } else {
+            1.0
+        };
 
         let w_base = w_ovr
             .as_ref()
@@ -2306,7 +2315,9 @@ where
         let lw_raw = (w_base / cos_cross).clamp(lw_lo, lw_hi);
         let lh = (dz_nom * (ds_xy / ds) * (w_base / lw_raw)).clamp(h_min, h_max);
         let min_aspect_lw = lh * ext.min_width_to_height_ratio * 1.05;
-        let lw = lw_raw.max(min_aspect_lw).clamp(lw_lo, lw_hi);
+        let lw = (lw_raw * slope_flow_boost)
+            .max(min_aspect_lw)
+            .clamp(lw_lo, lw_hi);
 
         per_lw.push(lw);
         per_lh.push(lh);
@@ -2705,6 +2716,17 @@ fn split_extrude_path_at_z(ep: &ExtrudePath, z_cut: f64) -> (Vec<ExtrudePath>, V
     let mut cur_spd: Vec<f64> = Vec::new();
     let mut cur_fs: Option<Vec<f64>> = if has_fs { Some(Vec::new()) } else { None };
 
+    let min_sub_len = if ep.role.is_visible_surface()
+        && matches!(
+            ep.provenance.feature_id.as_str(),
+            "conformal_top_skin" | "conformal_perimeter"
+        )
+    {
+        1.0
+    } else {
+        0.08
+    };
+
     let flush = |is_below: bool,
                  below_runs: &mut Vec<ExtrudePath>,
                  above_runs: &mut Vec<ExtrudePath>,
@@ -2719,7 +2741,7 @@ fn split_extrude_path_at_z(ep: &ExtrudePath, z_cut: f64) -> (Vec<ExtrudePath>, V
             let lhs = std::mem::take(cur_lh);
             let spds = std::mem::take(cur_spd);
             let fss = cur_fs.as_mut().map(std::mem::take);
-            if let Some(sub) = build_clipped_subpath(ep, pts, lws, lhs, spds, fss, 0.08) {
+            if let Some(sub) = build_clipped_subpath(ep, pts, lws, lhs, spds, fss, min_sub_len) {
                 if is_below {
                     below_runs.push(sub);
                 } else {
@@ -4591,7 +4613,10 @@ fn build_local_safe_travel(
     };
 
     // Short hop (zero-retract) using a smooth +0.20 mm ramped micro-arch when collision-free.
-    let short_hop_max_xy = if is_hidden { 2.5 } else { 1.2 };
+    // On visible layers, ALWAYS retract whenever xy_dist > 0.45 mm so molten wisps never drag
+    // across the top surface; only allow no-retract micro-arches on hidden hops <= 1.5 mm.
+    let is_visible = !is_hidden;
+    let short_hop_max_xy = if is_hidden { 1.5 } else { 0.45 };
     if xy_dist <= short_hop_max_xy {
         if let Some(arch_pts) = try_micro_arch(from, to) {
             return TravelMove {
@@ -4617,12 +4642,12 @@ fn build_local_safe_travel(
 
     // For longer moves or moves crossing an obstacle, compute retract + wipe first,
     // then lift only to the local obstacle-clearing Z along `[start_pt, to]`.
-    let retract_thresh = if is_hidden {
-        recipe.min_travel_for_retract.max(2.5)
+    let retract = if is_visible {
+        xy_dist > 0.45 && recipe.retract_distance > 0.0
     } else {
-        recipe.min_travel_for_retract
+        let retract_thresh = recipe.min_travel_for_retract.max(1.5);
+        xy_dist > retract_thresh && recipe.retract_distance > 0.0
     };
-    let retract = xy_dist >= retract_thresh && recipe.retract_distance > 0.0;
     let wipe_points = if retract && xy_dist > 2.0 {
         let wipe_d = if recipe.wipe_distance > 0.0 {
             recipe.wipe_distance
@@ -4656,17 +4681,22 @@ fn build_local_safe_travel(
         .and_then(|w| w.last().copied())
         .unwrap_or(from);
 
-    // On hidden layers, use a fast +0.20 mm ramped micro-arch whenever clear (keeping retract/wipe).
-    if is_hidden {
+    // Use a fast +0.20 mm ramped micro-arch whenever clear on hidden layers or short retracted
+    // visible hops (<= 1.2 mm), keeping retract/wipe active.
+    if is_hidden || xy_dist <= 1.2 {
         if let Some(arch_pts) = try_micro_arch(start_pt, to) {
             return TravelMove {
                 points: arch_pts,
                 role: Role::Travel,
                 speed: recipe.travel_speed.clamp(30.0, machine.max_velocity),
                 retract,
-                retract_distance: recipe
-                    .retract_distance
-                    .clamp(0.0, machine.extruder.max_retract_distance),
+                retract_distance: if retract {
+                    recipe
+                        .retract_distance
+                        .clamp(0.0, machine.extruder.max_retract_distance)
+                } else {
+                    0.0
+                },
                 retract_speed: recipe
                     .retract_speed
                     .clamp(10.0, machine.max_retract_speed),
@@ -4900,8 +4930,8 @@ pub fn apply_conformal_top_skin(
     );
     let min_conformal_speed = program.machine.min_print_speed.max(15.0);
     let bridge_speed = (analysis.planar_infill_speed * 0.85).clamp(min_conformal_speed, 180.0);
-    let skin_speed = (analysis.planar_top_speed * 0.75).clamp(min_conformal_speed, 130.0);
-    let bridge_perim_speed = (analysis.planar_top_speed * 0.75).clamp(min_conformal_speed, 140.0);
+    let skin_speed = (analysis.planar_top_speed * 0.55).clamp(min_conformal_speed, 65.0);
+    let bridge_perim_speed = (analysis.planar_top_speed * 0.75).clamp(min_conformal_speed, 80.0);
 
     // Alignment self-check: Z bounds and XY extents must match.
     let dz_lo = (m_min[2] - p_min[2]).abs();
@@ -5690,7 +5720,7 @@ pub fn apply_conformal_top_skin(
         let perim_count = options.conformal_perimeters.min(3);
         let mut perim_rings: Vec<(usize, Vec<Vec2>)> = Vec::new();
         for p in 0..perim_count {
-            let iso = boundary_off + (0.5 + p as f64) * w0;
+            let iso = boundary_off + (0.80 + p as f64) * w0;
             let raw_loops = extract_marching_squares_loops(&grid, &sdf_2d, iso, 2.5 * w0);
             for ring in raw_loops {
                 let clean = smooth_and_resample_loop(
@@ -5706,7 +5736,7 @@ pub fn apply_conformal_top_skin(
         }
 
         let fill_inset = if perim_count > 0 && !perim_rings.is_empty() {
-            (perim_count as f64) * w0
+            (perim_count as f64 + 0.30) * w0
         } else {
             inset_mm
         };
@@ -5851,7 +5881,7 @@ pub fn apply_conformal_top_skin(
                     }
 
                     let sub_pgrid = pgrid.with_mask(&sub_bridge_mask);
-                    let sub_bridge_spacing = 1.45 * w0;
+                    let sub_bridge_spacing = 1.15 * w0;
                     let sub_polylines: Vec<(Vec<[f64; 2]>, bool)> = if region.relief > 0.45 {
                         generate_topo_contours(
                             &sub_pgrid,
@@ -6018,7 +6048,7 @@ pub fn apply_conformal_top_skin(
             } else {
                 pgrid
             };
-            let bridge_spacing = 1.30 * w0;
+            let bridge_spacing = 0.98 * w0;
             let bridge_polylines: Vec<(Vec<[f64; 2]>, bool)> =
                 if selected_pattern != ConformalPattern::Aligned && region.relief > 0.45 {
                     generate_topo_contours(
