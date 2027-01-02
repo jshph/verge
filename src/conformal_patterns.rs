@@ -1677,9 +1677,9 @@ pub fn generate_uphill_streamlines(
     // Order streamlines strictly bottom-to-top by mean elevation.
     streamlines.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-    // Compute smooth adaptive line width per vertex in `[0.86 * w0, 1.18 * w0]`.
-    let w_min = 0.86 * w0;
-    let w_max = 1.18 * w0;
+    // Compute smooth adaptive line width per vertex in `[0.68 * w0, 1.42 * w0]`.
+    let w_min = 0.68 * w0;
+    let w_max = 1.42 * w0;
     let max_dw_per_mm = 0.08;
     let mut out = Vec::with_capacity(streamlines.len());
 
@@ -2033,7 +2033,7 @@ fn append_bridge_subdivided(
     }
 }
 
-/// Compute smooth, rate-limited per-vertex adaptive widths in `[0.86 * w0, 1.18 * w0]`
+/// Compute smooth, rate-limited per-vertex adaptive widths in `[0.68 * w0, 1.42 * w0]`
 /// across all emitted ribbons (measuring adjacent passes of the same spiral/serpentine
 /// while excluding nearby vertices along the same stroke within `2.5 * w0` arc length).
 fn compute_adaptive_widths(
@@ -2109,8 +2109,8 @@ fn compute_adaptive_widths(
         ribbon_total_len.push(total);
     }
 
-    let w_min = 0.86 * w0;
-    let w_max = 1.18 * w0;
+    let w_min = 0.68 * w0;
+    let w_max = 1.42 * w0;
     let self_arc_excl = 2.5 * w0;
     let max_dw_per_mm = 0.08;
     let mut all_widths = Vec::with_capacity(ribbons.len());
@@ -3134,10 +3134,10 @@ mod tests {
             assert_eq!(pts.len(), widths.len());
             for &w in widths {
                 assert!(
-                    w >= 0.86 * w0 - 1e-9 && w <= 1.18 * w0 + 1e-9,
+                    w >= 0.68 * w0 - 1e-9 && w <= 1.42 * w0 + 1e-9,
                     "adaptive width {w:.4} out of bounds [{:.4}, {:.4}]",
-                    0.86 * w0,
-                    1.18 * w0
+                    0.68 * w0,
+                    1.42 * w0
                 );
             }
             let mean_z: f64 = pts
@@ -3518,10 +3518,10 @@ mod tests {
 
                 for &w in widths {
                     assert!(
-                        w >= 0.86 * w0 - 1e-9 && w <= 1.18 * w0 + 1e-9,
+                        w >= 0.68 * w0 - 1e-9 && w <= 1.42 * w0 + 1e-9,
                         "adaptive width {w:.4} out of bounds [{:.4}, {:.4}]",
-                        0.86 * w0,
-                        1.18 * w0
+                        0.68 * w0,
+                        1.42 * w0
                     );
                 }
 

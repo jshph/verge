@@ -2269,7 +2269,7 @@ where
 
     let d = machine.nozzle_diameter;
     let ext = &machine.extruder;
-    let lw_lo = (0.85 * d).max(ext.min_line_width_ratio * d);
+    let lw_lo = (0.65 * d).max(ext.min_line_width_ratio * d);
     let lw_hi = (1.55 * d).min(ext.max_line_width_ratio * d);
     let w0_default = base_recipe.line_width.mean().clamp(0.95 * d, 1.25 * d);
     let flow_ratio = base_recipe.flow_ratio.clamp(0.5, 1.5);
