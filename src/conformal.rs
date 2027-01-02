@@ -2282,9 +2282,6 @@ where
     let mut seg_lens = Vec::with_capacity(m_sub);
     let mut seg_areas = Vec::with_capacity(m_sub);
 
-    let is_visible_top_skin =
-        role.is_visible_surface() && feature_id == "conformal_top_skin";
-
     for k in 0..m_sub {
         let p0 = pts[k];
         let p1 = pts[k + 1];
@@ -2300,12 +2297,6 @@ where
         let ny_t = dx / ds_xy;
         let g_cross = gx * nx_t + gy * ny_t;
         let cos_cross = (1.0 / (1.0 + g_cross * g_cross).sqrt()).clamp(0.5, 1.0);
-        let cos_slope = 1.0 / (1.0 + gx * gx + gy * gy).sqrt();
-        let slope_flow_boost = if is_visible_top_skin && cos_slope < 0.978 {
-            1.04
-        } else {
-            1.0
-        };
 
         let w_base = w_ovr
             .as_ref()
@@ -2315,9 +2306,7 @@ where
         let lw_raw = (w_base / cos_cross).clamp(lw_lo, lw_hi);
         let lh = (dz_nom * (ds_xy / ds) * (w_base / lw_raw)).clamp(h_min, h_max);
         let min_aspect_lw = lh * ext.min_width_to_height_ratio * 1.05;
-        let lw = (lw_raw * slope_flow_boost)
-            .max(min_aspect_lw)
-            .clamp(lw_lo, lw_hi);
+        let lw = lw_raw.max(min_aspect_lw).clamp(lw_lo, lw_hi);
 
         per_lw.push(lw);
         per_lh.push(lh);
@@ -3261,7 +3250,7 @@ fn compute_stroke_self_traps(
 /// with ~22–25 microns of real-world extrusion-swell and Z-backlash buffer.
 #[inline]
 fn tip_ceil_margin(lh: f64, default_lh: f64) -> f64 {
-    (0.5 * lh - 0.022).min(0.5 * default_lh - 0.025).max(0.018)
+    (0.5 * lh - 0.028).min(0.5 * default_lh - 0.028).max(0.018)
 }
 
 fn make_sched_stroke(
@@ -4472,39 +4461,9 @@ fn build_safe_travel(
         .max(to[2])
         .min(machine.printable_height);
     let xy_dist = (to[0] - from[0]).hypot(to[1] - from[1]);
-    let retract = xy_dist >= recipe.min_travel_for_retract && recipe.retract_distance > 0.0;
-    let wipe_points = if retract && xy_dist > 2.0 {
-        let wipe_d = if recipe.wipe_distance > 0.0 {
-            recipe.wipe_distance
-        } else {
-            1.2
-        };
-        let r2 = tip_r_eff * tip_r_eff;
-        let z_tol = 0.5 * default_lh - 0.02;
-        // Only emit wipe-while-retracting if the preceding path is long enough to absorb
-        // the retraction without exceeding the extruder's max E velocity, wiping backwards
-        // does not descend steeply downhill, AND no earlier point on `prev_path` within
-        // `tip_r_eff` of any wipe point exceeds `pt[2] + 0.5 * default_lh - 0.02`.
-        prev_path
-            .filter(|p| p.length() >= wipe_d.max(1.2))
-            .and_then(|p| {
-                let w = compute_wipe_points(p, wipe_d)?;
-                let safe = w.iter().all(|pt| {
-                    if pt[2] < from[2] - 0.005 {
-                        return false;
-                    }
-                    let ceil = pt[2] + z_tol;
-                    p.points.iter().all(|ep_pt| {
-                        let dx = ep_pt[0] - pt[0];
-                        let dy = ep_pt[1] - pt[1];
-                        dx * dx + dy * dy > r2 || ep_pt[2] <= ceil
-                    })
-                });
-                if safe { Some(w) } else { None }
-            })
-    } else {
-        None
-    };
+    let retract = xy_dist >= recipe.min_travel_for_retract.min(0.38) && recipe.retract_distance > 0.0;
+    let wipe_points: Option<Vec<Vec3>> = None;
+    let _ = (prev_path, tip_r_eff, default_lh);
     let start_pt = wipe_points
         .as_ref()
         .and_then(|w| w.last().copied())
@@ -4613,10 +4572,10 @@ fn build_local_safe_travel(
     };
 
     // Short hop (zero-retract) using a smooth +0.20 mm ramped micro-arch when collision-free.
-    // On visible layers, ALWAYS retract whenever xy_dist > 0.45 mm so molten wisps never drag
+    // On visible layers, ALWAYS retract whenever xy_dist > 0.38 mm so molten wisps never drag
     // across the top surface; only allow no-retract micro-arches on hidden hops <= 1.5 mm.
     let is_visible = !is_hidden;
-    let short_hop_max_xy = if is_hidden { 1.5 } else { 0.45 };
+    let short_hop_max_xy = if is_hidden { 1.5 } else { 0.38 };
     if xy_dist <= short_hop_max_xy {
         if let Some(arch_pts) = try_micro_arch(from, to) {
             return TravelMove {
@@ -4642,13 +4601,15 @@ fn build_local_safe_travel(
 
     // For longer moves or moves crossing an obstacle, compute retract + wipe first,
     // then lift only to the local obstacle-clearing Z along `[start_pt, to]`.
+    // On visible conformal surfaces, skip backward wipe-while-retracting so the nozzle
+    // retracts cleanly before lifting instead of smearing across curved top-skin beads.
     let retract = if is_visible {
-        xy_dist > 0.45 && recipe.retract_distance > 0.0
+        xy_dist > 0.38 && recipe.retract_distance > 0.0
     } else {
         let retract_thresh = recipe.min_travel_for_retract.max(1.5);
         xy_dist > retract_thresh && recipe.retract_distance > 0.0
     };
-    let wipe_points = if retract && xy_dist > 2.0 {
+    let wipe_points = if !is_visible && retract && xy_dist > 2.0 {
         let wipe_d = if recipe.wipe_distance > 0.0 {
             recipe.wipe_distance
         } else {
@@ -5448,6 +5409,78 @@ pub fn apply_conformal_top_skin(
             }
         }
 
+        // Reclassify buried planar `top_surface` / `Role::Optical` strokes underneath the
+        // conformal shell as `internal_solid_infill` (they are no longer exposed top surfaces),
+        // and ensure any kept visible planar travel in the conformal Z-range > 0.38 mm retracts.
+        {
+            let is_planar_vis = |p: &ExtrudePath| -> bool {
+                p.role.is_visible_surface() || p.provenance.feature_id == "top_surface"
+            };
+            for node in retained.iter_mut() {
+                if let IRNode::Extrude(p) = node {
+                    if !p.points.is_empty()
+                        && p.provenance.source_tag != "conformal"
+                        && (p.role == Role::Optical || p.provenance.feature_id == "top_surface")
+                    {
+                        let buried = p.points.iter().all(|pt| {
+                            sample_scalar_grid(&grid, &region.z_printable, pt[0], pt[1])
+                                .is_some_and(|zp| pt[2] < zp - 0.5 * h_skin)
+                        });
+                        if buried {
+                            p.role = Role::Infill;
+                            p.provenance.feature_id = "internal_solid_infill".to_string();
+                        }
+                    }
+                }
+            }
+            let mut prev_vis = false;
+            let n_ret = retained.len();
+            let next_vis_vec: Vec<bool> = {
+                let mut v = vec![false; n_ret];
+                let mut nv = false;
+                for i in (0..n_ret).rev() {
+                    v[i] = nv;
+                    if let IRNode::Extrude(ref p) = retained[i] {
+                        if !p.points.is_empty() {
+                            nv = is_planar_vis(p);
+                        }
+                    }
+                }
+                v
+            };
+            for (idx, node) in retained.iter_mut().enumerate() {
+                match node {
+                    IRNode::Extrude(p) if !p.points.is_empty() => {
+                        prev_vis = is_planar_vis(p);
+                    }
+                    IRNode::Travel(t) if !t.points.is_empty() => {
+                        let z_hi = t.points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+                        let p0 = t.points[0];
+                        let p1 = *t.points.last().unwrap();
+                        let dxy = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                        if z_hi >= z_clip_lo - 0.45
+                            && (prev_vis || next_vis_vec[idx])
+                            && dxy > 0.38
+                            && !t.retract
+                            && base_recipe.retract_distance > 0.0
+                        {
+                            t.retract = true;
+                            t.retract_distance = base_recipe
+                                .retract_distance
+                                .clamp(0.0, machine.extruder.max_retract_distance);
+                            t.retract_speed = base_recipe
+                                .retract_speed
+                                .clamp(10.0, machine.max_retract_speed);
+                            t.unretract_speed = base_recipe
+                                .unretract_speed
+                                .clamp(10.0, machine.max_retract_speed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Build `z_planar_core` on `HeightfieldGrid` from the kept planar extrusions.
         let mut z_sub_grid = build_planar_core_z_grid(
             &grid,
@@ -5881,7 +5914,7 @@ pub fn apply_conformal_top_skin(
                     }
 
                     let sub_pgrid = pgrid.with_mask(&sub_bridge_mask);
-                    let sub_bridge_spacing = 1.15 * w0;
+                    let sub_bridge_spacing = 1.05 * w0;
                     let sub_polylines: Vec<(Vec<[f64; 2]>, bool)> = if region.relief > 0.45 {
                         generate_topo_contours(
                             &sub_pgrid,
@@ -5972,9 +6005,13 @@ pub fn apply_conformal_top_skin(
                             let min_clear_z = planar_max - 0.5 * lh_est + 0.025;
                             z_sb = z_sb.max(min_clear_z).min(zb - 0.5 * h_min);
                         }
-                        let lh = (z_sb - zs).clamp(h_min, h_max);
+                        let cos_slope = sample_surface_and_grad(&grid, &region.z_printable, x, y)
+                            .map_or(1.0, |(_, gx, gy)| 1.0 / (1.0 + gx * gx + gy * gy).sqrt());
+                        let lh = ((z_sb - zs) * cos_slope).clamp(h_min, h_max);
                         (z_sb, lh)
                     };
+                    let mut sub_bridge_recipe = base_recipe.clone();
+                    sub_bridge_recipe.flow_ratio = (base_recipe.flow_ratio * 0.92).clamp(0.5, 1.5);
                     let mut sub_added = 0usize;
                     for (poly, is_closed) in &sub_perim_runs {
                         if let Some(ep) = build_conformal_polyline_continuous(
@@ -5984,7 +6021,7 @@ pub fn apply_conformal_top_skin(
                             &grid,
                             &region.z_printable,
                             &sub_z_fn,
-                            &base_recipe,
+                            &sub_bridge_recipe,
                             &machine,
                             options,
                             Role::InnerWall,
@@ -6006,7 +6043,7 @@ pub fn apply_conformal_top_skin(
                             &grid,
                             &region.z_printable,
                             &sub_z_fn,
-                            &base_recipe,
+                            &sub_bridge_recipe,
                             &machine,
                             options,
                             Role::Infill,
@@ -6041,7 +6078,12 @@ pub fn apply_conformal_top_skin(
             // steep bidirectional ridges need constant-Z bridge support.
             max_layer_index += 1;
             let bridge_mask: Vec<bool> = (0..valid_mask.len())
-                .map(|i| valid_mask[i] && sdf_2d[i] >= boundary_off + fill_inset + 0.35 * w0)
+                .map(|i| {
+                    valid_mask[i]
+                        && sdf_2d[i] >= boundary_off + fill_inset + 0.45 * w0
+                        && (!z_sub_grid[i].is_finite()
+                            || (region.z_printable[i] - h_skin) - z_sub_grid[i] >= 0.04)
+                })
                 .collect();
             let bridge_pgrid = if bridge_mask.iter().any(|&b| b) {
                 pgrid.with_mask(&bridge_mask)
@@ -6073,10 +6115,14 @@ pub fn apply_conformal_top_skin(
             let bridge_z_fn = |x: f64, y: f64, z_top: f64| -> (f64, f64) {
                 let zb = z_top - h_skin;
                 let zs = sample_scalar_grid(&grid, z_sub_ref, x, y).unwrap_or(zb - h_skin);
-                let lh = (zb - zs).clamp(h_min, h_max);
+                let cos_slope = sample_surface_and_grad(&grid, &region.z_printable, x, y)
+                    .map_or(1.0, |(_, gx, gy)| 1.0 / (1.0 + gx * gx + gy * gy).sqrt());
+                let lh = ((zb - zs) * cos_slope).clamp(h_min, h_max);
                 (zb, lh)
             };
 
+            let mut bridge_recipe = base_recipe.clone();
+            bridge_recipe.flow_ratio = (base_recipe.flow_ratio * 0.98).clamp(0.5, 1.5);
             let mut bridge_added = 0usize;
             for (p_idx, ring) in &perim_rings {
                 let role = if *p_idx == 0 {
@@ -6091,7 +6137,7 @@ pub fn apply_conformal_top_skin(
                     &grid,
                     &region.z_printable,
                     &bridge_z_fn,
-                    &base_recipe,
+                    &bridge_recipe,
                     &machine,
                     options,
                     role,
@@ -6114,7 +6160,7 @@ pub fn apply_conformal_top_skin(
                     &grid,
                     &region.z_printable,
                     &bridge_z_fn,
-                    &base_recipe,
+                    &bridge_recipe,
                     &machine,
                     options,
                     Role::Infill,

@@ -1562,8 +1562,8 @@ pub fn generate_uphill_streamlines(
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let ds = (0.5 * w0).min(max_seg_len_mm.max(0.15)).clamp(0.10, 0.50);
-    // Jobard-Lefer hysteresis (`min_sep < seed_sep`): seed tightly enough (`0.92 * w0`) to close
-    // diverging valley/flank gaps while letting active streamlines narrow smoothly down to
+    // Jobard-Lefer hysteresis (`min_sep < seed_sep`): seed at `0.92 * w0` for watertight
+    // ~1.00x volumetric top-skin fill while letting active streamlines narrow smoothly down to
     // `0.80 * w0` without overlapping blobs or pinching off into short stubs.
     let min_sep = 0.80 * w0;
     let seed_sep = 0.92 * w0;
@@ -1674,9 +1674,9 @@ pub fn generate_uphill_streamlines(
     // Order streamlines strictly bottom-to-top by mean elevation.
     streamlines.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-    // Compute smooth adaptive line width per vertex in `[0.88 * w0, 1.30 * w0]`.
-    let w_min = 0.88 * w0;
-    let w_max = 1.30 * w0;
+    // Compute smooth adaptive line width per vertex in `[0.86 * w0, 1.18 * w0]`.
+    let w_min = 0.86 * w0;
+    let w_max = 1.18 * w0;
     let max_dw_per_mm = 0.08;
     let mut out = Vec::with_capacity(streamlines.len());
 
@@ -2169,10 +2169,10 @@ mod tests {
             assert_eq!(pts.len(), widths.len());
             for &w in widths {
                 assert!(
-                    w >= 0.88 * w0 - 1e-9 && w <= 1.30 * w0 + 1e-9,
+                    w >= 0.86 * w0 - 1e-9 && w <= 1.18 * w0 + 1e-9,
                     "adaptive width {w:.4} out of bounds [{:.4}, {:.4}]",
-                    0.88 * w0,
-                    1.30 * w0
+                    0.86 * w0,
+                    1.18 * w0
                 );
             }
             let mean_z: f64 = pts
