@@ -11,6 +11,9 @@
 //! 4. [`choose_auto_pattern`] — geometry-driven automatic selector between
 //!    [`AutoPatternChoice::Serpentine`], [`AutoPatternChoice::Topo`], and
 //!    [`AutoPatternChoice::Flow`].
+//! 5. [`generate_t_field_ribbons`] — smooth collision-safe scalar print-time field $T(x, y)$
+//!    with 3D-spaced level extraction, flat-zone serpentine coverage, and continuous
+//!    helical-spiral / serpentine linking.
 
 use std::collections::HashMap;
 
@@ -1902,20 +1905,982 @@ pub fn choose_auto_pattern(grid: &PatternGrid<'_>) -> AutoPatternChoice {
         return AutoPatternChoice::Serpentine;
     }
 
-    // Directional ridges / Bark / curved wood grain -> Flow.
+    // Directional ridges / Bark / curved wood grain -> Flow (elevation-locked streamlines).
     if global_anisotropy >= 0.32 {
         return AutoPatternChoice::Flow;
     }
+    // Deep multi-peak isotropic reliefs (e.g., dragon scales, dimples) -> continuous helical
+    // T(x, y) field ribbons (`Topo`), which spiralize each peak cleanly with fewer strokes.
     if local_coherence >= 0.60
         && (local_coherence - global_anisotropy) >= 0.25
         && radial_score < 0.45
     {
+        if relief >= 0.80 && global_anisotropy < 0.25 {
+            return AutoPatternChoice::Topo;
+        }
         return AutoPatternChoice::Flow;
     }
 
     // Isotropic domes, multi-peak scales, organic hills -> true 3D uphill Serpentine
     // (explicit `--conformal-pattern contour` remains available for planar iso-Z Topo rings).
     AutoPatternChoice::Serpentine
+}
+
+// ============================================================================
+// Pattern 5: Scalar Print-Time Field T(x, y) + Continuous Helical/Serpentine Linker
+// ============================================================================
+
+/// Light 3x3 binomial Gaussian smoothing of `grid.z_printable` over finite cells.
+fn smooth_heightfield(grid: &PatternGrid<'_>, passes: usize) -> Vec<f64> {
+    let n = grid.nx * grid.ny;
+    let mut cur = grid.z_printable.to_vec();
+    let mut next = cur.clone();
+    for _ in 0..passes {
+        for iy in 0..grid.ny {
+            for ix in 0..grid.nx {
+                let idx = iy * grid.nx + ix;
+                if !cur[idx].is_finite() {
+                    next[idx] = f64::NAN;
+                    continue;
+                }
+                let mut sum = 0.0_f64;
+                let mut w_sum = 0.0_f64;
+                for dy in -1isize..=1 {
+                    let ny_i = iy as isize + dy;
+                    if ny_i < 0 || ny_i >= grid.ny as isize {
+                        continue;
+                    }
+                    for dx in -1isize..=1 {
+                        let nx_i = ix as isize + dx;
+                        if nx_i < 0 || nx_i >= grid.nx as isize {
+                            continue;
+                        }
+                        let n_idx = ny_i as usize * grid.nx + nx_i as usize;
+                        let zv = cur[n_idx];
+                        if zv.is_finite() {
+                            let wt = if dx == 0 && dy == 0 {
+                                4.0
+                            } else if dx == 0 || dy == 0 {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            sum += wt * zv;
+                            w_sum += wt;
+                        }
+                    }
+                }
+                next[idx] = if w_sum > 0.0 { sum / w_sum } else { cur[idx] };
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    debug_assert_eq!(cur.len(), n);
+    cur
+}
+
+#[inline]
+fn signed_area_2d(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0_f64;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * area2
+}
+
+#[inline]
+fn bbox_2d(pts: &[[f64; 2]]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+#[inline]
+fn bbox_min_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
+    let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
+    dx.hypot(dy)
+}
+
+#[inline]
+fn append_bridge_subdivided(
+    dst: &mut Vec<[f64; 2]>,
+    from: [f64; 2],
+    to: [f64; 2],
+    max_seg_len: f64,
+) {
+    let d = dist2(from, to);
+    let step = max_seg_len.clamp(0.15, 0.80);
+    if d > step {
+        let sub = (d / step).ceil() as usize;
+        for k in 1..sub {
+            let t = k as f64 / sub as f64;
+            dst.push([from[0] + t * (to[0] - from[0]), from[1] + t * (to[1] - from[1])]);
+        }
+    }
+}
+
+/// Compute smooth, rate-limited per-vertex adaptive widths in `[0.86 * w0, 1.18 * w0]`
+/// across all emitted ribbons (measuring adjacent passes of the same spiral/serpentine
+/// while excluding nearby vertices along the same stroke within `2.5 * w0` arc length).
+fn compute_adaptive_widths(
+    grid: &PatternGrid<'_>,
+    ribbons: &[(Vec<[f64; 2]>, bool)],
+    w0: f64,
+) -> Vec<Vec<f64>> {
+    let cell = w0.max(0.25);
+    let hkey = |p: [f64; 3]| -> (i32, i32, i32) {
+        (
+            (p[0] / cell).floor() as i32,
+            (p[1] / cell).floor() as i32,
+            (p[2] / cell).floor() as i32,
+        )
+    };
+
+    // Precompute cumulative arc length and 3D coordinates for every vertex.
+    let mut ribbon_arc: Vec<Vec<f64>> = Vec::with_capacity(ribbons.len());
+    let mut ribbon_pts3: Vec<Vec<[f64; 3]>> = Vec::with_capacity(ribbons.len());
+    let mut ribbon_total_len: Vec<f64> = Vec::with_capacity(ribbons.len());
+    let mut buckets: HashMap<(i32, i32, i32), Vec<(usize, f64, [f64; 3])>> = HashMap::new();
+
+    for (rid, (pts, is_closed)) in ribbons.iter().enumerate() {
+        let mut arcs = Vec::with_capacity(pts.len());
+        let mut pts3 = Vec::with_capacity(pts.len());
+        let mut acc = 0.0_f64;
+        for (i, &p) in pts.iter().enumerate() {
+            if i > 0 {
+                acc += dist2(pts[i - 1], p);
+            }
+            let z = grid.sample_z(p[0], p[1]).unwrap_or(0.0);
+            let p3 = [p[0], p[1], z];
+            arcs.push(acc);
+            pts3.push(p3);
+        }
+        let total = if *is_closed && pts.len() >= 3 {
+            acc + dist2(*pts.last().unwrap(), pts[0])
+        } else {
+            acc
+        };
+        // Insert dense samples into the 3D spatial hash for accurate neighbor queries.
+        let seg_cnt = if *is_closed {
+            pts.len()
+        } else {
+            pts.len().saturating_sub(1)
+        };
+        for i in 0..seg_cnt {
+            let j = (i + 1) % pts.len();
+            let a = pts3[i];
+            let b = pts3[j];
+            let seg_l = dist2(pts[i], pts[j]);
+            let sub = ((seg_l / (0.45 * w0)).ceil() as usize).max(1);
+            for s in 0..sub {
+                let t = s as f64 / sub as f64;
+                let q = [
+                    a[0] + t * (b[0] - a[0]),
+                    a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]),
+                ];
+                let q_arc = arcs[i] + t * seg_l;
+                buckets.entry(hkey(q)).or_default().push((rid, q_arc, q));
+            }
+        }
+        if !*is_closed && !pts3.is_empty() {
+            let last_i = pts3.len() - 1;
+            buckets
+                .entry(hkey(pts3[last_i]))
+                .or_default()
+                .push((rid, arcs[last_i], pts3[last_i]));
+        }
+        ribbon_arc.push(arcs);
+        ribbon_pts3.push(pts3);
+        ribbon_total_len.push(total);
+    }
+
+    let w_min = 0.86 * w0;
+    let w_max = 1.18 * w0;
+    let self_arc_excl = 2.5 * w0;
+    let max_dw_per_mm = 0.08;
+    let mut all_widths = Vec::with_capacity(ribbons.len());
+
+    for (rid, (pts, is_closed)) in ribbons.iter().enumerate() {
+        let arcs = &ribbon_arc[rid];
+        let pts3 = &ribbon_pts3[rid];
+        let total = ribbon_total_len[rid];
+        let mut widths = Vec::with_capacity(pts.len());
+
+        for i in 0..pts.len() {
+            let p = pts3[i];
+            let my_arc = arcs[i];
+            let (kx, ky, kz) = hkey(p);
+            let mut best_sq = f64::INFINITY;
+            for dz in -2..=2 {
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        if let Some(list) = buckets.get(&(kx + dx, ky + dy, kz + dz)) {
+                            for &(other_rid, other_arc, q) in list {
+                                if other_rid == rid {
+                                    let mut da = (other_arc - my_arc).abs();
+                                    if *is_closed && total > 0.0 {
+                                        da = da.min(total - da);
+                                    }
+                                    if da < self_arc_excl {
+                                        continue;
+                                    }
+                                }
+                                let rx = p[0] - q[0];
+                                let ry = p[1] - q[1];
+                                let rz = p[2] - q[2];
+                                let d2 = rx * rx + ry * ry + rz * rz;
+                                if d2 < best_sq {
+                                    best_sq = d2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let d_nbr = best_sq.sqrt();
+            let w = if d_nbr.is_finite() && d_nbr < 1.85 * w0 {
+                d_nbr.clamp(w_min, w_max)
+            } else {
+                w0.clamp(w_min, w_max)
+            };
+            widths.push(w);
+        }
+
+        // Forward/backward rate-limiting + 1-pass smoothing.
+        for i in 1..widths.len() {
+            let max_dw = max_dw_per_mm * dist2(pts[i - 1], pts[i]);
+            widths[i] = widths[i]
+                .clamp(widths[i - 1] - max_dw, widths[i - 1] + max_dw)
+                .clamp(w_min, w_max);
+        }
+        for i in (0..widths.len().saturating_sub(1)).rev() {
+            let max_dw = max_dw_per_mm * dist2(pts[i], pts[i + 1]);
+            widths[i] = widths[i]
+                .clamp(widths[i + 1] - max_dw, widths[i + 1] + max_dw)
+                .clamp(w_min, w_max);
+        }
+        if widths.len() >= 3 {
+            let orig = widths.clone();
+            for i in 1..(widths.len() - 1) {
+                widths[i] = (0.25 * orig[i - 1] + 0.5 * orig[i] + 0.25 * orig[i + 1])
+                    .clamp(w_min, w_max);
+            }
+        }
+        all_widths.push(widths);
+    }
+
+    all_widths
+}
+
+/// Result of continuous scalar print-time field path generation:
+/// each entry is `(polyline_xy, is_closed, per_vertex_widths)`.
+///
+/// Builds a smooth, collision-safe scalar print-time field $T(x, y)$ that tracks smoothed
+/// elevation $z_{\text{sm}}$ on steep flanks ($|\nabla z_{\text{sm}}| \ge 0.18$) and blends
+/// in a tiny monotonic directional tilt along the dominant ridge spine on flat/gentle regions
+/// to break degeneracies. Extracts 3D-surface-spaced iso-levels bottom-to-top, fills any
+/// uncovered flat pockets with continuous serpentine ribbons, and links nested closed loops
+/// into continuous upward 3D helical spirals and consecutive open contours into continuous
+/// uphill serpentine ribbons.
+pub fn generate_t_field_ribbons(
+    grid: &PatternGrid<'_>,
+    w0: f64,
+    max_seg_len_mm: f64,
+    h_skin: f64,
+) -> Vec<(Vec<[f64; 2]>, bool, Vec<f64>)> {
+    if grid.nx == 0 || grid.ny == 0 || grid.step <= 0.0 || !w0.is_finite() || w0 <= 1e-4 {
+        return Vec::new();
+    }
+
+    let n_cells = grid.nx * grid.ny;
+
+    // ------------------------------------------------------------------------
+    // Stage 1: Smooth Collision-Safe Print-Time Field T(x, y)
+    // ------------------------------------------------------------------------
+    let z_sm = smooth_heightfield(grid, 1);
+    let sm_grid = PatternGrid {
+        nx: grid.nx,
+        ny: grid.ny,
+        step: grid.step,
+        min_x: grid.min_x,
+        min_y: grid.min_y,
+        z_printable: &z_sm,
+        interior_mask: grid.interior_mask,
+    };
+    let (sm_gx, sm_gy, has_grad) = compute_smoothed_gradients(&sm_grid);
+    let (jxx, jxy, jyy) = global_structure_tensor(&sm_grid, &sm_gx, &sm_gy, &has_grad);
+
+    // Dominant ridge-spine unit vector `u_dom` (minor eigenvector of global structure tensor).
+    let theta_grad = if jxx + jyy > 1e-8 {
+        0.5 * (2.0 * jxy).atan2(jxx - jyy)
+    } else {
+        0.0
+    };
+    let u_dom = [-theta_grad.sin(), theta_grad.cos()];
+
+    // Compute interior centroid and span along `u_dom` so the flat-zone tilt is centered
+    // and bounded so it never violates `z_prev <= z_cur + 0.5 * h_skin`.
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut valid_cnt = 0usize;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for iy in 0..grid.ny {
+        for ix in 0..grid.nx {
+            let idx = iy * grid.nx + ix;
+            if grid.interior_mask[idx] && z_sm[idx].is_finite() {
+                let (cx, cy) = grid.cell_center(ix, iy);
+                sum_x += cx;
+                sum_y += cy;
+                valid_cnt += 1;
+                let s = cx * u_dom[0] + cy * u_dom[1];
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+            }
+        }
+    }
+    if valid_cnt == 0 {
+        return Vec::new();
+    }
+    let cx0 = sum_x / valid_cnt as f64;
+    let cy0 = sum_y / valid_cnt as f64;
+    let half_span = (0.5 * (s_max - s_min)).max(1.0);
+    // Keep total flat-zone directional tilt strictly tiny (<= 0.003 mm across the part,
+    // and always <= 0.008 mm/mm) so it breaks flat-zone degeneracies cleanly without
+    // warping curved valley/crest iso-contours across adjacent level steps.
+    let eps_tilt = 0.008_f64.min((0.003 / half_span).min((0.25 * h_skin.max(0.05)) / half_span));
+
+    let mut t_field = vec![f64::NAN; n_cells];
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for iy in 0..grid.ny {
+        for ix in 0..grid.nx {
+            let idx = iy * grid.nx + ix;
+            let zv = grid.z_printable[idx];
+            if !zv.is_finite() {
+                continue;
+            }
+            let grad_mag = if has_grad[idx] {
+                sm_gx[idx].hypot(sm_gy[idx])
+            } else {
+                0.0
+            };
+            let tv = if grad_mag >= 0.18 {
+                zv
+            } else {
+                let u = ((0.18 - grad_mag) / 0.18).clamp(0.0, 1.0);
+                let w_flat = u * u * (3.0 - 2.0 * u);
+                let (cx, cy) = grid.cell_center(ix, iy);
+                let s = (cx - cx0) * u_dom[0] + (cy - cy0) * u_dom[1];
+                zv + w_flat * eps_tilt * s
+            };
+            t_field[idx] = tv;
+            if grid.interior_mask[idx] {
+                t_min = t_min.min(tv);
+                t_max = t_max.max(tv);
+            }
+        }
+    }
+    if !t_min.is_finite() || !t_max.is_finite() {
+        return Vec::new();
+    }
+
+    let t_grid = PatternGrid {
+        nx: grid.nx,
+        ny: grid.ny,
+        step: grid.step,
+        min_x: grid.min_x,
+        min_y: grid.min_y,
+        z_printable: &t_field,
+        interior_mask: grid.interior_mask,
+    };
+
+    // ------------------------------------------------------------------------
+    // Stage 2: 3D-Surface-Spaced Level Extraction
+    // ------------------------------------------------------------------------
+    let min_slope_tan = 2.0_f64.to_radians().tan();
+    let slope_at = |x: f64, y: f64| -> f64 {
+        grid.xy_to_cell(x, y).map_or(0.0, |(ix, iy)| {
+            let idx = iy * grid.nx + ix;
+            if has_grad[idx] {
+                sm_gx[idx].hypot(sm_gy[idx])
+            } else {
+                0.0
+            }
+        })
+    };
+
+    let t_relief = (t_max - t_min).max(0.0);
+    let mut occ = SpatialHash3D::new(w0.max(0.25));
+
+    struct LevelContour {
+        pts: Vec<[f64; 2]>,
+        is_closed: bool,
+        bbox: [f64; 4],
+    }
+    // Extracted contours grouped by ascending iso-level `(t_iso, Vec<LevelContour>)`.
+    let mut levels: Vec<(f64, Vec<LevelContour>)> = Vec::new();
+
+    if t_relief >= 0.04 {
+        let dt_fine = (w0 * 0.065).clamp(0.022, 0.04);
+        let n_levels = ((t_relief / dt_fine).ceil() as usize).clamp(1, 400);
+        let dt_step = t_relief / (n_levels as f64 + 1.0);
+        let min_3d_sep = 0.80 * w0;
+        let min_closed_len = 1.0 * w0;
+        let min_open_len = 2.0 * w0;
+
+        let row_ranges = compute_marching_squares_row_ranges(&t_grid);
+
+        for li in 1..=n_levels {
+            let iso = t_min + li as f64 * dt_step;
+            let raw_contours = extract_marching_squares_contours(&t_grid, iso, &row_ranges);
+            if raw_contours.is_empty() {
+                continue;
+            }
+
+            let mut level_kept: Vec<LevelContour> = Vec::new();
+
+            for (raw_pts, raw_closed) in raw_contours {
+                let clipped = clip_contour_to_interior(&raw_pts, raw_closed, grid);
+                for (c_pts, c_closed) in clipped {
+                    let clean = smooth_and_resample_contour(&c_pts, c_closed, grid, max_seg_len_mm);
+                    if (c_closed && clean.len() < 3) || (!c_closed && clean.len() < 2) {
+                        continue;
+                    }
+
+                    let mut dists = Vec::with_capacity(clean.len());
+                    let mut sloped_count = 0usize;
+                    for &p in &clean {
+                        let zp = grid.sample_z(p[0], p[1]).unwrap_or(iso);
+                        let d = occ.nearest_dist([p[0], p[1], zp], 2);
+                        dists.push(d);
+                        if slope_at(p[0], p[1]) >= min_slope_tan * 0.85 {
+                            sloped_count += 1;
+                        }
+                    }
+
+                    if sloped_count * 4 < clean.len() {
+                        continue;
+                    }
+
+                    let mut accepted_pieces: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+                    let min_d = dists.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_d = dists.iter().copied().fold(0.0_f64, f64::max);
+                    let well_spaced = dists.iter().filter(|&&d| d >= min_3d_sep).count();
+
+                    if min_d >= 0.65 * w0 && well_spaced * 4 >= clean.len() * 3 {
+                        // Keep the entire contour (closed loop or open flank contour) unbroken!
+                        accepted_pieces.push((clean, c_closed));
+                    } else if max_d >= 1.45 * w0 && well_spaced >= 2 {
+                        // Genuinely wide asymmetric-slope gap: extract only the wide-gap arcs
+                        // without prematurely shattering full-length contours on earlier levels.
+                        let mut ord_pts = clean;
+                        let mut ord_keep: Vec<bool> = dists
+                            .iter()
+                            .zip(ord_pts.iter())
+                            .map(|(&d, &p)| {
+                                d >= min_3d_sep && slope_at(p[0], p[1]) >= min_slope_tan * 0.75
+                            })
+                            .collect();
+                        if c_closed {
+                            if let Some(false_pos) = ord_keep.iter().position(|&k| !k) {
+                                ord_pts.rotate_left(false_pos);
+                                ord_keep.rotate_left(false_pos);
+                            }
+                        }
+                        let mut run = Vec::new();
+                        for (p, &keep) in ord_pts.into_iter().zip(ord_keep.iter()) {
+                            if keep {
+                                run.push(p);
+                            } else if run.len() >= 2 {
+                                accepted_pieces.push((std::mem::take(&mut run), false));
+                            } else {
+                                run.clear();
+                            }
+                        }
+                        if run.len() >= 2 {
+                            accepted_pieces.push((run, false));
+                        }
+                    }
+
+                    for (piece, is_closed) in accepted_pieces {
+                        let min_len = if is_closed {
+                            min_closed_len
+                        } else {
+                            min_open_len
+                        };
+                        if polyline_length(&piece, is_closed) < min_len {
+                            continue;
+                        }
+                        // Stamp dense 3D points into occupancy hash.
+                        let seg_cnt = if is_closed { piece.len() } else { piece.len() - 1 };
+                        for i in 0..seg_cnt {
+                            let a = piece[i];
+                            let b = piece[(i + 1) % piece.len()];
+                            let l = dist2(a, b);
+                            let sub = ((l / (0.35 * w0)).ceil() as usize).max(1);
+                            for s in 0..=sub {
+                                let t = s as f64 / sub as f64;
+                                let px = a[0] + t * (b[0] - a[0]);
+                                let py = a[1] + t * (b[1] - a[1]);
+                                let pz = grid.sample_z(px, py).unwrap_or(iso);
+                                occ.insert([px, py, pz]);
+                            }
+                        }
+                        let bbox = bbox_2d(&piece);
+                        level_kept.push(LevelContour {
+                            pts: piece,
+                            is_closed,
+                            bbox,
+                        });
+                    }
+                }
+            }
+
+            if !level_kept.is_empty() {
+                levels.push((iso, level_kept));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 3: Continuous Helical / Spiral & Serpentine Linking
+    // ------------------------------------------------------------------------
+    let max_link_dist = 2.2 * w0;
+    let uphill_tol = (0.35 * h_skin.max(0.05)).max(0.025);
+
+    let bridge_safe = |a: [f64; 2], b: [f64; 2]| -> bool {
+        let d = dist2(a, b);
+        if d > max_link_dist {
+            return false;
+        }
+        let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+        if !grid.in_interior(mid[0], mid[1]) {
+            return false;
+        }
+        let steps = ((d / (0.4 * grid.step)).ceil() as usize).max(2);
+        for s in 1..steps {
+            let t = s as f64 / steps as f64;
+            let px = a[0] + t * (b[0] - a[0]);
+            let py = a[1] + t * (b[1] - a[1]);
+            if !grid.in_interior(px, py) {
+                return false;
+            }
+        }
+        let (Some(za), Some(zb)) = (grid.sample_z(a[0], a[1]), grid.sample_z(b[0], b[1])) else {
+            return false;
+        };
+        zb >= za - uphill_tol
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChainKind {
+        /// Started from a closed loop (still closed if `link_count == 0`, open spiral if `>= 1`).
+        Spiral,
+        /// Started from an open contour (serpentine ribbon).
+        Open,
+    }
+
+    struct ActiveChain {
+        kind: ChainKind,
+        pts: Vec<[f64; 2]>,
+        is_closed: bool,
+        winding_sign: f64,
+        last_t: f64,
+        link_count: usize,
+        tail_bbox: [f64; 4],
+    }
+
+    enum LinkPlan {
+        /// Splice a closed loop `L_next` onto an unopened closed loop `chain` at `(i_prev, i_next)`.
+        CloseToClose { i_prev: usize, i_next: usize },
+        /// Splice a closed loop `L_next` onto the tail of an open spiral/chain at `i_next`.
+        TailToClose { i_next: usize },
+        /// Stitch an open chain `C_next` onto an open chain.
+        OpenToOpen { rev_chain: bool, rev_next: bool },
+    }
+
+    let mut active_chains: Vec<ActiveChain> = Vec::new();
+    let max_t_gap = 3.0 * w0;
+
+    for (iso, level_contours) in levels {
+        let mut contour_used = vec![false; level_contours.len()];
+        let mut chain_used = vec![false; active_chains.len()];
+
+        // Build all valid candidate links between active chains from earlier levels and
+        // contours at the current level, then greedily assign by shortest bridge distance.
+        // Priority: (0 = Spiral<-Closed, 1 = Open<-Open, 2 = Open<-Closed summit cap).
+        let mut candidates: Vec<(u8, f64, usize, usize, LinkPlan)> = Vec::new();
+
+        for (ci, chain) in active_chains.iter().enumerate() {
+            if iso - chain.last_t > max_t_gap {
+                continue;
+            }
+            for (ki, contour) in level_contours.iter().enumerate() {
+                if bbox_min_dist(chain.tail_bbox, contour.bbox) > max_link_dist {
+                    continue;
+                }
+
+                match (chain.kind, contour.is_closed) {
+                    (ChainKind::Spiral, true) => {
+                        if chain.is_closed {
+                            // Closest vertex pair `(i_prev, i_next)` between two closed loops.
+                            let mut best: Option<(f64, usize, usize)> = None;
+                            for (ip, &pa) in chain.pts.iter().enumerate() {
+                                for (inext, &pb) in contour.pts.iter().enumerate() {
+                                    let d = dist2(pa, pb);
+                                    if d <= max_link_dist
+                                        && best.is_none_or(|(bd, _, _)| d < bd)
+                                        && bridge_safe(pa, pb)
+                                    {
+                                        best = Some((d, ip, inext));
+                                    }
+                                }
+                            }
+                            if let Some((d, i_prev, i_next)) = best {
+                                candidates.push((
+                                    0,
+                                    d,
+                                    ci,
+                                    ki,
+                                    LinkPlan::CloseToClose { i_prev, i_next },
+                                ));
+                            }
+                        } else {
+                            // Already-open spiral: find closest vertex on `contour` to `tail`.
+                            let tail = *chain.pts.last().unwrap();
+                            let mut best: Option<(f64, usize)> = None;
+                            for (inext, &pb) in contour.pts.iter().enumerate() {
+                                let d = dist2(tail, pb);
+                                if d <= max_link_dist
+                                    && best.is_none_or(|(bd, _)| d < bd)
+                                    && bridge_safe(tail, pb)
+                                {
+                                    best = Some((d, inext));
+                                }
+                            }
+                            if let Some((d, i_next)) = best {
+                                candidates.push((0, d, ci, ki, LinkPlan::TailToClose { i_next }));
+                            }
+                        }
+                    }
+                    (ChainKind::Open, false) => {
+                        let c_first = chain.pts[0];
+                        let c_last = *chain.pts.last().unwrap();
+                        let n_first = contour.pts[0];
+                        let n_last = *contour.pts.last().unwrap();
+
+                        let mut opts: Vec<(f64, bool, bool)> = Vec::with_capacity(4);
+                        if bridge_safe(c_last, n_first) {
+                            opts.push((dist2(c_last, n_first), false, false));
+                        }
+                        if bridge_safe(c_last, n_last) {
+                            opts.push((dist2(c_last, n_last), false, true));
+                        }
+                        // Only allow reversing `chain` if it has not yet been linked across levels
+                        // (preserving strict bottom-to-top T-monotonicity!).
+                        if chain.link_count == 0 {
+                            if bridge_safe(c_first, n_first) {
+                                opts.push((dist2(c_first, n_first), true, false));
+                            }
+                            if bridge_safe(c_first, n_last) {
+                                opts.push((dist2(c_first, n_last), true, true));
+                            }
+                        }
+                        if let Some(&(d, rev_chain, rev_next)) =
+                            opts.iter().min_by(|a, b| a.0.total_cmp(&b.0))
+                        {
+                            candidates.push((
+                                1,
+                                d,
+                                ci,
+                                ki,
+                                LinkPlan::OpenToOpen {
+                                    rev_chain,
+                                    rev_next,
+                                },
+                            ));
+                        }
+                    }
+                    (ChainKind::Open, true) => {
+                        // Summit closed loop can cap an open flank ribbon if no spiral claims it.
+                        let tail = *chain.pts.last().unwrap();
+                        let mut best: Option<(f64, usize)> = None;
+                        for (inext, &pb) in contour.pts.iter().enumerate() {
+                            let d = dist2(tail, pb);
+                            if d <= max_link_dist
+                                && best.is_none_or(|(bd, _)| d < bd)
+                                && bridge_safe(tail, pb)
+                            {
+                                best = Some((d, inext));
+                            }
+                        }
+                        if let Some((d, i_next)) = best {
+                            candidates.push((2, d, ci, ki, LinkPlan::TailToClose { i_next }));
+                        }
+                    }
+                    (ChainKind::Spiral, false) => {}
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+        // Store consumed contours as Option so we can move their Vecs cleanly.
+        let mut opt_contours: Vec<Option<LevelContour>> =
+            level_contours.into_iter().map(Some).collect();
+
+        for (_, _, ci, ki, plan) in candidates {
+            if chain_used[ci] || contour_used[ki] {
+                continue;
+            }
+            let Some(mut contour) = opt_contours[ki].take() else {
+                continue;
+            };
+            chain_used[ci] = true;
+            contour_used[ki] = true;
+
+            let chain = &mut active_chains[ci];
+            match plan {
+                LinkPlan::CloseToClose { i_prev, mut i_next } => {
+                    let n0 = chain.pts.len();
+                    let n1 = contour.pts.len();
+                    // Match winding direction so the helical splice is tangent-smooth.
+                    let area_next = signed_area_2d(&contour.pts);
+                    if chain.winding_sign * area_next < 0.0 {
+                        contour.pts.reverse();
+                        i_next = n1 - 1 - i_next;
+                    }
+                    // Rotate `chain.pts` so `i_prev` becomes the last vertex.
+                    chain.pts.rotate_left((i_prev + 1) % n0);
+                    // Rotate `contour.pts` so `i_next` becomes the first vertex.
+                    contour.pts.rotate_left(i_next);
+
+                    let from = *chain.pts.last().unwrap();
+                    let to = contour.pts[0];
+                    append_bridge_subdivided(&mut chain.pts, from, to, max_seg_len_mm);
+                    chain.pts.extend(contour.pts);
+                    chain.is_closed = false;
+                    chain.last_t = iso;
+                    chain.link_count += 1;
+                    let new_tail = *chain.pts.last().unwrap();
+                    chain.tail_bbox = [new_tail[0], new_tail[1], new_tail[0], new_tail[1]];
+                }
+                LinkPlan::TailToClose { mut i_next } => {
+                    let n1 = contour.pts.len();
+                    let area_next = signed_area_2d(&contour.pts);
+                    if chain.winding_sign != 0.0 && chain.winding_sign * area_next < 0.0 {
+                        contour.pts.reverse();
+                        i_next = n1 - 1 - i_next;
+                    } else if chain.winding_sign == 0.0 && area_next != 0.0 {
+                        chain.winding_sign = area_next.signum();
+                    }
+                    contour.pts.rotate_left(i_next);
+
+                    let from = *chain.pts.last().unwrap();
+                    let to = contour.pts[0];
+                    append_bridge_subdivided(&mut chain.pts, from, to, max_seg_len_mm);
+                    chain.pts.extend(contour.pts);
+                    chain.is_closed = false;
+                    chain.last_t = iso;
+                    chain.link_count += 1;
+                    let new_tail = *chain.pts.last().unwrap();
+                    chain.tail_bbox = [new_tail[0], new_tail[1], new_tail[0], new_tail[1]];
+                }
+                LinkPlan::OpenToOpen {
+                    rev_chain,
+                    rev_next,
+                } => {
+                    if rev_chain {
+                        chain.pts.reverse();
+                    }
+                    if rev_next {
+                        contour.pts.reverse();
+                    }
+                    let from = *chain.pts.last().unwrap();
+                    let to = contour.pts[0];
+                    append_bridge_subdivided(&mut chain.pts, from, to, max_seg_len_mm);
+                    if dist2(from, to) > 1e-6 {
+                        chain.pts.extend(contour.pts);
+                    } else {
+                        chain.pts.extend(contour.pts.into_iter().skip(1));
+                    }
+                    chain.last_t = iso;
+                    chain.link_count += 1;
+                    let new_tail = *chain.pts.last().unwrap();
+                    chain.tail_bbox = [new_tail[0], new_tail[1], new_tail[0], new_tail[1]];
+                }
+            }
+        }
+
+        // Start new active chains for any unlinked contours at this level.
+        for contour in opt_contours.into_iter().flatten() {
+            let (kind, winding_sign, tail_bbox) = if contour.is_closed {
+                let area = signed_area_2d(&contour.pts);
+                (
+                    ChainKind::Spiral,
+                    if area >= 0.0 { 1.0 } else { -1.0 },
+                    contour.bbox,
+                )
+            } else {
+                let first = contour.pts[0];
+                let last = *contour.pts.last().unwrap();
+                (
+                    ChainKind::Open,
+                    0.0,
+                    [
+                        first[0].min(last[0]),
+                        first[1].min(last[1]),
+                        first[0].max(last[0]),
+                        first[1].max(last[1]),
+                    ],
+                )
+            };
+            active_chains.push(ActiveChain {
+                kind,
+                pts: contour.pts,
+                is_closed: contour.is_closed,
+                winding_sign,
+                last_t: iso,
+                link_count: 0,
+                tail_bbox,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4: Flat-Zone Seamless Coverage + Ordering + Adaptive Widths
+    // ------------------------------------------------------------------------
+    let mut tagged_ribbons: Vec<(f64, Vec<[f64; 2]>, bool)> = Vec::new();
+    let min_ribbon_len = 2.0 * w0;
+
+    let mean_z_of = |pts: &[[f64; 2]]| -> f64 {
+        let mut z_sum = 0.0_f64;
+        let mut z_cnt = 0usize;
+        for &p in pts {
+            if let Some(z) = grid.sample_z(p[0], p[1]) {
+                z_sum += z;
+                z_cnt += 1;
+            }
+        }
+        if z_cnt > 0 {
+            z_sum / z_cnt as f64
+        } else {
+            t_min
+        }
+    };
+
+    for chain in active_chains {
+        if (chain.is_closed && chain.pts.len() < 3) || (!chain.is_closed && chain.pts.len() < 2) {
+            continue;
+        }
+        if polyline_length(&chain.pts, chain.is_closed) < min_ribbon_len {
+            continue;
+        }
+        let mz = mean_z_of(&chain.pts);
+        tagged_ribbons.push((mz, chain.pts, chain.is_closed));
+    }
+
+    // Fill only genuine uncovered flat pockets (connected regions containing cells with
+    // `d > 0.90 * w0`), expanded seamlessly into adjacent `d > 0.55 * w0` cells so real
+    // flat borders/plateaus blend cleanly into T-contours without filling narrow
+    // already-covered `0.55..0.85 * w0` valley/crest seams with tiny overlapping stubs.
+    let mut flat_uncovered_mask = vec![false; n_cells];
+    let mut cell_dists = vec![f64::INFINITY; n_cells];
+    let mut queue: Vec<usize> = Vec::new();
+
+    for iy in 0..grid.ny {
+        for ix in 0..grid.nx {
+            let idx = iy * grid.nx + ix;
+            if !grid.interior_mask[idx] || !grid.z_printable[idx].is_finite() {
+                continue;
+            }
+            let (cx, cy) = grid.cell_center(ix, iy);
+            let cz = grid.z_printable[idx];
+            let d = if occ.buckets.is_empty() {
+                f64::INFINITY
+            } else {
+                occ.nearest_dist([cx, cy, cz], 2)
+            };
+            cell_dists[idx] = d;
+            if d > 1.25 * w0 {
+                flat_uncovered_mask[idx] = true;
+                queue.push(idx);
+            }
+        }
+    }
+
+    // Flood-fill from genuine uncovered pockets (`d > 0.95 * w0`) into `d > 0.55 * w0`.
+    let mut head = 0usize;
+    while head < queue.len() {
+        let idx = queue[head];
+        head += 1;
+        let ix = idx % grid.nx;
+        let iy = idx / grid.nx;
+        let nbrs = [
+            (ix > 0).then(|| idx - 1),
+            (ix + 1 < grid.nx).then(|| idx + 1),
+            (iy > 0).then(|| idx - grid.nx),
+            (iy + 1 < grid.ny).then(|| idx + grid.nx),
+        ];
+        for n_idx in nbrs.into_iter().flatten() {
+            if !flat_uncovered_mask[n_idx]
+                && grid.interior_mask[n_idx]
+                && grid.z_printable[n_idx].is_finite()
+                && cell_dists[n_idx] > 0.55 * w0
+            {
+                flat_uncovered_mask[n_idx] = true;
+                queue.push(n_idx);
+            }
+        }
+    }
+
+    if !queue.is_empty() {
+        let flat_grid = grid.with_mask(&flat_uncovered_mask);
+        let flat_angle = if occ.buckets.is_empty() {
+            None
+        } else {
+            Some(u_dom[1].atan2(u_dom[0]))
+        };
+        let flat_ribbons = generate_serpentine_ribbons(&flat_grid, w0, flat_angle, h_skin);
+        for ribbon in flat_ribbons {
+            if ribbon.len() < 2 || polyline_length(&ribbon, false) < min_ribbon_len {
+                continue;
+            }
+            let mz = mean_z_of(&ribbon);
+            tagged_ribbons.push((mz, ribbon, false));
+        }
+    }
+
+    // Sort all ribbons bottom-to-top by elevation.
+    tagged_ribbons.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let ribbons_no_w: Vec<(Vec<[f64; 2]>, bool)> = tagged_ribbons
+        .into_iter()
+        .map(|(_, pts, is_closed)| (pts, is_closed))
+        .collect();
+    let all_widths = compute_adaptive_widths(grid, &ribbons_no_w, w0);
+
+    ribbons_no_w
+        .into_iter()
+        .zip(all_widths)
+        .map(|((pts, is_closed), widths)| (pts, is_closed, widths))
+        .collect()
 }
 
 // ============================================================================
@@ -2491,5 +3456,262 @@ mod tests {
             covered * 20 >= checked * 19,
             "expected >= 95% interior coverage within 1.35*w0, got {covered}/{checked}"
         );
+    }
+
+    #[test]
+    fn test_t_field_ribbons_bark_scales_and_hole() {
+        let w0 = 0.45;
+        let max_seg = 0.5;
+        let h_skin = 0.20;
+
+        // --------------------------------------------------------------------
+        // 1. Steep 33° winding Bark (40 x 40 mm)
+        // --------------------------------------------------------------------
+        {
+            let nx = 80;
+            let ny = 80;
+            let step = 0.5;
+            let (z, mask) = make_grid(
+                nx,
+                ny,
+                step,
+                |x, y| {
+                    let phase = 0.60 * x + 1.8 * (0.15 * y).sin();
+                    5.0 + 1.1 * phase.sin()
+                },
+                |x, y| x >= 2.0 && x <= 38.0 && y >= 2.0 && y <= 38.0,
+            );
+            let grid = PatternGrid {
+                nx,
+                ny,
+                step,
+                min_x: 0.0,
+                min_y: 0.0,
+                z_printable: &z,
+                interior_mask: &mask,
+            };
+
+            let unlinked = generate_topo_contours(&grid, w0, max_seg, h_skin);
+            let ribbons = generate_t_field_ribbons(&grid, w0, max_seg, h_skin);
+
+            assert!(
+                !ribbons.is_empty(),
+                "expected non-empty T-field ribbons on steep Bark"
+            );
+            assert!(
+                ribbons.len() * 2 < unlinked.len(),
+                "expected far fewer linked T-field ribbons ({}) than unlinked topo contours ({})",
+                ribbons.len(),
+                unlinked.len()
+            );
+
+            let mut lengths: Vec<f64> = Vec::with_capacity(ribbons.len());
+            let mut prev_mean_z = f64::NEG_INFINITY;
+            for (pts, is_closed, widths) in &ribbons {
+                assert_eq!(pts.len(), widths.len());
+                let len = polyline_length(pts, *is_closed);
+                assert!(
+                    len >= 2.0 * w0 - 1e-6,
+                    "emitted tiny < 2*w0 crumb on Bark: {len:.3} mm"
+                );
+                lengths.push(len);
+
+                for &w in widths {
+                    assert!(
+                        w >= 0.86 * w0 - 1e-9 && w <= 1.18 * w0 + 1e-9,
+                        "adaptive width {w:.4} out of bounds [{:.4}, {:.4}]",
+                        0.86 * w0,
+                        1.18 * w0
+                    );
+                }
+
+                let mean_z: f64 = pts
+                    .iter()
+                    .filter_map(|p| grid.sample_z(p[0], p[1]))
+                    .sum::<f64>()
+                    / pts.len() as f64;
+                assert!(
+                    mean_z >= prev_mean_z - 1e-6,
+                    "Bark T-field ribbons not ordered monotonically uphill: {mean_z:.4} < {prev_mean_z:.4}"
+                );
+                prev_mean_z = mean_z;
+            }
+
+            lengths.sort_by(|a, b| a.total_cmp(b));
+            let median_len = lengths[lengths.len() / 2];
+            assert!(
+                median_len >= 15.0,
+                "expected median Bark stroke length >= 15 mm, got {median_len:.2} mm (n={})",
+                ribbons.len()
+            );
+
+            // Coverage check: >= 94% interior coverage within 1.35 * w0.
+            let mut all_pts: Vec<[f64; 2]> = Vec::new();
+            for (pts, is_closed, _) in &ribbons {
+                let seg_cnt = if *is_closed { pts.len() } else { pts.len() - 1 };
+                for i in 0..seg_cnt {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    let sub = ((dist2(a, b) / 0.25).ceil() as usize).max(1);
+                    for s in 0..=sub {
+                        let t = s as f64 / sub as f64;
+                        all_pts.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                    }
+                }
+            }
+            let mut checked = 0usize;
+            let mut covered = 0usize;
+            for iy in (6..ny - 6).step_by(3) {
+                for ix in (6..nx - 6).step_by(3) {
+                    let idx = iy * nx + ix;
+                    if !mask[idx] {
+                        continue;
+                    }
+                    let (cx, cy) = grid.cell_center(ix, iy);
+                    checked += 1;
+                    let nearest = all_pts
+                        .iter()
+                        .map(|&p| dist2(p, [cx, cy]))
+                        .fold(f64::INFINITY, f64::min);
+                    if nearest <= 1.35 * w0 {
+                        covered += 1;
+                    }
+                }
+            }
+            let cov_pct = 100.0 * covered as f64 / checked as f64;
+            assert!(
+                cov_pct >= 94.0,
+                "expected >= 94% Bark interior coverage within 1.35*w0, got {cov_pct:.1}% ({covered}/{checked})"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 2. Multi-peak Scales (30 x 30 mm, 4 dome peaks)
+        // --------------------------------------------------------------------
+        {
+            let nx = 60;
+            let ny = 60;
+            let step = 0.5;
+            let peaks = [(8.5, 8.5), (21.5, 8.5), (8.5, 21.5), (21.5, 21.5)];
+            let r_peak = 6.0;
+            let (z, mask) = make_grid(
+                nx,
+                ny,
+                step,
+                |x, y| {
+                    let mut h = 0.0_f64;
+                    for &(px, py) in &peaks {
+                        let r = (x - px).hypot(y - py);
+                        if r < r_peak {
+                            let u = r / r_peak;
+                            h = h.max(2.8 * (1.0 - u * u));
+                        }
+                    }
+                    5.0 + h
+                },
+                |x, y| x >= 1.5 && x <= 28.5 && y >= 1.5 && y <= 28.5,
+            );
+            let grid = PatternGrid {
+                nx,
+                ny,
+                step,
+                min_x: 0.0,
+                min_y: 0.0,
+                z_printable: &z,
+                interior_mask: &mask,
+            };
+
+            let raw_topo = generate_topo_contours(&grid, w0, max_seg, h_skin);
+            let raw_ring_count = raw_topo.iter().filter(|(_, c)| *c).count();
+            let ribbons = generate_t_field_ribbons(&grid, w0, max_seg, h_skin);
+
+            assert!(
+                raw_ring_count >= 20,
+                "expected >= 20 raw closed rings across 4 scale peaks, got {raw_ring_count}"
+            );
+            assert!(
+                ribbons.len() * 2 < raw_topo.len(),
+                "expected helical spiralization to merge scale rings into far fewer strokes: linked={} vs raw={} (raw_rings={})",
+                ribbons.len(),
+                raw_topo.len(),
+                raw_ring_count
+            );
+            for (pts, is_closed, widths) in &ribbons {
+                assert_eq!(pts.len(), widths.len());
+                let len = polyline_length(pts, *is_closed);
+                assert!(
+                    len >= 2.0 * w0 - 1e-6,
+                    "emitted tiny < 2*w0 crumb on Scales: {len:.3} mm"
+                );
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 3. Bolt-hole plate (40 x 40 mm, center r = 5 mm hole)
+        // --------------------------------------------------------------------
+        {
+            let nx = 80;
+            let ny = 80;
+            let step = 0.5;
+            let (z, mask) = make_grid(
+                nx,
+                ny,
+                step,
+                |x, y| {
+                    let phase = 0.55 * x + 1.5 * (0.14 * y).sin();
+                    5.0 + 1.0 * phase.sin()
+                },
+                |x, y| {
+                    let in_box = x >= 2.0 && x <= 38.0 && y >= 2.0 && y <= 38.0;
+                    let d_hole = (x - 20.0).hypot(y - 20.0);
+                    in_box && d_hole >= 5.0
+                },
+            );
+            let grid = PatternGrid {
+                nx,
+                ny,
+                step,
+                min_x: 0.0,
+                min_y: 0.0,
+                z_printable: &z,
+                interior_mask: &mask,
+            };
+
+            let ribbons = generate_t_field_ribbons(&grid, w0, max_seg, h_skin);
+            assert!(
+                !ribbons.is_empty(),
+                "expected non-empty T-field ribbons on bolt-hole plate"
+            );
+
+            for (pts, is_closed, _) in &ribbons {
+                for &p in pts {
+                    assert!(
+                        grid.in_interior(p[0], p[1]),
+                        "T-field ribbon vertex {:?} outside interior_mask",
+                        p
+                    );
+                    assert!(
+                        (p[0] - 20.0).hypot(p[1] - 20.0) >= 4.5,
+                        "T-field ribbon vertex {:?} entered center r=5mm bolt hole",
+                        p
+                    );
+                }
+                let seg_cnt = if *is_closed { pts.len() } else { pts.len() - 1 };
+                for i in 0..seg_cnt {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    let steps = ((dist2(a, b) / 0.20).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let t = s as f64 / steps as f64;
+                        let px = a[0] + t * (b[0] - a[0]);
+                        let py = a[1] + t * (b[1] - a[1]);
+                        assert!(
+                            (px - 20.0).hypot(py - 20.0) >= 4.2,
+                            "T-field ribbon segment bridged into bolt hole at ({px:.2}, {py:.2})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

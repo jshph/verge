@@ -20,7 +20,8 @@ use std::f64::consts::PI;
 use crate::compiler::stadium_area_mm2;
 use crate::conformal_patterns::{
     AutoPatternChoice, PatternGrid, choose_auto_pattern, generate_serpentine_ribbons,
-    generate_topo_contours, generate_uphill_streamlines, preferred_serpentine_angle,
+    generate_t_field_ribbons, generate_topo_contours, generate_uphill_streamlines,
+    preferred_serpentine_angle,
 };
 use crate::geometry::{compute_wipe_points, point_in_polygon, polygon_signed_area};
 use crate::ir::{
@@ -6192,9 +6193,9 @@ pub fn apply_conformal_top_skin(
             } else {
                 Vec::new()
             };
-        let top_topo_contours: Vec<(Vec<[f64; 2]>, bool)> =
+        let top_topo_contours: Vec<(Vec<[f64; 2]>, bool, Vec<f64>)> =
             if selected_pattern == ConformalPattern::Contour {
-                generate_topo_contours(&pgrid, w0, options.max_seg_len_mm, h_skin)
+                generate_t_field_ribbons(&pgrid, w0, options.max_seg_len_mm, h_skin)
             } else {
                 Vec::new()
             };
@@ -6286,11 +6287,11 @@ pub fn apply_conformal_top_skin(
                 }
             }
             ConformalPattern::Contour => {
-                for (poly, is_closed) in &top_topo_contours {
+                for (poly, is_closed, widths) in &top_topo_contours {
                     if let Some(ep) = build_conformal_polyline_continuous(
                         poly,
                         *is_closed,
-                        None,
+                        Some(widths.as_slice()),
                         &grid,
                         &region.z_printable,
                         &top_z_fn,
