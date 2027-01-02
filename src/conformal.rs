@@ -3046,8 +3046,8 @@ impl DepGrid {
             return false;
         }
         let xy_len = dist2([a[0], a[1]], [b[0], b[1]]);
-        let steps = ((xy_len / 0.25).ceil() as usize).max(1);
-        let tip_margin = 0.5 * default_lh - 0.018;
+        let steps = ((xy_len / 0.15).ceil() as usize).max(2);
+        let tip_margin = 0.5 * default_lh - 0.035;
         let check_shroud = running_max_z > min_z + self.min_shroud_clear;
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
